@@ -322,8 +322,48 @@ class RixsDriver(LinearSolver):
             f'{type(self).__name__}.compute: ECPs are not supported for ' +
             'RIXS calculations. Explicit core orbitals are required.')
 
+        if self.photon_energy is not None:
+            self.photon_energy = np.atleast_1d(np.asarray(self.photon_energy, dtype=float)).tolist()
+
         self._is_converged = False
         solver_convergence = []
+
+        if self.rank == mpi_master():
+            self._print_header()
+
+        if core_rsp_results is None and (not self.restricted_subspace):
+
+            cvs_rsp_keys = [
+                'num_core_orbitals',
+                'conv_thresh',
+                'restart',
+            ]
+
+            if self.tamm_dancoff:
+                cvs_rsp_drv = TdaEigenSolver(self.comm, self.ostream)
+            else:
+                cvs_rsp_drv = LinearResponseEigenSolver(self.comm, self.ostream)
+
+            for key in cvs_rsp_keys:
+                if hasattr(self, key):
+                    setattr(cvs_rsp_drv, key, getattr(self, key))
+
+            cvs_rsp_drv.core_excitation = True
+            cvs_rsp_drv.nstates = self.num_core_states
+
+            assert_msg_critical(cvs_rsp_drv.num_core_orbitals > 0,
+                                'Invalid number of core orbitals')
+
+            if self.checkpoint_file is not None:
+                fpath = Path(self.checkpoint_file)
+                fpath = fpath.with_name(fpath.stem)
+                cvs_rsp_drv.checkpoint_file = str(fpath) + '_rixs_cvs.h5'
+
+            core_rsp_results = cvs_rsp_drv.compute(molecule, basis, scf_results)
+            solver_convergence.append(cvs_rsp_drv.is_converged)
+
+            if not cvs_rsp_drv.is_converged:
+                return {}
 
         if rsp_results is None:
 
@@ -363,40 +403,6 @@ class RixsDriver(LinearSolver):
             solver_convergence.append(rsp_drv.is_converged)
 
             if not rsp_drv.is_converged:
-                return {}
-
-        if core_rsp_results is None and (not self.restricted_subspace):
-
-            cvs_rsp_keys = [
-                'num_core_orbitals',
-                'conv_thresh',
-                'restart',
-            ]
-
-            if self.tamm_dancoff:
-                cvs_rsp_drv = TdaEigenSolver(self.comm, self.ostream)
-            else:
-                cvs_rsp_drv = LinearResponseEigenSolver(self.comm, self.ostream)
-
-            for key in cvs_rsp_keys:
-                if hasattr(self, key):
-                    setattr(cvs_rsp_drv, key, getattr(self, key))
-
-            cvs_rsp_drv.core_excitation = True
-            cvs_rsp_drv.nstates = self.num_core_states
-
-            assert_msg_critical(cvs_rsp_drv.num_core_orbitals > 0,
-                                'Invalid number of core orbitals')
-
-            if self.checkpoint_file is not None:
-                fpath = Path(self.checkpoint_file)
-                fpath = fpath.with_name(fpath.stem)
-                cvs_rsp_drv.checkpoint_file = str(fpath) + '_rixs_cvs.h5'
-
-            core_rsp_results = cvs_rsp_drv.compute(molecule, basis, scf_results)
-            solver_convergence.append(cvs_rsp_drv.is_converged)
-
-            if not cvs_rsp_drv.is_converged:
                 return {}
 
         nocc = molecule.number_of_alpha_occupied_orbitals(basis)
@@ -593,7 +599,10 @@ class RixsDriver(LinearSolver):
                                                3, 3), dtype=complex)
 
         if self.rank == mpi_master():
-            self._print_header(molecule, basis)
+            self.ostream.print_blank()
+            if not init_photon_set:
+                self._print_photon_energies()
+            self._print_orb_and_state_info(molecule, basis)
 
         ave, rem = divmod(num_final_states, self.nodes)
         counts = [ave + 1 if p < rem else ave for p in range(self.nodes)]
@@ -739,15 +748,10 @@ class RixsDriver(LinearSolver):
                                          self.final_state_gamma, '_rixs.h5')
 
         if self.rank == mpi_master():
-            self._print_header(molecule, basis)
+            self._print_header()
 
         relaxation = self.static_relaxation or self.dynamic_relaxation
 
-        if relaxation:
-            qr = self._setup_qr_relaxation(molecule, basis, scf_results)
-        else:
-            qr = None
-            
         if core_rsp_results is None:
             core_rsp_results, converged = self._solve_core_cpp(
                 molecule, basis, scf_results, '_rixs_core.h5', 1.0e-8, with_focks=relaxation)
@@ -755,6 +759,11 @@ class RixsDriver(LinearSolver):
 
             if not converged:
                 return {}
+
+        if relaxation:
+            qr = self._setup_qr_relaxation(molecule, basis, scf_results)
+        else:
+            qr = None
 
         n_comp = len(self.components)
         n_photons = len(self.photon_energy)
@@ -984,6 +993,9 @@ class RixsDriver(LinearSolver):
         self._is_converged = False
         solver_convergence = []
 
+        if self.rank == mpi_master():
+            self._print_header()
+
         if core_rsp_results is None:
             core_rsp_results, converged = self._solve_core_cpp(
                 molecule, basis, scf_results, '_rixs_cpp.h5', 1.0e-10)
@@ -1016,9 +1028,6 @@ class RixsDriver(LinearSolver):
 
             if not rsp_drv.is_converged:
                 return {}
-
-        if self.rank == mpi_master():
-            self._print_header(molecule, basis)
 
         nocc = molecule.number_of_alpha_occupied_orbitals(basis)
 
@@ -1685,9 +1694,109 @@ class RixsDriver(LinearSolver):
 
         return gs_to_core, (core_to_val_oo, core_to_val_vv)
 
-    def _print_header(self, molecule, basis):
+    def _print_header(self):
         """
         Prints RIXS calculation setup details to output stream.
+        """
+
+        str_width = 60
+
+        self.ostream.print_blank()
+        title = 'Resonant Inelastic X-ray Scattering (RIXS) Setup'
+        self.ostream.print_header(f'{title:^{str_width}}')
+        self.ostream.print_header(f'{"=" * len(title):^{str_width}}')
+        self.ostream.print_blank()
+
+        cur_str = 'Scattering angle (theta) [rad]   : {:.2f}'.format(self.theta)
+        self.ostream.print_header(cur_str.ljust(str_width))
+        gamma_ev = self.gamma * hartree_in_ev()
+        cur_str = 'Lifetime broadening (gamma) [eV] : {:.2f}'.format(gamma_ev)
+        self.ostream.print_header(cur_str.ljust(str_width))
+
+        if self.cpp:
+            cur_str = 'Incoming photon components       : {:s}'.format(
+                ''.join(self.components))
+            self.ostream.print_header(cur_str.ljust(str_width))
+
+        if self.cpp and self.energyloss_frequencies is not None:
+            fs_gamma_ev = self.final_state_gamma * hartree_in_ev()
+            cur_str = 'Final-state broadening [eV]      : {:.2f}'.format(
+                fs_gamma_ev)
+            self.ostream.print_header(cur_str.ljust(str_width))
+            loss_ev = np.asarray(self.energyloss_frequencies,
+                                 dtype=float) * hartree_in_ev()
+            cur_str = 'Energy-loss frequencies [eV]     : {:.2f} ... {:.2f} ({:d} points)'.format(
+                loss_ev.min(), loss_ev.max(), loss_ev.size)
+            self.ostream.print_header(cur_str.ljust(str_width))
+
+        if self.photon_energy:
+            self._print_photon_energies()
+
+        self.ostream.print_blank()
+
+        if self.cpp and self.energyloss_frequencies is not None:
+            self.ostream.print_info(
+                'Running RIXS calculation in the 2xCPP approach')
+            self.ostream.print_blank()
+        elif self.cpp:
+            self.ostream.print_info(
+                'Running RIXS calculation in the two-shot hybrid (CPP-SOS) approach')
+            self.ostream.print_blank()
+        elif self.twoshot:
+            self.ostream.print_info(
+                'Running RIXS calculation in the two-shot approach')
+            self.ostream.print_blank()
+            self.ostream.print_reference(
+                'J. Chem. Theory Comput. (2021) 17 (5): 3031-3038, DOI: 10.1021/acs.jctc.1c00144')
+            self.ostream.print_reference(
+                'J. Phys. Chem. A, 2025, 129, 8783-8797, DOI: 10.1021/acs.jpca.5c04528')
+            self.ostream.print_blank()
+        else:
+            self.ostream.print_info(
+                'Running RIXS calculation in the restricted-subspace approach')
+            self.ostream.print_blank()
+            self.ostream.print_reference(
+                'Phys. Chem. Chem. Phys., 2021, 23, 1835-1848, DOI: 10.1039/D0CP04726K')
+            self.ostream.print_reference(
+                'J. Phys. Chem. A, 2025, 129, 8783-8797, DOI: 10.1021/acs.jpca.5c04528')
+            self.ostream.print_blank()
+
+        self.ostream.flush()
+
+    def _print_photon_energies(self):
+        """
+        Prints the incoming photon energies to output stream.
+        """
+
+        def _join_indices(parts, n):
+            """
+            Join indices.
+            """
+            # TODO: double check
+            sep = ", " if n <= 3 else " "
+            return sep.join(parts)
+
+        str_width = 60
+
+        if len(self.photon_energy) > 3:
+            display_energies = self.photon_energy[:1] + ["..."] + self.photon_energy[-1:]
+        else:
+            display_energies = self.photon_energy
+
+        au_parts = [f"{e:.4f}" if isinstance(e, (int, float)) else e for e in display_energies]
+        ev_parts = [f"{e * hartree_in_ev():.2f}" if isinstance(e, (int, float)) else e for e in display_energies]
+        au_str = _join_indices(au_parts, len(self.photon_energy))
+        ev_str = _join_indices(ev_parts, len(self.photon_energy))
+
+        self.ostream.print_header(
+            f"Incoming photon energies [a.u.]  : {au_str}".ljust(str_width))
+        self.ostream.print_header(
+            f"Incoming photon energies [eV]    : {ev_str}".ljust(str_width))
+
+    def _print_orb_and_state_info(self, molecule, basis):
+        """
+        Prints the states and orbitals of the RIXS calculation to output
+        stream.
         """
 
         def _format_indices(lst, max_show=3):
@@ -1702,14 +1811,6 @@ class RixsDriver(LinearSolver):
             if len(items) > max_show:
                 return f"[{items[0]} ... {items[-1]}]"
             return "[" + ", ".join(items) + "]"
-
-        def _join_indices(parts, n):
-            """
-            Join indices.
-            """
-            # TODO: double check
-            sep = ", " if n <= 3 else " "
-            return sep.join(parts)
 
         def _format_orbital_names(indices, orb_type, nocc):
             """
@@ -1748,122 +1849,50 @@ class RixsDriver(LinearSolver):
         str_width = 60
         nocc = molecule.number_of_alpha_occupied_orbitals(basis)
 
+        od = self._orb_and_state_dict
+
+        self.ostream.print_header(
+            f'Number of intermediate states    : {od["num_intermediate_states"]}'.ljust(str_width))
+        self.ostream.print_header(
+            f'Number of final states           : {od["num_final_states"]}'.ljust(str_width))
+
+        if self.final_state_cutoff is not None:
+            self.ostream.print_header(
+                f'Final state energy cutoff [eV]   : {hartree_in_ev() * self.final_state_cutoff:.2f}'.ljust(str_width))
+
         self.ostream.print_blank()
-        title = 'Resonant Inelastic X-ray Scattering (RIXS) Setup'
-        self.ostream.print_header(f'{title:^{str_width}}')
-        self.ostream.print_header(f'{"=" * len(title):^{str_width}}')
+
+        self.ostream.print_header('State index sets'.center(str_width))
+        state_list = _format_indices(od["core_states"])
+        self.ostream.print_header(
+            f'Intermediate/core states         : {state_list}'.ljust(str_width)
+        )
+
+        state_list = _format_indices(od["valence_states"])
+        self.ostream.print_header(
+            f'Final/valence states             : {state_list}'.ljust(str_width)
+        )
         self.ostream.print_blank()
 
-        cur_str = 'Scattering angle (theta) [rad]   : {:.2f}'.format(self.theta)
-        self.ostream.print_header(cur_str.ljust(str_width))
-        gamma_ev = self.gamma * hartree_in_ev()
-        cur_str = 'Lifetime broadening (gamma) [eV] : {:.2f}'.format(gamma_ev)
-        self.ostream.print_header(cur_str.ljust(str_width))
+        self.ostream.print_header('Orbital sets'.center(str_width))
+        orbital_labels = _format_orbital_names(od["mo_core_indices"], "core", nocc)
+        orbital_str = _format_indices(orbital_labels)
+        self.ostream.print_header(
+            f'Core orbitals                    : {orbital_str}'.ljust(str_width)
+        )
 
-        if self.cpp:
-            cur_str = 'Incoming photon components       : {:s}'.format(
-                ''.join(self.components))
-            self.ostream.print_header(cur_str.ljust(str_width))
+        orbital_labels = _format_orbital_names(od["mo_valence_indices"], "valence", nocc)
+        orbital_str = _format_indices(orbital_labels)
+        self.ostream.print_header(
+            f'Valence orbitals                 : {orbital_str}'.ljust(str_width)
+        )
 
-        if self.cpp and self.energyloss_frequencies is not None:
-            fs_gamma_ev = self.final_state_gamma * hartree_in_ev()
-            cur_str = 'Final-state broadening [eV]      : {:.2f}'.format(
-                fs_gamma_ev)
-            self.ostream.print_header(cur_str.ljust(str_width))
-            loss_ev = np.asarray(self.energyloss_frequencies,
-                                 dtype=float) * hartree_in_ev()
-            cur_str = 'Energy-loss frequencies [eV]     : {:.2f} ... {:.2f} ({:d} points)'.format(
-                loss_ev.min(), loss_ev.max(), loss_ev.size)
-            self.ostream.print_header(cur_str.ljust(str_width))
-
-        if self.photon_energy:
-            if len(self.photon_energy) > 3:
-                display_energies = self.photon_energy[:1] + ["..."] + self.photon_energy[-1:]
-            else:
-                display_energies = self.photon_energy
-
-            au_parts = [f"{e:.4f}" if isinstance(e, (int, float)) else e for e in display_energies]
-            ev_parts = [f"{e * hartree_in_ev():.2f}" if isinstance(e, (int, float)) else e for e in display_energies]
-            au_str = _join_indices(au_parts, len(self.photon_energy))
-            ev_str = _join_indices(ev_parts, len(self.photon_energy))
-
-            self.ostream.print_header(
-                f"Incoming photon energies [a.u.]  : {au_str}".ljust(str_width))
-            self.ostream.print_header(
-                f"Incoming photon energies [eV]    : {ev_str}".ljust(str_width))
-
-        if self._orb_and_state_dict:
-            od = self._orb_and_state_dict
-
-            self.ostream.print_header(
-                f'Number of intermediate states    : {od["num_intermediate_states"]}'.ljust(str_width))
-            self.ostream.print_header(
-                f'Number of final states           : {od["num_final_states"]}'.ljust(str_width))
-
-            if self.final_state_cutoff is not None:
-                self.ostream.print_header(
-                    f'Final state energy cutoff [eV]   : {hartree_in_ev() * self.final_state_cutoff:.2f}'.ljust(str_width))
-
-            self.ostream.print_blank()
-
-            self.ostream.print_header('State index sets'.center(str_width))
-            state_list = _format_indices(od["core_states"])
-            self.ostream.print_header(
-                f'Intermediate/core states         : {state_list}'.ljust(str_width)
-            )
-
-            state_list = _format_indices(od["valence_states"])
-            self.ostream.print_header(
-                f'Final/valence states             : {state_list}'.ljust(str_width)
-            )
-            self.ostream.print_blank()
-
-            self.ostream.print_header('Orbital sets'.center(str_width))
-            orbital_labels = _format_orbital_names(od["mo_core_indices"], "core", nocc)
-            orbital_str = _format_indices(orbital_labels)
-            self.ostream.print_header(
-                f'Core orbitals                    : {orbital_str}'.ljust(str_width)
-            )
-
-            orbital_labels = _format_orbital_names(od["mo_valence_indices"], "valence", nocc)
-            orbital_str = _format_indices(orbital_labels)
-            self.ostream.print_header(
-                f'Valence orbitals                 : {orbital_str}'.ljust(str_width)
-            )
-
-            orbital_labels = _format_orbital_names(od["mo_virtual_indices"], "virtual", nocc)
-            orbital_str = _format_indices(orbital_labels)
-            self.ostream.print_header(
-                f'Virtual orbitals                 : {orbital_str}'.ljust(str_width)
-            )
-            self.ostream.print_blank()
-
-        if self.cpp and self.energyloss_frequencies is not None:
-            self.ostream.print_info(
-                'Running RIXS calculation in the double-CPP approach')
-            self.ostream.print_blank()
-        elif self.cpp:
-            self.ostream.print_info(
-                'Running RIXS calculation in the two-shot hybrid (CPP-SOS) approach')
-            self.ostream.print_blank()
-        elif self.twoshot:
-            self.ostream.print_info(
-                'Running RIXS calculation in the two-shot approach')
-            self.ostream.print_blank()
-            self.ostream.print_reference(
-                'J. Chem. Theory Comput. (2021) 17 (5): 3031-3038, DOI: 10.1021/acs.jctc.1c00144')
-            self.ostream.print_reference(
-                'J. Phys. Chem. A, 2025, 129, 8783-8797, DOI: 10.1021/acs.jpca.5c04528')
-            self.ostream.print_blank()
-        else:
-            self.ostream.print_info(
-                'Running RIXS calculation in the restricted-subspace approach')
-            self.ostream.print_blank()
-            self.ostream.print_reference(
-                'Phys. Chem. Chem. Phys., 2021, 23, 1835-1848, DOI: 10.1039/D0CP04726K')
-            self.ostream.print_reference(
-                'J. Phys. Chem. A, 2025, 129, 8783-8797, DOI: 10.1021/acs.jpca.5c04528')
-            self.ostream.print_blank()
+        orbital_labels = _format_orbital_names(od["mo_virtual_indices"], "virtual", nocc)
+        orbital_str = _format_indices(orbital_labels)
+        self.ostream.print_header(
+            f'Virtual orbitals                 : {orbital_str}'.ljust(str_width)
+        )
+        self.ostream.print_blank()
 
         self.ostream.flush()
 
