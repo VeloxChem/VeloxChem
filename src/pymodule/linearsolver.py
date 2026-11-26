@@ -168,6 +168,10 @@ class LinearSolver:
 
         # RI-J
         self.ri = True
+        # NOTE: ri_coulomb and ri_jk are not input keywords;
+        # dft_and_ri_sanity_check sets them from ri and the functional, in
+        # update_settings and compute, and compute takes ri from the SCF
+        # results (scf_results_sanity_check).
         self.ri_coulomb = False
         self.ri_jk = False
         # NOTE: None takes the auxiliary basis set of the RI kind used
@@ -352,8 +356,6 @@ class LinearSolver:
             },
             'method_settings': {
                 'ri': ('bool', 'use RI approximation'),
-                'ri_coulomb': ('bool', 'use RI-J approximation'),
-                'ri_jk': ('bool', 'use RI-JK approximation'),
                 'ri_auxiliary_basis': ('str', 'RI auxiliary basis set'),
                 'xcfun': ('str_upper', 'exchange-correlation functional'),
                 'grid_level': ('int', 'accuracy level of DFT grid'),
@@ -475,6 +477,23 @@ class LinearSolver:
         method_keywords = self._get_method_keywords()
 
         parse_input(self, method_keywords, method_dict)
+
+        # NOTE: ri_coulomb and ri_jk are set from ri and the functional by
+        # dft_and_ri_sanity_check, and compute takes ri from the SCF results.
+        # A value in the input, or in the method_settings group of a
+        # checkpoint file that read_settings passes here, is not used.
+        ignored_ri_keys = [
+            key for key in ('ri_coulomb', 'ri_jk') if key in method_dict
+        ]
+        if ignored_ri_keys:
+            verb = 'is' if len(ignored_ri_keys) == 1 else 'are'
+            self.ostream.print_warning(
+                f'{type(self).__name__}: ' + ' and '.join(ignored_ri_keys) +
+                f' {verb} ignored. Response takes ri from the SCF, and RI is ' +
+                'RI-J for pure functionals and RI-JK for Hartree-Fock and ' +
+                'hybrid functionals.')
+            self.ostream.print_blank()
+            self.ostream.flush()
 
         dft_and_ri_sanity_check(self, 'update_settings')
 
@@ -633,6 +652,13 @@ class LinearSolver:
         for key in excluded_rsp_keys:
             checkpoint_rsp_input.pop(key, None)
             current_rsp_input.pop(key, None)
+
+        # NOTE: ri_coulomb and ri_jk are not method keywords, so the current
+        # settings never hold them. A checkpoint file written while they were
+        # listed holds them; they are set from ri and xcfun, which are
+        # compared.
+        for key in ('ri_coulomb', 'ri_jk'):
+            checkpoint_method_input.pop(key, None)
 
         return (checkpoint_rsp_input == current_rsp_input and
                 checkpoint_method_input == current_method_input)
