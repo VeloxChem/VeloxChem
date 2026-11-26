@@ -249,6 +249,9 @@ class ScfDriver:
 
         # RI
         self.ri = True
+        # NOTE: ri_coulomb and ri_jk are not input keywords;
+        # dft_and_ri_sanity_check sets them from ri and the functional, in
+        # update_settings and compute.
         self.ri_coulomb = True
         self.ri_jk = True
         # NOTE: None takes the auxiliary basis set of the RI kind used
@@ -429,8 +432,6 @@ class ScfDriver:
             },
             'method_settings': {
                 'ri': ('bool', 'use RI approximation'),
-                'ri_coulomb': ('bool', 'use RI-J approximation'),
-                'ri_jk': ('bool', 'use RI-JK approximation'),
                 'force_ri': ('bool', 'use RI whatever memory it needs, and '
                              'RI-JK whatever the number of atoms, without '
                              'falling back to four-center integrals'),
@@ -637,6 +638,23 @@ class ScfDriver:
         }
 
         parse_input(self, method_keywords, method_dict)
+
+        # NOTE: ri_coulomb and ri_jk are set from ri and the functional by
+        # dft_and_ri_sanity_check. A value in the input, or in the
+        # method_settings group of a checkpoint file that read_settings passes
+        # here, is not used.
+        ignored_ri_keys = [
+            key for key in ('ri_coulomb', 'ri_jk') if key in method_dict
+        ]
+        if ignored_ri_keys:
+            verb = 'is' if len(ignored_ri_keys) == 1 else 'are'
+            self.ostream.print_warning(
+                'SCF driver: ' + ' and '.join(ignored_ri_keys) +
+                f' {verb} ignored. RI is switched on and off by ri; it is ' +
+                'RI-J for pure functionals and RI-JK for Hartree-Fock and ' +
+                'hybrid functionals.')
+            self.ostream.print_blank()
+            self.ostream.flush()
 
         dft_and_ri_sanity_check(self, 'update_settings')
 

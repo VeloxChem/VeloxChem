@@ -396,6 +396,11 @@ class TestScfDriverMiscellaneous:
         assert checkpoint_scf_input == expected_scf
         assert checkpoint_method_input == expected_method
 
+        # NOTE: ri_coulomb and ri_jk are not input keywords, so the checkpoint
+        # does not carry them and read_settings does not warn about them.
+        assert 'ri_coulomb' not in checkpoint_method_input
+        assert 'ri_jk' not in checkpoint_method_input
+
         # test update_settings
 
         second_drv = ScfRestrictedDriver()
@@ -500,6 +505,40 @@ class TestScfDriverMiscellaneous:
         assert imported_drv.ri == scf_drv.ri
         assert imported_drv.ri_auxiliary_basis == scf_drv.ri_auxiliary_basis
         assert imported_drv.ri_metric_threshold == scf_drv.ri_metric_threshold
+
+    @pytest.mark.parametrize(
+        'method_dict, warned_key, expected_ri_coulomb, expected_ri_jk',
+        [
+            ({'ri_jk': 'no'}, 'ri_jk', False, True),
+            ({'ri': 'no', 'ri_coulomb': 'yes'}, 'ri_coulomb', False, False),
+            ({'ri': 'no'}, None, False, False),
+        ],
+    )
+    def test_ignored_ri_keys_warn(self, tmp_path, method_dict, warned_key,
+                                  expected_ri_coulomb, expected_ri_jk):
+
+        output_file = str(tmp_path / 'ignored_ri_keys.out')
+
+        comm = MPI.COMM_WORLD
+        output_file = comm.bcast(output_file, root=mpi_master())
+
+        ostream = OutputStream.create_mpi_ostream(comm, output_file)
+        scf_drv = ScfRestrictedDriver(comm, ostream)
+        scf_drv.update_settings({}, method_dict)
+        ostream.close()
+
+        # NOTE: ri_coulomb and ri_jk follow ri and the functional (here
+        # Hartree-Fock), whatever the input gave.
+        assert scf_drv.ri_coulomb == expected_ri_coulomb
+        assert scf_drv.ri_jk == expected_ri_jk
+
+        if self.is_master():
+            output_text = Path(output_file).read_text()
+            if warned_key is None:
+                assert 'is ignored' not in output_text
+                assert 'are ignored' not in output_text
+            else:
+                assert f'SCF driver: {warned_key} is ignored' in output_text
 
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')
