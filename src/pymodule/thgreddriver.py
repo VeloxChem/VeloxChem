@@ -247,7 +247,7 @@ class ThgReducedDriver(NonlinearSolver):
             'conv_thresh', 'max_iter', 'eri_thresh', 'timing',
             'memory_profiling', 'batch_size', 'restart', 'xcfun', 'grid_level',
             'potfile', 'electric_field', 'program_end_time', '_debug',
-            '_block_size_factor', 'ri_coulomb', 'ri_jk',
+            '_block_size_factor',
             'ri_auxiliary_basis'
         }
 
@@ -1014,7 +1014,6 @@ class ThgReducedDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb', 'ri_jk',
             'ri_auxiliary_basis'
         }
 
