@@ -696,8 +696,9 @@ class EnsembleDriver:
             potdir. The fika embedding uses the inner switching function
             (default r_on/r_off of 1.0/1.9 angstrom, see fika_r_on/fika_r_off)
             on the permanent-charge and induced-dipole interactions of pairs of
-            different residues, and reduces anisotropic PE polarizabilities to
-            their isotropic part (trace/3).
+            different residues, and needs isotropic PE polarizabilities (those
+            of the SEP and CP3 models are); an anisotropic polarizability in a
+            potfile is an error.
         :param fika_r_on: (float)
             Inner switching radius (angstrom) of the fika embedding: S(r) = 0
             below it.

@@ -198,8 +198,7 @@ class TestEnsembleDriver:
         (r_on/r_off of 1.0/1.9 angstrom, damping off).
 
         The fika model approximates the CP3 1-2/1-3 exclusions with a smooth
-        distance switch and uses the isotropic part (trace/3) of the PE
-        polarizabilities, so it is compared with the CP3 reference using the
+        distance switch, so it is compared with the CP3 reference using the
         measured model deviations (atol below), and with its own regression
         values tightly.
         """

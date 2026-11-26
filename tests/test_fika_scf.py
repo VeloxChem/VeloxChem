@@ -394,6 +394,72 @@ class TestFikaScf:
         if MPI.COMM_WORLD.Get_rank() == mpi_master():
             assert abs(results['E_emb']) > 0.0
 
+    @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
+    def test_potfile_anisotropic_polarizabilities(self, tmp_path,
+                                                  potfile_storage):
+
+        from veloxchem.fikapotfilereader import FikaPotfileReader
+
+        def potfile_text(oxygen):
+            return f"""
+                @environment
+                units: angstrom
+                xyz:
+                O  3.000000  0.000000  0.000000  HOH_pe  1  O
+                H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+                H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+                @end
+                @charges
+                O  -0.66900000  HOH_pe
+                H   0.33450000  HOH_pe
+                H   0.33450000  HOH_pe
+                @end
+                @polarizabilities
+                O  {oxygen}  HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                @end
+            """
+
+        def source(text):
+            if potfile_storage == 'file':
+                path = tmp_path / 'fika_anisotropic.pot'
+                if MPI.COMM_WORLD.Get_rank() == mpi_master():
+                    path.write_text(text)
+                MPI.COMM_WORLD.barrier()
+                return str(path)
+            return {'type': 'string', 'text': text}
+
+        # Components rounded separately are accepted as isotropic.
+        system = FikaPotfileReader().read(
+            source(potfile_text('9.7180000  0.0  0.0  9.7180001  0.0  9.718')))
+        assert system.number_of_residues(True) == 1
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        for oxygen in ('9.0  0.0  0.0  9.718  0.0  10.436',
+                       '9.718  0.1  0.0  9.718  0.0  9.718'):
+            scf_drv = ScfRestrictedDriver()
+            scf_drv.ostream.mute()
+            scf_drv.embedding = {
+                'settings': {
+                    'embedding_method': 'fika'
+                },
+                'inputs': {
+                    'potfile': source(potfile_text(oxygen))
+                },
+            }
+            with pytest.raises(ValueError,
+                               match='line 1: anisotropic polarizability of '
+                               'O in residue HOH_pe'):
+                scf_drv.compute(molecule, basis)
+
     @pytest.mark.parametrize('ri', [False, True])
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
     def test_scf_and_linear_response_from_potfile(self, tmp_path, ri,

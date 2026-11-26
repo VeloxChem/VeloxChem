@@ -52,8 +52,8 @@ class FikaPotfileReader:
     is polarizable, one ending in ``_npe`` is nonpolarizable; without these
     suffixes, the presence of a polarizability template decides. Coordinates
     are in the unit given by the ``units`` entry (angstrom by default) and
-    are converted to bohr. Anisotropic polarizabilities are reduced to their
-    isotropic part (trace/3), as in the fika embedding of a PDB file.
+    are converted to bohr. Polarizabilities must be isotropic (equal diagonal
+    and zero off-diagonal components); an anisotropic tensor is an error.
 
     :param comm:
         The MPI communicator: the master rank reads the file and broadcasts
@@ -284,5 +284,18 @@ class FikaPotfileReader:
                 raise ValueError(
                     f'{source}: polarizability line {number}: invalid ' +
                     'polarizability')
+            # The components are xx, xy, xz, yy, yz, zz. Differences up to
+            # 1.0e-6 times the largest component are accepted, so that
+            # isotropic tensors whose components were rounded separately
+            # pass.
+            xx, xy, xz, yy, yz, zz = values
+            deviation = max(abs(xy), abs(xz), abs(yz), abs(xx - yy),
+                            abs(xx - zz), abs(yy - zz))
+            if deviation > 1.0e-6 * max(abs(x) for x in values):
+                raise ValueError(
+                    f'{source}: polarizability line {number}: anisotropic ' +
+                    f'polarizability of {fields[0]} in residue {fields[7]}; ' +
+                    'the fika embedding needs isotropic polarizabilities ' +
+                    '(xx = yy = zz, xy = xz = yz = 0)')
             polarizabilities.setdefault(fields[7], []).append(values)
         return polarizabilities
