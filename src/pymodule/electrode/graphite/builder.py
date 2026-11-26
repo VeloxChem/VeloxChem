@@ -35,10 +35,11 @@ class GraphiteBuilder:
 
     def __init__(self, carbon_set='steele', layers=3, lateral_nm=(5.0, 5.0), *, stacking='AB',
                  orientation='armchair_x', mobility='frozen', restraint_k=None,
-                 allow_unverified=False, model=None):
+                 allow_unverified=False, model=None, frozen_layers=None):
         self.model = model if model is not None else make_slab(
             carbon_set, layers, tuple(lateral_nm), stacking=stacking, orientation=orientation,
-            mobility=mobility, restraint_k=restraint_k, allow_unverified=allow_unverified)
+            mobility=mobility, restraint_k=restraint_k, allow_unverified=allow_unverified,
+            frozen_layers=frozen_layers)
 
     @classmethod
     def flake(cls, carbon_set='steele', size_nm=(2.0, 2.0), **kw):

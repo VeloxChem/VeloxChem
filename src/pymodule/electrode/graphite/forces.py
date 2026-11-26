@@ -97,6 +97,11 @@ def add_carbon_mobility(system, model, atoms, positions, frozen_exclusion_nm=0.3
     skel = model.skeleton
     info = dict(mode=mode, restraint_k_kj_mol_nm2=model.restraint_k,
                 charged_atoms=_set_atom_parameters(nb, model, atoms))
+    # partly frozen slab (restrained / flexible with frozen_layers): those layers' skeleton
+    # atoms get mass 0 and no tether; LJ/Coulomb between frozen atoms of different layers
+    # within frozen_exclusion_nm is excluded (a constant; same-layer pairs are handled below)
+    fl = set((model.info or {}).get('frozen_layers') or ())
+    frozen = np.array([bool(skel[k]) and int(model.layer[k]) in fl for k in range(model.n_atoms)], bool)
 
     if mode in ('frozen', 'restrained'):
         sk = np.flatnonzero(skel)
@@ -112,6 +117,18 @@ def add_carbon_mobility(system, model, atoms, positions, frozen_exclusion_nm=0.3
         if mode == 'frozen':
             for i in atoms[skel]:
                 system.setParticleMass(int(i), 0.0)
+    if mode in ('restrained', 'flexible') and frozen.any():
+        fz = np.flatnonzero(frozen)
+        tree = _wrap_tree(model.xyz[fz], model.periodic, model.cell)
+        pairs = tree.query_pairs(frozen_exclusion_nm, output_type='ndarray')
+        pairs = fz[pairs] if len(pairs) else np.zeros((0, 2), int)
+        pairs = pairs[model.layer[pairs[:, 0]] != model.layer[pairs[:, 1]]]
+        for i, j in pairs:
+            nb.addException(int(atoms[i]), int(atoms[j]), 0.0, 1.0, 0.0)
+        for i in atoms[frozen]:
+            system.setParticleMass(int(i), 0.0)
+        info.update(frozen_layers=sorted(fl), frozen_atoms=[int(i) for i in atoms[frozen]],
+                    frozen_interlayer_excluded_pairs=len(pairs))
     if mode == 'flexible':
         info.update(_add_carbon_bonded(system, model, atoms, periodic))
     if model.terms:
@@ -126,7 +143,7 @@ def add_carbon_mobility(system, model, atoms, positions, frozen_exclusion_nm=0.3
         for p in ('x0', 'y0', 'z0'):
             f.addPerParticleParameter(p)
         pos = np.asarray(positions)
-        for i in atoms[skel]:
+        for i in atoms[skel & ~frozen]:
             f.addParticle(int(i), [float(v) for v in pos[i]])
         f.setForceGroup(P.FORCE_GROUPS['carbon_restraint'])
         system.addForce(f)

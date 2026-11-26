@@ -222,7 +222,7 @@ def lattice_cells(length_x, length_y, cc=CC_BOND, orientation='armchair_x'):
 
 def make_slab(carbon_set, layers=3, lateral_nm=(5.0, 5.0), *, stacking='AB',
               orientation='armchair_x', mobility='frozen', restraint_k=None,
-              allow_unverified=False):
+              allow_unverified=False, frozen_layers=None):
     """Periodic graphite slab (layers=1: graphene) centred on z = 0.
 
     stacking: 'AB' (Bernal, default), 'AA' or 'ABC' (rhombohedral); each layer is
@@ -232,8 +232,16 @@ def make_slab(carbon_set, layers=3, lateral_nm=(5.0, 5.0), *, stacking='AB',
     default 1000 kJ/mol/nm^2) or 'flexible' (GAFF2 ca bonded terms plus a weak anchor,
     restraint_k default 100 kJ/mol/nm^2, so the slab cannot drift through the z = 0
     cell boundary; restraint_k=0 removes the anchor).
+    frozen_layers: with 'restrained' or 'flexible', layer indices (0 = top) kept frozen
+    (mass 0, no tether), e.g. (1, 2) for the two inner layers of a 4-layer slab: the outer
+    layers move, the inner ones hold the slab in place (2026-11-23).
     """
     warning = _check(carbon_set, mobility, allow_unverified)
+    frozen_layers = tuple(sorted(int(k) for k in frozen_layers)) if frozen_layers else ()
+    if frozen_layers and mobility == 'frozen':
+        raise ValueError("frozen_layers needs mobility 'restrained' or 'flexible'")
+    if any(not 0 <= k < layers for k in frozen_layers):
+        raise ValueError(f'frozen_layers {frozen_layers} outside 0..{layers - 1}')
     if layers < 1:
         raise ValueError('layers must be at least 1')
     if stacking not in STACKING_SHIFT:
@@ -258,7 +266,7 @@ def make_slab(carbon_set, layers=3, lateral_nm=(5.0, 5.0), *, stacking='AB',
     return CarbonModel('slab', carbon_set, ['C'] * len(xyz), xyz, np.concatenate(layer),
                        (True, True, False), (lx, ly, None), mobility, restraint_k, None,
                        dict(layers=layers, cells=(nx, ny), stacking=stacking,
-                            orientation=orientation), warning)
+                            orientation=orientation, frozen_layers=list(frozen_layers)), warning)
 
 
 def make_flake(carbon_set, size_nm=(2.0, 2.0), *, layers=1, hydrogenate=True, edge_charges=None,

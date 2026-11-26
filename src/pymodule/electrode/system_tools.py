@@ -1384,8 +1384,13 @@ def run_fep(folder, **settings):
     folder = Path(folder)
     idx = json.loads((folder / 'indices.json').read_text())
     meta = json.loads((folder / 'metadata.json').read_text())
-    mode = ((meta.get('graphite') or {}).get('mobility') or {}).get('mode', 'frozen')
-    driver = electrode_fep_driver(idx['solute'], idx['carbon'] or None, mode,
+    mob = (meta.get('graphite') or {}).get('mobility') or {}
+    mode = mob.get('mode', 'frozen')
+    carbon = idx['carbon'] or None
+    if carbon and mob.get('frozen_atoms'):            # partly frozen slab: check the mobile part
+        fz = set(mob['frozen_atoms'])
+        carbon = [i for i in carbon if i not in fz]
+    driver = electrode_fep_driver(idx['solute'], carbon, mode,
                                   pressure_coupling=meta.get('pressure_coupling'))
     for k, v in settings.items():
         if not hasattr(driver, k):
