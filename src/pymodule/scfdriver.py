@@ -1174,13 +1174,11 @@ class ScfDriver:
                 tess_info += '{0:d} grid points generated in {1:.2f} sec.'.format(
                     tessellation.shape[1], tm.time() - tess_t0)
                 self.ostream.print_info(tess_info)
-                self.ostream.print_blank()
 
                 if self.gostshyp_r_ext > 0:
                     occ_info = 'Using the Outer Cavity Correction with exterior radius of '
                     occ_info += '{:.2f} angstrom.'.format(self.gostshyp_r_ext)
                     self.ostream.print_info(occ_info)
-                    self.ostream.print_blank()
 
                 area_info = 'The total surface area of the van der Waals cavity is '
                 area_info += '{:.2f} Angstrom^2.'.format(
