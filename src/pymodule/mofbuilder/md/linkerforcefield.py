@@ -330,7 +330,6 @@ class LinkerForceFieldGenerator:
         basis = MolecularBasis.read(molecule, "def2-svp")
         mol_scf_drv.conv_thresh = 1e-4
         mol_scf_drv.xcfun = "blyp"
-        mol_scf_drv.ri_coulomb = True
         mol_scf_drv.grid_level = 4
         mol_scf_drv.ostream.mute()
         mol_scf_results = mol_scf_drv.compute(molecule, basis)

@@ -318,8 +318,6 @@ class TddftGradientDriver(GradientDriver):
         # compute orbital response
         orbrsp_drv = TddftOrbitalResponse(self.comm, self.ostream)
         orbrsp_drv.update_settings(self.orbrsp_dict, self.method_dict)
-        orbrsp_drv.ri_coulomb = self._scf_drv.ri_coulomb
-        orbrsp_drv.ri_jk = self._scf_drv.ri_jk
 
         # TODO: also check other attributes
         orbrsp_keywords = [
@@ -411,8 +409,6 @@ class TddftGradientDriver(GradientDriver):
         # compute orbital response
         orbrsp_drv = TddftOrbitalResponse(self.comm, self.ostream)
         orbrsp_drv.update_settings(self.orbrsp_dict, self.method_dict)
-        orbrsp_drv.ri_coulomb = self._scf_drv.ri_coulomb
-        orbrsp_drv.ri_jk = self._scf_drv.ri_jk
 
         # TODO: also check other attributes
         orbrsp_keywords = [
