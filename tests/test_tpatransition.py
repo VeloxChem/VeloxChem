@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from veloxchem.veloxchemlib import (mpi_master, hartree_in_ev,
-                                    hartree_in_inverse_nm)
+                                    hartree_in_inverse_nm,
+                                    hartree_in_wavenumber)
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.outputstream import OutputStream
@@ -237,10 +238,11 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
         fig, ax = plt.subplots()
         returned_ax = tpa_drv.plot_spectrum(tpa_results,
                                             x_unit='ev',
-                                            broadening_value=0.123984,
+                                            broadening_value=broadening_ev,
                                             broadening_unit='ev',
                                             ax=ax)
 
@@ -263,10 +265,11 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
         fig, ax = plt.subplots()
         returned_ax = tpa_drv.plot_spectrum(tpa_results,
                                             x_unit='ev',
-                                            broadening_value=0.123984,
+                                            broadening_value=broadening_ev,
                                             broadening_unit='ev',
                                             polarization='circular',
                                             ax=ax)
@@ -287,10 +290,11 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
 
         assert tpa_drv.plot_spectrum(tpa_results,
                                      x_unit='ev',
-                                     broadening_value=0.123984,
+                                     broadening_value=broadening_ev,
                                      broadening_unit='ev') is None
 
     @pytest.mark.parametrize('x_unit', ['au', 'ev', 'nm'])

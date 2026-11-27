@@ -42,7 +42,7 @@ from .riresponse import lend_ri
 from .rijkresponse import initialize_ri_jk
 from .rijkresponse import ri_jk_general_factors
 from .veloxchemlib import (mpi_master, bohr_in_angstrom, hartree_in_ev,
-                           hartree_in_inverse_nm,
+                           hartree_in_inverse_nm, hartree_in_wavenumber,
                            fine_structure_constant, speed_of_light_in_vacuum_in_SI)
 from .profiler import Profiler
 from .outputstream import OutputStream
@@ -2017,7 +2017,8 @@ class ThreePATransitionDriver(NonlinearSolver):
                       rsp_results,
                       x_data=None,
                       x_unit='ev',
-                      broadening_value=0.123984,
+                      broadening_value=(1000.0 / hartree_in_wavenumber() *
+                                        hartree_in_ev()),
                       broadening_unit='ev',
                       polarization='linear',
                       ax=None,
