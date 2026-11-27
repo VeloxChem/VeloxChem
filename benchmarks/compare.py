@@ -35,7 +35,7 @@ TOLERANCES = {
     'opt_final_energy': (1.0e-6, 0.0),
     'gradient': (1.0e-5, 0.0),
     'excitation_energies': (1.0e-5, 0.0),
-    'tpa_photon_energies': (1.0e-5, 0.0),
+    'photon_energies': (1.0e-5, 0.0),
     'oscillator_strengths': (1.0e-4, 1.0e-3),
     'tpa_strengths_linear': (1.0e-2, 1.0e-3),
     'tpa_strengths_circular': (1.0e-2, 1.0e-3),

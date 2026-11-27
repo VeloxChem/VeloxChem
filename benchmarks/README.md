@@ -129,11 +129,11 @@ first. `compare.py` exits with 1 when a result fails or a row has a problem.
 - the exit code, the wall time of each repetition, and the peak resident set
   size (the largest process on this host: with `mpirun`, the largest rank);
 - the results, from the final h5 file where it holds them (SCF energy,
-  excitation energies, oscillator and TPA strengths, TPA cross sections,
+  excitation energies, oscillator, TPA and 3PA strengths, TPA cross sections,
   linear response functions, C6, harmonic frequencies and IR intensities,
   optimization energies and steps) and from the output where it does not (the
-  last molecular gradient, the 3PA strengths, the SHG beta, the THG gamma, the
-  polarizability gradient). Transition moments are not recorded: their sign
+  last molecular gradient, the SHG beta, the THG gamma, the polarizability
+  gradient). Transition moments are not recorded: their sign
   follows the phase of the response vectors;
 - the solver stages, iterations and times the output prints, and its warnings;
 - the RI flags of the SCF (`ri`, `ri_jk`, `ri_coulomb`, `ri_fallback`).

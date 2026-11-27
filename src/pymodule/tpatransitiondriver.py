@@ -161,17 +161,18 @@ class TpaTransitionDriver(NonlinearSolver):
 
     def compute(self, molecule, ao_basis, scf_results):
         """
-        Computes a quadratic response function.
+        Computes the TPA transition moments and strengths.
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary containing the TPA transition results on the master
+            rank, and None on the other ranks.
         """
 
         if self.norm_thresh is None:
