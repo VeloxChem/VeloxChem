@@ -129,7 +129,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             return
 
         write_results_to_hdf5(str(fpath),
-                              '3pa',
+                              'rsp',
                               results,
                               value_label='response result')
 
@@ -2074,8 +2074,8 @@ class ThreePATransitionDriver(NonlinearSolver):
             and np.all(np.isfinite(energies)) and np.all(energies > 0.0),
             'ThreePATransitionDriver.get_spectrum: photon energies must be positive and finite')
         channel = rsp_results['3pa_strengths'][polarization]
-        # Strengths use the original negative frequencies, without rounding.
-        strengths = np.asarray([channel[-float(e)] for e in energies], dtype=float)
+        strengths = np.asarray([channel[idx] for idx in range(len(energies))],
+                               dtype=float)
         assert_msg_critical(
             np.all(np.isfinite(strengths)),
             'ThreePATransitionDriver.get_spectrum: strengths must be finite')

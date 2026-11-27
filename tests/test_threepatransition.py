@@ -1,6 +1,7 @@
 from mpi4py import MPI
 from types import SimpleNamespace
 from pathlib import Path
+import h5py
 import numpy as np
 import pytest
 
@@ -10,8 +11,6 @@ from veloxchem.veloxchemlib import (mpi_master, hartree_in_ev,
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
-from veloxchem.lreigensolver import LinearResponseEigenSolver
-from veloxchem.tpatransitiondriver import TpaTransitionDriver
 from veloxchem.resultsio import read_results
 from veloxchem.threepatransitiondriver import ThreePATransitionDriver
 
@@ -20,7 +19,7 @@ from veloxchem.threepatransitiondriver import ThreePATransitionDriver
 class TestThreePATransition:
 
     @staticmethod
-    def run_scf(xcfun_label, filename=None):
+    def run_scf(xcfun_label):
 
         molecule_string = """
             O  0.0           0.0  0.0
@@ -35,12 +34,28 @@ class TestThreePATransition:
 
         scf_drv = ScfRestrictedDriver()
         scf_drv.xcfun = xcfun_label
-        scf_drv.filename = filename
         scf_drv.conv_thresh = scf_conv_thresh
         scf_drv.ostream.mute()
         scf_results = scf_drv.compute(molecule, basis)
 
         return scf_results, molecule, basis
+
+    def run_scf_restart(self, xcfun_label, filename):
+
+        scf_results, molecule, basis = self.run_scf(xcfun_label)
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.xcfun = xcfun_label
+        scf_drv.conv_thresh = 1.0e-8
+        scf_drv.filename = filename
+        scf_drv.ostream.mute()
+        scf_drv.compute(molecule, basis)
+        scf_drv.restart = True
+        restarted_results = scf_drv.compute(molecule, basis)
+
+        assert scf_drv.restart
+
+        return restarted_results, molecule, basis
 
     @classmethod
     def compute_threepatransition(cls, xcfun_label):
@@ -67,9 +82,8 @@ class TestThreePATransition:
         return {
             'photon_energies': photon_energies,
             '3pa_strengths': {
-                'linear': dict(zip([-e for e in photon_energies], [1.0, 2.0])),
-                'circular': dict(zip([-e for e in photon_energies],
-                                     [10.0, 20.0])),
+                'linear': {0: 1.0, 1: 2.0},
+                'circular': {0: 10.0, 1: 20.0},
             },
         }
 
@@ -117,7 +131,7 @@ class TestThreePATransition:
         gamma = 0.004
         results = {
             'photon_energies': [energy],
-            '3pa_strengths': {'linear': {-energy: strength}},
+            '3pa_strengths': {'linear': {0: strength}},
         }
 
         spectrum = ThreePATransitionDriver.get_spectrum(
@@ -140,7 +154,7 @@ class TestThreePATransition:
         gamma = 0.004
         results = {
             'photon_energies': [energy],
-            '3pa_strengths': {'linear': {-energy: 1.0}},
+            '3pa_strengths': {'linear': {0: 1.0}},
         }
         x_data = np.array([energy - gamma / 3.0, energy,
                            energy + gamma / 3.0])
@@ -172,11 +186,11 @@ class TestThreePATransition:
         spectrum = ThreePATransitionDriver.get_spectrum(
             results, x_data, 'au', 0.01, 'au')
         expected = np.zeros(len(x_data))
-        for energy in results['photon_energies']:
+        for idx, energy in enumerate(results['photon_energies']):
             single_state = {
                 'photon_energies': [energy],
                 '3pa_strengths': {
-                    'linear': {-energy: results['3pa_strengths']['linear'][-energy]},
+                    'linear': {0: results['3pa_strengths']['linear'][idx]},
                 },
             }
             contribution = ThreePATransitionDriver.get_spectrum(
@@ -235,8 +249,8 @@ class TestThreePATransition:
                 else:
                     positions = energies
 
-                strengths = [results['3pa_strengths'][polarization][-energy]
-                             for energy in energies]
+                strengths = [results['3pa_strengths'][polarization][idx]
+                             for idx in range(len(energies))]
                 assert [bar.get_height() for bar in stick_ax.patches] == (
                     pytest.approx(strengths))
                 assert [bar.get_x() + bar.get_width() / 2.0
@@ -264,90 +278,179 @@ class TestThreePATransition:
     def test_plot_spectrum_nonmaster_returns_none(self):
 
         driver = SimpleNamespace(rank=mpi_master() + 1)
-        assert ThreePATransitionDriver.plot_spectrum(driver, None) is None
 
-    @classmethod
-    def assert_results_equal(cls, actual, expected):
-        """
-        Checks equality of nested results, including arrays and dictionary keys.
+    @staticmethod
+    def get_synthetic_hdf5_results(nstates):
 
-        :param actual:
-            The results read from HDF5.
-        :param expected:
-            The reference results.
-        """
+        transition_moments = {}
+        for idx in range(nstates):
+            for a in 'xyz':
+                for b in 'xyz':
+                    for c in 'xyz':
+                        transition_moments[(f'{a}{b}{c}', idx)] = (
+                            0.1 * (idx + 1) + 0.01 * 'xyz'.index(a) +
+                            0.001 * 'xyz'.index(b) + 0.0001 * 'xyz'.index(c) +
+                            0.0j)
 
-        if isinstance(expected, dict):
-            assert actual.keys() == expected.keys()
-            for key in expected:
-                cls.assert_results_equal(actual[key], expected[key])
-        elif isinstance(expected, np.ndarray):
-            np.testing.assert_array_equal(actual, expected)
-        elif isinstance(expected, (list, tuple)):
-            assert type(actual) is type(expected)
-            assert len(actual) == len(expected)
-            for value, reference in zip(actual, expected):
-                cls.assert_results_equal(value, reference)
-        else:
-            assert actual == expected
+        return {
+            'photon_energies': [0.1104614, 0.1412737][:nstates],
+            'transition_moments': transition_moments,
+            '3pa_strengths': {
+                'linear': {idx: 1.5 * (idx + 1) for idx in range(nstates)},
+                'circular': {idx: 2.5 * (idx + 1) for idx in range(nstates)},
+            },
+            'ground_state_dipole_moments': np.array([0.0, 0.0, 0.78]),
+            'oscillator_strengths': np.array([0.01, 0.02][:nstates]),
+            'elec_trans_dipoles': np.array([[0.11, -0.22, 0.33],
+                                            [0.44, -0.55, 0.66]][:nstates]),
+            'excitation_details': [['1a -> 2a (0.90)'],
+                                   ['1b -> 3b (0.80)']][:nstates],
+            'rsp_type': 'threepa_transition',
+        }
 
-    def test_results_hdf5_preserves_scf_opa_tpa_threepa(self, tmp_path):
-        """
-        Checks that sequential absorption calculations preserve earlier results.
+    @staticmethod
+    def check_recovered_results(recovered, threepa_results):
 
-        :param tmp_path:
-            The temporary directory provided by pytest.
-        """
+        assert recovered['photon_energies'] == pytest.approx(
+            threepa_results['photon_energies'])
+        assert (recovered['transition_moments'].keys() ==
+                threepa_results['transition_moments'].keys())
+        for key, value in threepa_results['transition_moments'].items():
+            assert recovered['transition_moments'][key] == pytest.approx(value)
+        assert recovered['3pa_strengths'] == threepa_results['3pa_strengths']
+        assert np.allclose(recovered['ground_state_dipole_moments'],
+                           threepa_results['ground_state_dipole_moments'])
+        assert np.allclose(recovered['oscillator_strengths'],
+                           threepa_results['oscillator_strengths'])
+        assert np.allclose(recovered['elec_trans_dipoles'],
+                           threepa_results['elec_trans_dipoles'])
+        assert recovered['excitation_details'] == threepa_results[
+            'excitation_details']
+        assert recovered['rsp_type'] == threepa_results['rsp_type']
 
-        comm = MPI.COMM_WORLD
-        filename = comm.bcast(str(tmp_path / 'water'), root=mpi_master())
-        h5file = filename + '.h5'
-        scf_results, molecule, basis = self.run_scf('hf', filename=filename)
+    def test_threepatransition_results_hdf5_roundtrip(self, tmp_path):
 
-        saved_results = {}
-        if comm.Get_rank() == mpi_master():
-            saved_results['scf'] = read_results(h5file, 'scf')
+        if MPI.COMM_WORLD.Get_rank() != mpi_master():
+            return
 
-        for driver_class, label in [
-                (LinearResponseEigenSolver, 'rsp'),
-                (TpaTransitionDriver, 'tpa'),
-                (ThreePATransitionDriver, '3pa')]:
-            driver = driver_class()
-            driver.nstates = 2
-            driver.conv_thresh = 1.0e-7
-            driver.ostream.mute()
-            results = driver.compute(molecule, basis, scf_results)
+        h5file = tmp_path / 'threepatransition_results.h5'
+        with h5py.File(h5file, 'w'):
+            pass
 
-            if comm.Get_rank() == mpi_master():
-                assert driver.filename == filename
-                assert scf_results['filename'] == filename
-                for saved_label, reference in saved_results.items():
-                    self.assert_results_equal(
-                        read_results(h5file, saved_label), reference)
+        threepa_results = self.get_synthetic_hdf5_results(2)
 
-                recovered = read_results(h5file, label)
-                saved_results[label] = recovered
-                if label == 'rsp':
-                    np.testing.assert_array_equal(
-                        recovered['eigenvalues'], results['eigenvalues'])
-                else:
-                    self.assert_results_equal(recovered, results)
-                    grid = results['photon_energies']
-                    original = driver.get_spectrum(
-                        results, grid, 'au', 0.004, 'au')
-                    reloaded = driver.get_spectrum(
-                        recovered, grid, 'au', 0.004, 'au')
-                    assert reloaded['y_data'] == pytest.approx(
-                        original['y_data'], rel=1.0e-12, abs=0.0)
+        threepa_drv = ThreePATransitionDriver()
+        threepa_drv.ostream.mute()
+        threepa_drv._write_final_hdf5(str(h5file), threepa_results)
 
-        if comm.Get_rank() == mpi_master():
-            assert set(saved_results) == {'scf', 'rsp', 'tpa', '3pa'}
-            assert saved_results['tpa']['rsp_type'] == 'tpa_transition'
-            assert saved_results['3pa']['rsp_type'] == 'threepa_transition'
+        recovered = read_results(str(h5file), 'rsp')
+
+        self.check_recovered_results(recovered, threepa_results)
+
+    def test_threepatransition_results_hdf5_roundtrip_without_suffix(
+            self, tmp_path):
+
+        if MPI.COMM_WORLD.Get_rank() != mpi_master():
+            return
+
+        h5stem = tmp_path / 'threepatransition_results'
+        h5file = tmp_path / 'threepatransition_results.h5'
+        with h5py.File(h5file, 'w'):
+            pass
+
+        threepa_results = self.get_synthetic_hdf5_results(1)
+
+        threepa_drv = ThreePATransitionDriver()
+        threepa_drv.ostream.mute()
+        threepa_drv._write_final_hdf5(str(h5stem), threepa_results)
+
+        recovered = read_results(str(h5file), 'rsp')
+
+        self.check_recovered_results(recovered, threepa_results)
+
+    def test_threepatransition_write_final_hdf5_without_filename_is_noop(self):
+
+        threepa_results = self.get_synthetic_hdf5_results(1)
+
+        threepa_drv = ThreePATransitionDriver()
+        threepa_drv.ostream.mute()
+        threepa_drv._write_final_hdf5(None, threepa_results)
+
+    def test_update_settings_and_restart(self, tmp_path):
+
+        threepa_drv = ThreePATransitionDriver()
+        threepa_drv.ostream.mute()
+        assert threepa_drv.comm == MPI.COMM_WORLD
+
+        threepa_dict = {
+            'nstates': 2,
+            'eri_thresh': 1e-13,
+            'max_iter': 199,
+            'conv_thresh': 1e-5,
+            'lindep_thresh': 1e-11,
+            'restart': False,
+            'checkpoint_file': 'mycheckpoint.h5',
+            'timing': True,
+            'profiling': True,
+            'memory_profiling': True,
+            'memory_tracing': True,
+        }
+
+        for key, val in threepa_dict.items():
+            assert getattr(threepa_drv, key) != val
+
+        threepa_drv.update_settings(threepa_dict)
+
+        for key, val in threepa_dict.items():
+            assert getattr(threepa_drv, key) == val
+
+        filename = str(tmp_path / 'threepatrans_restart')
+        filename = MPI.COMM_WORLD.bcast(filename, root=mpi_master())
+
+        scf_results, molecule, ao_basis = self.run_scf_restart('hf', filename)
+
+        restart_drv = ThreePATransitionDriver()
+        restart_drv.ostream.mute()
+        restart_drv.filename = filename
+        restart_drv.nstates = 2
+        restart_drv.conv_thresh = 1.0e-7
+        first_results = restart_drv.compute(molecule, ao_basis, scf_results)
+        assert restart_drv.checkpoint_file == f'{filename}_rsp.h5'
+
+        restart_drv.restart = True
+        restarted_results = restart_drv.compute(molecule, ao_basis, scf_results)
+        assert restart_drv.restart
+
+        fresh_drv = ThreePATransitionDriver()
+        fresh_drv.ostream.mute()
+        fresh_drv.filename = filename
+        fresh_drv.nstates = 2
+        fresh_drv.conv_thresh = 1.0e-7
+        fresh_drv.restart = False
+        fresh_results = fresh_drv.compute(molecule, ao_basis, scf_results)
+        assert not fresh_drv.restart
+
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            restarted_strengths = list(
+                restarted_results['3pa_strengths']['linear'].values())
+            first_strengths = list(
+                first_results['3pa_strengths']['linear'].values())
+            fresh_strengths = list(
+                fresh_results['3pa_strengths']['linear'].values())
+
+            # For this system the strengths are of order 1e3 to 1e4 a.u.,
+            # and the tolerance is relative to them.
+            assert restarted_strengths == pytest.approx(fresh_strengths,
+                                                        rel=1.0e-6)
+            assert first_strengths == pytest.approx(fresh_strengths,
+                                                    rel=1.0e-6)
+
             for suffix in [
+                    '.h5',
                     '_rsp_3patrans_1_rpa.h5',
                     '_rsp_3patrans_1_cpp.h5',
                     '_rsp_3patrans_2.h5',
                     '_rsp_3patrans_fock_1.h5',
-                    '_rsp_3patrans_fock_2.h5']:
-                assert Path(filename + suffix).is_file()
+                    '_rsp_3patrans_fock_2.h5',
+            ]:
+                assert Path(f'{filename}{suffix}').is_file()

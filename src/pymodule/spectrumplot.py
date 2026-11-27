@@ -1055,9 +1055,9 @@ def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
         If True, overlay strengths in atomic units on a secondary axis.
     :param strength_key:
         The result dictionary key containing polarization-resolved
-        strengths, either 'tpa_strengths' or '3pa_strengths'. Strength
-        channels can be indexed sequences or dictionaries keyed by
-        negative photon energies in atomic units.
+        strengths, either 'tpa_strengths' or '3pa_strengths'. Each
+        polarization channel is indexed by state, in the order of
+        'photon_energies'.
     :param label:
         The process name used in the title, strength-axis label, and
         legend, for example 'TPA' or '3PA'.
@@ -1098,11 +1098,10 @@ def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
         else:
             stick_x = photon_energies
 
-        channel = rsp_results[strength_key][polarization.lower()]
-        if isinstance(channel, dict):
-            strengths = [channel[-float(e)] for e in photon_energies]
-        else:
-            strengths = [channel[idx] for idx in range(len(photon_energies))]
+        strengths = [
+            rsp_results[strength_key][polarization.lower()][idx]
+            for idx in range(len(photon_energies))
+        ]
 
         ax2 = ax.twinx()
         if len(stick_x) > 1:
