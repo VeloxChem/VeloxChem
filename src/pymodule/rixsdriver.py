@@ -63,8 +63,9 @@ class RixsDriver(LinearSolver):
 
     Instance variables:
         - photon_energy: Incoming photon energies (a.u.).
-        - num_resonant_energies: Number of lowest core resonances whose 
-          energies are used as incoming photon energies (alternative to photon_energy).
+        - num_resonant_energies: Number of lowest core resonances whose
+          energies are used as incoming photon energies (alternative to
+          photon_energy).
         - theta: Angle between incident polarization
           and outgoing propagation vectors (rad.).
         - gamma: Life-time broadening (FWHM) (a.u.).
@@ -143,8 +144,8 @@ class RixsDriver(LinearSolver):
             'num_virtual_orbitals':
                 ('int', 'number of involved virtual orbitals'),
             'num_resonant_energies':
-                ('int', 'number of core resonances to take as '
-                'incoming photon energies'),
+                ('int', 'number of core resonances to take as ' +
+                    'incoming photon energies'),
         })
 
     @property
@@ -171,8 +172,9 @@ class RixsDriver(LinearSolver):
         if method_dict is None:
             method_dict = {}
 
-        assert_msg_critical(not ('photon_energy' in rsp_dict and
-                                  'num_resonant_energies' in rsp_dict),
+        assert_msg_critical(
+            not ('photon_energy' in rsp_dict and
+                 'num_resonant_energies' in rsp_dict),
             'RixsDriver.update_settings: give either photon_energy or '
             'num_resonant_energies, not both.')
 
@@ -712,13 +714,17 @@ class RixsDriver(LinearSolver):
             Energy of the final (valence) excited state. If None,
             the elastic line is computed.
         :param intermediate_tdens:
-            Transition density from ground to
-            intermediate (core) excited state (MO).
+            Transition density from ground to intermediate (core)
+            excited state, occupied-virtual block in the MO basis.
         :param final_tdens:
-            Transition density matrix from
-            intermediate to final excited state (MO).
+            Transition density from intermediate to final excited
+            state as a tuple (occupied-occupied block,
+            virtual-virtual block) in the MO basis. If None, the
+            elastic line is computed.
         :param dipole_integrals:
-            Electric dipole integrals (length gauge) in MO-basis.
+            Electric dipole integrals (length gauge) in the MO basis
+            as a tuple (occupied-occupied, occupied-virtual,
+            virtual-virtual), each of shape (3, n, m).
 
         :return:
             The scattering amplitude tensor: shape = (3,3)
@@ -729,7 +735,7 @@ class RixsDriver(LinearSolver):
         e_n = 1.0 / (omega - (core_eigenvalue + 1j * gamma_hwhm))
 
         gs_exc_tdipole = np.array([np.sum(intermediate_tdens * d_ov[i])
-                                    for i in range(3)])
+                                   for i in range(3)])
 
         if val_eigenvalue is None or final_tdens is None:
             # Elastic line, note that the term prop. to A^2 is not included
@@ -944,7 +950,10 @@ class RixsDriver(LinearSolver):
             The dexcitation matrix (core-excited state).
 
         :return:
-            The ground-to-core and core-to-valence transition densities.
+            The ground-to-core transition density (occupied-virtual
+            block) and the core-to-valence transition density as a
+            tuple (occupied-occupied block, virtual-virtual block),
+            all in the MO basis.
         """
 
         gs_to_core = np.sqrt(2.0) * (z_core - y_core)
