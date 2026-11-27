@@ -80,10 +80,10 @@ class TestThreePATransition:
 
         photon_energies = [0.123456789012345, 0.178901234567890]
         return {
-            'photon_energies': photon_energies,
+            'photon_energies': np.array(photon_energies),
             '3pa_strengths': {
-                'linear': {0: 1.0, 1: 2.0},
-                'circular': {0: 10.0, 1: 20.0},
+                'linear': np.array([1.0, 2.0]),
+                'circular': np.array([10.0, 20.0]),
             },
         }
 
@@ -130,8 +130,8 @@ class TestThreePATransition:
         strength = 2.5e6
         gamma = 0.004
         results = {
-            'photon_energies': [energy],
-            '3pa_strengths': {'linear': {0: strength}},
+            'photon_energies': np.array([energy]),
+            '3pa_strengths': {'linear': np.array([strength])},
         }
 
         spectrum = ThreePATransitionDriver.get_spectrum(
@@ -153,8 +153,8 @@ class TestThreePATransition:
         energy = 0.123456789012345
         gamma = 0.004
         results = {
-            'photon_energies': [energy],
-            '3pa_strengths': {'linear': {0: 1.0}},
+            'photon_energies': np.array([energy]),
+            '3pa_strengths': {'linear': np.array([1.0])},
         }
         x_data = np.array([energy - gamma / 3.0, energy,
                            energy + gamma / 3.0])
@@ -188,9 +188,9 @@ class TestThreePATransition:
         expected = np.zeros(len(x_data))
         for idx, energy in enumerate(results['photon_energies']):
             single_state = {
-                'photon_energies': [energy],
+                'photon_energies': np.array([energy]),
                 '3pa_strengths': {
-                    'linear': {0: results['3pa_strengths']['linear'][idx]},
+                    'linear': results['3pa_strengths']['linear'][idx:idx + 1],
                 },
             }
             contribution = ThreePATransitionDriver.get_spectrum(
@@ -278,26 +278,26 @@ class TestThreePATransition:
     def test_plot_spectrum_nonmaster_returns_none(self):
 
         driver = SimpleNamespace(rank=mpi_master() + 1)
+        assert ThreePATransitionDriver.plot_spectrum(driver, None) is None
 
     @staticmethod
     def get_synthetic_hdf5_results(nstates):
 
-        transition_moments = {}
+        transition_moments = np.zeros((nstates, 3, 3, 3), dtype='complex128')
         for idx in range(nstates):
-            for a in 'xyz':
-                for b in 'xyz':
-                    for c in 'xyz':
-                        transition_moments[(f'{a}{b}{c}', idx)] = (
-                            0.1 * (idx + 1) + 0.01 * 'xyz'.index(a) +
-                            0.001 * 'xyz'.index(b) + 0.0001 * 'xyz'.index(c) +
-                            0.0j)
+            for i in range(3):
+                for j in range(3):
+                    for k in range(3):
+                        transition_moments[idx, i, j, k] = (
+                            0.1 * (idx + 1) + 0.01 * i + 0.001 * j +
+                            0.0001 * k)
 
         return {
-            'photon_energies': [0.1104614, 0.1412737][:nstates],
+            'photon_energies': np.array([0.1104614, 0.1412737][:nstates]),
             'transition_moments': transition_moments,
             '3pa_strengths': {
-                'linear': {idx: 1.5 * (idx + 1) for idx in range(nstates)},
-                'circular': {idx: 2.5 * (idx + 1) for idx in range(nstates)},
+                'linear': np.array([1.5, 3.0][:nstates]),
+                'circular': np.array([2.5, 5.0][:nstates]),
             },
             'ground_state_dipole_moments': np.array([0.0, 0.0, 0.78]),
             'oscillator_strengths': np.array([0.01, 0.02][:nstates]),
@@ -313,11 +313,12 @@ class TestThreePATransition:
 
         assert recovered['photon_energies'] == pytest.approx(
             threepa_results['photon_energies'])
-        assert (recovered['transition_moments'].keys() ==
-                threepa_results['transition_moments'].keys())
-        for key, value in threepa_results['transition_moments'].items():
-            assert recovered['transition_moments'][key] == pytest.approx(value)
-        assert recovered['3pa_strengths'] == threepa_results['3pa_strengths']
+        assert np.allclose(recovered['transition_moments'],
+                           threepa_results['transition_moments'])
+        for polarization in ['linear', 'circular']:
+            assert np.allclose(
+                recovered['3pa_strengths'][polarization],
+                threepa_results['3pa_strengths'][polarization])
         assert np.allclose(recovered['ground_state_dipole_moments'],
                            threepa_results['ground_state_dipole_moments'])
         assert np.allclose(recovered['oscillator_strengths'],
@@ -431,12 +432,9 @@ class TestThreePATransition:
         assert not fresh_drv.restart
 
         if MPI.COMM_WORLD.Get_rank() == mpi_master():
-            restarted_strengths = list(
-                restarted_results['3pa_strengths']['linear'].values())
-            first_strengths = list(
-                first_results['3pa_strengths']['linear'].values())
-            fresh_strengths = list(
-                fresh_results['3pa_strengths']['linear'].values())
+            restarted_strengths = list(restarted_results['3pa_strengths']['linear'])
+            first_strengths = list(first_results['3pa_strengths']['linear'])
+            fresh_strengths = list(fresh_results['3pa_strengths']['linear'])
 
             # For this system the strengths are of order 1e3 to 1e4 a.u.,
             # and the tolerance is relative to them.

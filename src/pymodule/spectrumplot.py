@@ -997,7 +997,7 @@ def plot_tpa_transition_spectrum(rsp_results,
 
     return _plot_multiphoton_transition_spectrum(
         rsp_results, spectrum, x_unit, polarization, ax, show_sticks,
-        'tpa_strengths', 'TPA')
+        'tpa_strengths', 'TPA', 'plot_tpa_transition_spectrum')
 
 
 def plot_threepa_transition_spectrum(rsp_results,
@@ -1030,12 +1030,12 @@ def plot_threepa_transition_spectrum(rsp_results,
 
     return _plot_multiphoton_transition_spectrum(
         rsp_results, spectrum, x_unit, polarization, ax, show_sticks,
-        '3pa_strengths', '3PA')
+        '3pa_strengths', '3PA', 'plot_threepa_transition_spectrum')
 
 
 def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
                                          polarization, ax, show_sticks,
-                                         strength_key, label):
+                                         strength_key, label, func_name):
     """
     Plot a multiphoton transition spectrum and optional strength sticks.
 
@@ -1061,6 +1061,9 @@ def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
     :param label:
         The process name used in the title, strength-axis label, and
         legend, for example 'TPA' or '3PA'.
+    :param func_name:
+        The name of the public plotting function, used as the prefix of
+        error messages.
 
     :return:
         The matplotlib axis object.
@@ -1070,11 +1073,11 @@ def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
 
     assert_msg_critical(
         x_unit.lower() in ['au', 'ev', 'nm'],
-        f'{label} transition spectrum: x_unit should be au, ev or nm')
+        f'{func_name}: x_unit should be au, ev or nm')
 
     assert_msg_critical(
         polarization.lower() in ['linear', 'circular'],
-        f'{label} transition spectrum: polarization should be linear or circular')
+        f'{func_name}: polarization should be linear or circular')
 
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 5))

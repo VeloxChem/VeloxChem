@@ -50,13 +50,7 @@ class Test3PASmall:
         }[ri]
 
         if MPI.COMM_WORLD.Get_rank() == mpi_master():
-            lin_3pa_str = np.array([
-                val.real for key, val in three_pa_results['3pa_strengths']
-                ['linear'].items()
-            ])
-            cir_3pa_str = np.array([
-                val.real for key, val in three_pa_results['3pa_strengths']
-                ['circular'].items()
-            ])
+            lin_3pa_str = three_pa_results['3pa_strengths']['linear']
+            cir_3pa_str = three_pa_results['3pa_strengths']['circular']
             assert np.max(np.abs(lin_3pa_str - ref_lin_3pa_str)) < 0.1
             assert np.max(np.abs(cir_3pa_str - ref_cir_3pa_str)) < 0.1

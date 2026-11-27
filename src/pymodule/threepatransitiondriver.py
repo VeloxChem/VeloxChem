@@ -588,7 +588,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         au2gm = (4.0 * np.pi**3 * alpha * a0**8) / (3.0 * c**2 * gamma) * 1.0e+50
 
         if self.rank == mpi_master():
-            tpa_strengths = {'linear': {}, 'circular': {}}
+            tpa_strengths_np = {'linear': [], 'circular': []}
             # tpa_cross_sections = {'linear': {}, 'circular': {}}
 
             for w_ind, w in enumerate(freqs):
@@ -609,8 +609,8 @@ class ThreePATransitionDriver(NonlinearSolver):
                 D_linear = 2.0 * Dg + 3.0 * Df
                 D_circular = 5.0 * Dg - 3.0 * Df
 
-                tpa_strengths['linear'][w_ind] = D_linear
-                tpa_strengths['circular'][w_ind] = D_circular
+                tpa_strengths_np['linear'].append(D_linear)
+                tpa_strengths_np['circular'].append(D_circular)
 
                 # TODO: double check 3PA cross-sections
 
@@ -618,6 +618,9 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # w is negative here; use positive photon energy in the cube.
                 # tpa_cross_sections['linear'][w_ind] = au2gm * (-w)**3 * D_linear
                 # tpa_cross_sections['circular'][w_ind] = au2gm * (-w)**3 * D_circular
+
+            tpa_strengths_np['linear'] = np.array(tpa_strengths_np['linear'])
+            tpa_strengths_np['circular'] = np.array(tpa_strengths_np['circular'])
 
             profiler.check_memory_usage('End of 3PA')
 
@@ -629,10 +632,15 @@ class ThreePATransitionDriver(NonlinearSolver):
             #        if abc == f"{a_target}{b_target}{c_target}":
             #            print(f"{key}: {value}")
 
+            T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
+            for (abc, w_ind), T_abc in T_tensors.items():
+                i, j, k = ('xyz'.index(comp) for comp in abc)
+                T_tensors_np[w_ind, i, j, k] = T_abc
+
             ret_dict = {
-                'photon_energies': [float(-w) for w in freqs],
-                'transition_moments': T_tensors,
-                '3pa_strengths': tpa_strengths,
+                'photon_energies': np.array([float(-w) for w in freqs]),
+                'transition_moments': T_tensors_np,
+                '3pa_strengths': tpa_strengths_np,
                 'ground_state_dipole_moments':scf_prop.get_property('dipole moment')
             }
 
@@ -2156,12 +2164,8 @@ class ThreePATransitionDriver(NonlinearSolver):
                 row_values = [f'  {w_ind + 1:<5d}', f'{3 * w * hartree_in_ev():>11.5f} eV']
 
                 for label in tensor_labels:
-                    tensor_key = (label, w_ind)
-
-                    if tensor_key in T_tensors:
-                        row_values.append(f'{T_tensors[tensor_key].real:11.4f}')
-                    else:
-                        row_values.append(f'{"N/A":>11s}')
+                    i, j, k = ('xyz'.index(comp) for comp in label)
+                    row_values.append(f'{T_tensors[w_ind][i, j, k].real:11.4f}')
 
                 self.ostream.print_header(' '.join(row_values))  # Print row data
 

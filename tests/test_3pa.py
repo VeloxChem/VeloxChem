@@ -116,14 +116,11 @@ class Test3PA:
             for (component, ref_freq), ref_value in ref_result.items():
 
                 state_idx = frequency_to_state[ref_freq]
-                key = (component, state_idx)
-
-                assert key in transition_moments, (
-                    f'Missing 3PA tensor {key}'
-                )
+                i, j, k = ('xyz'.index(comp) for comp in component)
 
                 assert abs(
-                    abs(transition_moments[key]) - abs(ref_value).real
+                    abs(transition_moments[state_idx, i, j, k]) -
+                    abs(ref_value).real
                 ) < 1.0e-4
 
 
