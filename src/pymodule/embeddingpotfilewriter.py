@@ -527,10 +527,10 @@ class EmbeddingPotfileWriter:
                                        dtype=object),
                 "resids": np.asarray(snapshot.get(f"{region}_resids", []),
                                      dtype=int),
-                "resindices": np.asarray(snapshot.get(
-                    f"{region}_resindices",
-                    snapshot.get(f"{region}_resids", [])),
-                                         dtype=int),
+                "resindices": np.asarray(
+                    snapshot.get(f"{region}_resindices",
+                                 snapshot.get(f"{region}_resids", [])),
+                    dtype=int),
                 "resnames": np.asarray(snapshot.get(f"{region}_resnames", []),
                                        dtype=object),
                 "atom_names": np.asarray(snapshot.get(f"{region}_atom_names",

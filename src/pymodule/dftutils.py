@@ -135,10 +135,10 @@ def get_optimal_grid_box_size(nbf):
 
 
 def get_response_fock_xc_density_memory(molecule,
-                                      basis,
-                                      dft_dict,
-                                      xcfun,
-                                      xc_screening_threshold=None):
+                                        basis,
+                                        dft_dict,
+                                        xcfun,
+                                        xc_screening_threshold=None):
     """
     Gets the memory the exchange-correlation part of a response Fock build
     (integrate_fxc_fock, integrate_kxc_fock, integrate_kxclxc_fock) holds on

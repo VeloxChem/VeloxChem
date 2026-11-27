@@ -1034,8 +1034,8 @@ def plot_threepa_transition_spectrum(rsp_results,
 
 
 def _plot_multiphoton_transition_spectrum(rsp_results, spectrum, x_unit,
-                                         polarization, ax, show_sticks,
-                                         strength_key, label, func_name):
+                                          polarization, ax, show_sticks,
+                                          strength_key, label, func_name):
     """
     Plot a multiphoton transition spectrum and optional strength sticks.
 

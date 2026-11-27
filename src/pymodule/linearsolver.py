@@ -2825,8 +2825,8 @@ class LinearSolver:
         """
 
         return ri_jk_fock_matrices(self, basis, dens_factors,
-                                          exchange_scaling_factor,
-                                          erf_exchange_scaling_factor)
+                                   exchange_scaling_factor,
+                                   erf_exchange_scaling_factor)
 
     def _comp_lr_fock_unrestricted(self,
                                    dens,

@@ -895,5 +895,3 @@ def environment_compatibility_sanity_check(obj):
     err_msg += "'point_charges' and 'electric_field' with 'pressure' "
     err_msg += "(GOSTSHYP)."
     assert_msg_critical(False, err_msg)
-
-

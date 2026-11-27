@@ -781,13 +781,12 @@ class NonlinearSolver:
         # three-time ones, cut from two arrays with strides of their own and
         # carrying two different block structures between them.
         if not isinstance(dens_factors, dict):
-            return ri_jk_slice_factors(dens_factors, batch_start,
-                                              batch_end)
+            return ri_jk_slice_factors(dens_factors, batch_start, batch_end)
 
         batch_factors = {
             'third':
                 ri_jk_slice_factors(dens_factors['third'], batch_start,
-                                           batch_end)
+                                    batch_end)
         }
 
         second = dens_factors.get('second')

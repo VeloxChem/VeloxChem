@@ -517,11 +517,11 @@ def _spin_factors(dens_factors, spin):
 
 
 def ri_jk_fock_matrices_unrestricted(solver,
-                               basis,
-                               dens_factors_alpha,
-                               dens_factors_beta,
-                               exchange_scaling_factor,
-                               erf_exchange_scaling_factor=0.0):
+                                     basis,
+                                     dens_factors_alpha,
+                                     dens_factors_beta,
+                                     exchange_scaling_factor,
+                                     erf_exchange_scaling_factor=0.0):
     """
     Computes the two-electron part for a batch of factorised densities of an
     unrestricted reference.
@@ -692,7 +692,7 @@ def _packed(array):
 
 
 def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
-                  erf_exchange_scaling_factor=0.0):
+                        erf_exchange_scaling_factor=0.0):
     """
     Computes the two-electron part for a batch of factorised densities.
 

@@ -2166,8 +2166,8 @@ class ThreePATransitionDriver(NonlinearSolver):
         y_data = np.zeros_like(x_au)
         for energy, strength in zip(energies, strengths):
             # Normalized in total excitation energy, with HWHM gamma.
-            line_shape = gamma / (np.pi *
-                ((3.0 * energy - 3.0 * x_au)**2 + gamma**2))
+            line_shape = gamma / (
+                np.pi * ((3.0 * energy - 3.0 * x_au)**2 + gamma**2))
             y_data += prefactor * x_au**3 * strength * line_shape
 
         return {
