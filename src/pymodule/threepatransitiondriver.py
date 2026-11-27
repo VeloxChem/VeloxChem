@@ -1966,7 +1966,7 @@ class ThreePATransitionDriver(NonlinearSolver):
 
             title = '  {:<9s}{:>13s}'.format('State', 'Photon Energy')
             for label in group:
-                title += '{:>11s}'.format(f'T{label}  ')
+                title += ' {:>11s}'.format(f'T{label}  ')
             self.ostream.print_header(title.ljust(width))
             self.ostream.print_header('-' * width)
 
@@ -1975,7 +1975,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 exec_str += '{:11.6f} eV'.format(w * hartree_in_ev())
                 for label in group:
                     i, j, k = ('xyz'.index(comp) for comp in label)
-                    exec_str += '{:11.4f}'.format(T_tensors[w_ind][i, j, k])
+                    exec_str += ' {:11.4f}'.format(T_tensors[w_ind][i, j, k])
                 self.ostream.print_header(exec_str.ljust(width))
             self.ostream.print_blank()
 
