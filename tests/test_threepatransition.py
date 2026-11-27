@@ -10,6 +10,7 @@ from veloxchem.veloxchemlib import (mpi_master, hartree_in_ev,
                                     fine_structure_constant)
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
+from veloxchem.outputstream import OutputStream
 from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.resultsio import read_results
 from veloxchem.threepatransitiondriver import ThreePATransitionDriver
@@ -200,6 +201,35 @@ class TestThreePATransition:
         assert spectrum['y_data'] == pytest.approx(
             expected, rel=1.0e-12, abs=0.0)
 
+    @pytest.mark.parametrize('section', ['all', 'summary'])
+    @pytest.mark.parametrize('max_states', [1, None])
+    def test_print_results(self, threepa_results, tmp_path, section,
+                           max_states):
+
+        if MPI.COMM_WORLD.Get_rank() != mpi_master():
+            return
+
+        outfile = tmp_path / 'threepatransition_print.out'
+        threepa_drv = ThreePATransitionDriver(MPI.COMM_WORLD,
+                                              OutputStream(outfile))
+        threepa_drv.print_results(threepa_results, section=section,
+                                  max_states=max_states)
+        threepa_drv.ostream.flush()
+
+        printed = outfile.read_text()
+        assert '3PA Transition Summary' in printed
+        assert '3PA Str. (Linear)' in printed
+        assert '3PA Str. (Circular)' in printed
+        assert 'OPA Osc. Str.' in printed
+        if section == 'all':
+            assert 'Components of 3PA Transition Moments' in printed
+        elif section == 'summary':
+            assert 'Components of 3PA Transition Moments' not in printed
+        if max_states == 1:
+            assert 'additional state(s) omitted' in printed
+        elif max_states is None:
+            assert 'additional state(s) omitted' not in printed
+
     @pytest.mark.parametrize('x_unit', ['au', 'ev', 'nm'])
     @pytest.mark.parametrize('polarization', ['linear', 'circular'])
     @pytest.mark.parametrize('show_sticks', [True, False])
@@ -283,7 +313,7 @@ class TestThreePATransition:
     @staticmethod
     def get_synthetic_hdf5_results(nstates):
 
-        transition_moments = np.zeros((nstates, 3, 3, 3), dtype='complex128')
+        transition_moments = np.zeros((nstates, 3, 3, 3))
         for idx in range(nstates):
             for i in range(3):
                 for j in range(3):

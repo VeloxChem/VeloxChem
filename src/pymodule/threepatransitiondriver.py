@@ -359,6 +359,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                                                  scf_results, molecule, ao_basis,
                                                  profiler, Xf)
 
+        self.ostream.print_blank()
         valstr = '*** Time spent in 3PA response calculation: '
         valstr += '{:.2f} sec ***'.format(time.time() - start_time)
         self.ostream.print_header(valstr)
@@ -374,12 +375,17 @@ class ThreePATransitionDriver(NonlinearSolver):
         self._release_freed_memory()
 
         if self.rank == mpi_master():
+            # add OPA results
             ret_dict.update({
                 'oscillator_strengths': oscillator_strengths,
                 'elec_trans_dipoles': elec_trans_dipoles,
                 'excitation_details': excitation_details,
             })
+
+            # add rsp type
             ret_dict.update({'rsp_type': 'threepa_transition'})
+
+            self.print_results(ret_dict)
 
             if self.filename is not None:
                 self._write_final_hdf5(self.filename, ret_dict)
@@ -571,12 +577,6 @@ class ThreePATransitionDriver(NonlinearSolver):
         #         eigvals, eigvecs = np.linalg.eigh(tensor)
         #         diagonalized_tensors[key] = np.diag(eigvals)
 
-        self.ostream.print_blank()
-        w_str = 'Summary of Three-photon Absorption'
-        self.ostream.print_header(w_str)
-        self.ostream.print_header('=' * (len(w_str) + 2))
-        self.ostream.print_blank()
-
         # EXPERIMENTAL/UNVALIDATED 3PA conversion: do not report cross sections.
         # Standard GM units apply to 2PA, not 3PA.
         # a0 in cm, c in cm/s, gamma (0.1 eV) in au
@@ -588,21 +588,41 @@ class ThreePATransitionDriver(NonlinearSolver):
         au2gm = (4.0 * np.pi**3 * alpha * a0**8) / (3.0 * c**2 * gamma) * 1.0e+50
 
         if self.rank == mpi_master():
+            T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
+            for (abc, w_ind), T_abc in T_tensors.items():
+                i, j, k = ('xyz'.index(comp) for comp in abc)
+                T_tensors_np[w_ind, i, j, k] = T_abc
+
+            abs_tol = 1.0e-10
+            rel_tol = 1.0e-8
+            for w_ind in range(len(freqs)):
+                real_norm = np.linalg.norm(T_tensors_np[w_ind].real)
+                imag_norm = np.linalg.norm(T_tensors_np[w_ind].imag)
+                assert_msg_critical(
+                    imag_norm <= abs_tol + rel_tol * real_norm,
+                    'ThreePATransitionDriver: unexpected imaginary part in '
+                    f'3PA transition tensor for excited state {w_ind} '
+                    f'(||Im||_F = {imag_norm:.3e}, '
+                    f'||Re||_F = {real_norm:.3e}, '
+                    f'abs_tol = {abs_tol:.1e}, rel_tol = {rel_tol:.1e})')
+
+            T_tensors_np = T_tensors_np.real.copy()
+
             tpa_strengths_np = {'linear': [], 'circular': []}
             # tpa_cross_sections = {'linear': {}, 'circular': {}}
 
             for w_ind, w in enumerate(freqs):
                 Df = 0.0
                 Dg = 0.0
-                for i in 'xyz':
-                    for j in 'xyz':
-                        for k in 'xyz':
-                            Tiij = T_tensors[(f"{i}{i}{j}", w_ind)]
-                            Tkkj = T_tensors[(f"{k}{k}{j}", w_ind)]
-                            Tijk = T_tensors[(f"{i}{j}{k}", w_ind)]
+                for i in range(3):
+                    for j in range(3):
+                        for k in range(3):
+                            Tiij = T_tensors_np[w_ind, i, i, j]
+                            Tkkj = T_tensors_np[w_ind, k, k, j]
+                            Tijk = T_tensors_np[w_ind, i, j, k]
 
-                            Df += (Tiij * Tkkj).real
-                            Dg += (Tijk * Tijk).real
+                            Df += Tiij * Tkkj
+                            Dg += Tijk * Tijk
                 Df /= 35.0
                 Dg /= 35.0
 
@@ -632,11 +652,6 @@ class ThreePATransitionDriver(NonlinearSolver):
             #        if abc == f"{a_target}{b_target}{c_target}":
             #            print(f"{key}: {value}")
 
-            T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
-            for (abc, w_ind), T_abc in T_tensors.items():
-                i, j, k = ('xyz'.index(comp) for comp in abc)
-                T_tensors_np[w_ind, i, j, k] = T_abc
-
             ret_dict = {
                 'photon_energies': np.array([float(-w) for w in freqs]),
                 'transition_moments': T_tensors_np,
@@ -644,11 +659,9 @@ class ThreePATransitionDriver(NonlinearSolver):
                 'ground_state_dipole_moments':scf_prop.get_property('dipole moment')
             }
 
-            self._print_results(ret_dict)
-
             return ret_dict
         else:
-            return None, None, None, None
+            return None
 
     def get_es4(self, wi, N, fo, fo2, nocc, norb, D0,Xf):
         """
@@ -1913,27 +1926,131 @@ class ThreePATransitionDriver(NonlinearSolver):
         self.ostream.print_blank()
         self.ostream.flush()
 
-    def _print_component(self, value, width):
+    def _print_summary(self, rsp_results, max_states=None):
         """
-        Prints QRF component.
+        Prints a compact summary of 3PA transition results.
 
-        :param value:
-            The complex value
-        :param width:
-            The width for the output
+        :param rsp_results:
+            A dictionary containing the results of response calculation.
+        :param max_states:
+            Optional maximum number of states to print.
         """
 
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'x', value[0][0].real, value[0][1].real, value[0][2].real)
-        self.ostream.print_header(w_str.ljust(width))
+        width = 92
+        freqs = rsp_results['photon_energies']
+        linear_strengths = rsp_results['3pa_strengths']['linear']
+        circular_strengths = rsp_results['3pa_strengths']['circular']
+        oscillator_strengths = rsp_results['oscillator_strengths']
 
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'y', value[1][0].real, value[1][1].real, value[1][2].real)
-        self.ostream.print_header(w_str.ljust(width))
+        num_states = len(freqs)
+        if max_states is None:
+            states_to_print = num_states
+        else:
+            assert_msg_critical(
+                isinstance(max_states, int) and max_states > 0,
+                'ThreePATransitionDriver.print_results: max_states should be a positive integer.'
+            )
+            states_to_print = min(num_states, max_states)
 
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'z', value[2][0].real, value[2][1].real, value[2][2].real)
-        self.ostream.print_header(w_str.ljust(width))
+        self.ostream.print_blank()
+        title = '3PA Transition Summary'
+        self.ostream.print_header(title)
+        self.ostream.print_header('-' * width)
+
+        header = '{:>7s} {:>16s} {:>22} {:>22} {:>18}'.format(
+            'State', 'Photon Energy', '3PA Str. (Linear)', '3PA Str. (Circular)', 'OPA Osc. Str.')
+        self.ostream.print_header(header.ljust(width))
+        self.ostream.print_header('-' * width)
+
+        for state_ind in range(states_to_print):
+            line = '{:>7d} {:>13.6f} eV {:>18.6f} {:>22.6f} {:>18.4f}'.format(
+                state_ind + 1,
+                freqs[state_ind] * hartree_in_ev(),
+                linear_strengths[state_ind],
+                circular_strengths[state_ind],
+                oscillator_strengths[state_ind])
+            self.ostream.print_header(line.ljust(width))
+
+        if states_to_print < num_states:
+            self.ostream.print_blank()
+            line = f'... {num_states - states_to_print} additional state(s) omitted.'
+            self.ostream.print_header(line.ljust(width))
+
+        self.ostream.print_blank()
+        self.ostream.flush()
+
+    def _print_moments(self, rsp_results):
+        """
+        Prints Cartesian 3PA transition moments.
+
+        :param rsp_results:
+            A dictionary containing the results of response calculation.
+        """
+
+        width = 92
+
+        freqs = rsp_results['photon_energies']
+        T_tensors = rsp_results['transition_moments']
+
+        self.ostream.print_blank()
+        title = 'Components of 3PA Transition Moments (a.u.)'
+        self.ostream.print_header(title)
+
+        # The components with indices i <= j <= k, in two tables of five.
+        labels = [a + b + c for a in 'xyz' for b in 'xyz' for c in 'xyz'
+                  if a <= b <= c]
+
+        for group in [labels[:5], labels[5:]]:
+            self.ostream.print_header('-' * width)
+
+            title = '  {:<9s}{:>13s}'.format('State', 'Photon Energy')
+            for label in group:
+                title += '{:>11s}'.format(f'T{label}  ')
+            self.ostream.print_header(title.ljust(width))
+            self.ostream.print_header('-' * width)
+
+            for w_ind, w in enumerate(freqs):
+                exec_str = '{:7d}   '.format(w_ind + 1)
+                exec_str += '{:11.6f} eV'.format(w * hartree_in_ev())
+                for label in group:
+                    i, j, k = ('xyz'.index(comp) for comp in label)
+                    exec_str += '{:11.4f}'.format(T_tensors[w_ind][i, j, k])
+                self.ostream.print_header(exec_str.ljust(width))
+            self.ostream.print_blank()
+
+        self.ostream.print_blank()
+        self.ostream.flush()
+
+    def print_results(self, rsp_results, section='all', max_states=None):
+        """
+        Prints the results of 3PA transition calculation.
+
+        :param rsp_results:
+            A dictionary containing the results of response calculation.
+        :param section:
+            Section label.
+        :param max_states:
+            Optional maximum number of states to print in summary mode.
+        """
+
+        section = section.lower()
+        assert_msg_critical(
+            section in ['summary', 'moments', 'all'],
+            'ThreePATransitionDriver.print_results: Invalid section label.')
+
+        if section == 'all':
+            self.ostream.print_blank()
+            title = 'Summary of Three-photon Absorption'
+            self.ostream.print_header(title)
+            self.ostream.print_header('=' * (len(title) + 2))
+            self.ostream.print_blank()
+
+        if section in ['summary', 'all']:
+            self._print_summary(rsp_results, max_states=max_states)
+        if section in ['moments', 'all']:
+            self._print_moments(rsp_results)
+
+        self.ostream.flush()
 
     def plot_spectrum(self,
                       rsp_results,
@@ -2122,92 +2239,3 @@ class ThreePATransitionDriver(NonlinearSolver):
             'y_label': (r'3PA cross-section [$10^{-80}$ cm$^6$ s$^2$ '
                         r'photon$^{-2}$]'),
         }
-
-
-    def _print_results(self, rsp_results):
-        """
-        Prints the results of 3PA calculation for a rank-3 tensor in three separate tables.
-
-        :param rsp_results:
-            A dictionary containing the results of the response calculation.
-        """
-
-        width = 82
-        freqs = rsp_results['photon_energies']
-        T_tensors = rsp_results['transition_moments']
-
-        self.ostream.print_header('Three-Photon Absorption (3PA) Transition Moments (a.u.)')
-
-        # State indices (rather than rounded frequencies) define tensor rows.
-
-        xyz_triples = [f'{x}{y}{z}'
-                       for i, x in enumerate('xyz')
-                       for j, y in enumerate('xyz')
-                       for k, z in enumerate('xyz')
-                       if (i <= j and j <= k)]
-
-        tensor_labels_groups = [xyz_triples[:5], xyz_triples[5:]]
-
-        for tensor_labels in tensor_labels_groups:
-            self.ostream.print_blank()
-
-            # Create header with proper spacing
-            header_format = '{:<7s} {:>11s}    ' + ' '.join(
-                ['{:>11s}' for x in range(len(tensor_labels))])
-            header_str = header_format.format('State', 'Ex.Energy', *tensor_labels)
-            self.ostream.print_header(header_str)
-
-            # Print a separator line with correct spacing
-            self.ostream.print_header('-' * len(header_str))
-
-            for w_ind, w in enumerate(freqs):
-                row_values = [f'  {w_ind + 1:<5d}', f'{3 * w * hartree_in_ev():>11.5f} eV']
-
-                for label in tensor_labels:
-                    i, j, k = ('xyz'.index(comp) for comp in label)
-                    row_values.append(f'{T_tensors[w_ind][i, j, k].real:11.4f}')
-
-                self.ostream.print_header(' '.join(row_values))  # Print row data
-
-        tpa_strengths = rsp_results['3pa_strengths']
-
-        self.ostream.print_blank()
-        self.ostream.print_blank()
-
-        title = '3PA Strength (Linear Polarization)'
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        title = '{:<12s}{:>11s}{:>27s}'.format(
-            'State', 'Ex.Energy', '3PA strength    ')
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        for w_ind, w in enumerate(freqs):
-            exec_str = '  {:<4d}'.format(w_ind + 1)
-            exec_str += '{:15.6f} eV'.format(3 * w * hartree_in_ev())
-            exec_str += '{:20.6f} a.u.'.format(tpa_strengths['linear'][w_ind])
-            # Cross-section conversion requires independent validation.
-            self.ostream.print_header(exec_str)
-
-        self.ostream.print_blank()
-        self.ostream.print_blank()
-
-        title = '3PA Strength (Circular Polarization)'
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        title = '{:<12s}{:>11s}{:>27s}'.format(
-            'State', 'Ex.Energy', '3PA strength    ')
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        for w_ind, w in enumerate(freqs):
-            exec_str = '  {:<4d}'.format(w_ind + 1)
-            exec_str += '{:15.6f} eV'.format(3 * w * hartree_in_ev())
-            exec_str += '{:20.6f} a.u.'.format(tpa_strengths['circular'][w_ind])
-            # Cross-section conversion requires independent validation.
-            self.ostream.print_header(exec_str)
-        self.ostream.print_blank()
-
-        self.ostream.flush()
