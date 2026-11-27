@@ -304,6 +304,40 @@ class TestThreePATransition:
         finally:
             plt.close('all')
 
+    @pytest.mark.parametrize('x_unit', ['au', 'ev', 'nm'])
+    def test_plot_spectrum_default_grid(self, x_unit):
+
+        pytest.importorskip('matplotlib')
+        import matplotlib.pyplot as plt
+
+        if MPI.COMM_WORLD.Get_rank() != mpi_master():
+            return
+
+        threepa_results = {
+            'photon_energies': np.array([0.15]),
+            '3pa_strengths': {
+                'linear': np.array([1.0]),
+                'circular': np.array([1.5]),
+            },
+        }
+
+        driver = ThreePATransitionDriver()
+        driver.ostream.mute()
+        fig, ax = plt.subplots()
+        try:
+            driver.plot_spectrum(threepa_results, x_unit=x_unit, ax=ax)
+
+            x_data = np.asarray(ax.lines[0].get_xdata())
+            y_data = np.asarray(ax.lines[0].get_ydata())
+            assert np.all(np.diff(x_data) > 0.0)
+
+            # The default grid extends 10 photon-energy HWHM to each side of
+            # the line, where a Lorentzian is 1/101 of its peak.
+            assert y_data[0] < 0.02 * np.max(y_data)
+            assert y_data[-1] < 0.02 * np.max(y_data)
+        finally:
+            plt.close(fig)
+
     @staticmethod
     def get_synthetic_hdf5_results(nstates):
 
