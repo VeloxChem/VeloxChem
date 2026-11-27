@@ -129,7 +129,7 @@ class TpaTransitionDriver(NonlinearSolver):
             return
 
         write_results_to_hdf5(str(fpath),
-                              'tpa',
+                              'rsp',
                               results,
                               value_label='response result')
 
