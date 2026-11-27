@@ -179,6 +179,11 @@ class ThreePATransitionDriver(NonlinearSolver):
         if self.lindep_thresh is None:
             self.lindep_thresh = self.conv_thresh * 1.0e-6
 
+        # The transition moments are residues of the undamped response.
+        assert_msg_critical(
+            self.damping == 0.0,
+            'ThreePATransitionDriver: damping should be zero')
+
         # check molecule
         molecule_sanity_check(molecule, 'restricted', type(self).__name__)
 
@@ -203,7 +208,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         })
 
         if self.rank == mpi_master():
-            self.print_header()
+            self._print_header('3PA Transition Driver Setup')
 
         start_time = time.time()
 
@@ -1881,33 +1886,6 @@ class ThreePATransitionDriver(NonlinearSolver):
             e3vec[('zy', w)] = self.anti_sym(-2 * LinearSolver.lrmat2vec(e3fock, nocc, norb))
 
         return e3vec
-
-    def print_header(self):
-        """
-        Prints QRF setup header to output stream.
-        """
-
-        self.ostream.print_blank()
-
-        title = 'Quadratic Response Driver Setup'
-        self.ostream.print_header(title)
-        self.ostream.print_header('=' * (len(title) + 2))
-        self.ostream.print_blank()
-
-        width = 50
-
-        cur_str = 'ERI Screening Threshold         : {:.1e}'.format(
-            self.eri_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Convergance Threshold           : {:.1e}'.format(
-            self.conv_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Max. Number of Iterations       : {:d}'.format(self.max_iter)
-        self.ostream.print_header(cur_str.ljust(width))
-        self.ostream.print_header(cur_str.ljust(width))
-
-        self.ostream.print_blank()
-        self.ostream.flush()
 
     def _print_summary(self, rsp_results, max_states=None):
         """

@@ -178,6 +178,11 @@ class TpaTransitionDriver(NonlinearSolver):
         if self.lindep_thresh is None:
             self.lindep_thresh = self.conv_thresh * 1.0e-6
 
+        # The transition moments are residues of the undamped response.
+        assert_msg_critical(
+            self.damping == 0.0,
+            'TpaTransitionDriver: damping should be zero')
+
         # check molecule
         molecule_sanity_check(molecule, 'restricted', type(self).__name__)
 
@@ -202,7 +207,7 @@ class TpaTransitionDriver(NonlinearSolver):
         })
 
         if self.rank == mpi_master():
-            self.print_header()
+            self._print_header('TPA Transition Driver Setup')
 
         start_time = time.time()
 
@@ -678,12 +683,12 @@ class TpaTransitionDriver(NonlinearSolver):
 
                 M_tensors.update({w_ind: m.real.copy()})
 
-        diagonalized_tensors = {}
+        # diagonalized_tensors = {}
 
         if self.rank == mpi_master():
-            for key, tensor in M_tensors.items():
-                eigvals, eigvecs = np.linalg.eigh(tensor)
-                diagonalized_tensors[key] = np.diag(eigvals)
+            # for key, tensor in M_tensors.items():
+            #     eigvals, eigvecs = np.linalg.eigh(tensor)
+            #     diagonalized_tensors[key] = np.diag(eigvals)
 
             tpa_strengths_np = {'linear': [], 'circular': []}
 
@@ -1047,33 +1052,6 @@ class TpaTransitionDriver(NonlinearSolver):
 
         return e3vec
 
-    def print_header(self):
-        """
-        Prints QRF setup header to output stream.
-        """
-
-        self.ostream.print_blank()
-
-        title = 'Quadratic Response Driver Setup'
-        self.ostream.print_header(title)
-        self.ostream.print_header('=' * (len(title) + 2))
-        self.ostream.print_blank()
-
-        width = 50
-
-        cur_str = 'ERI Screening Threshold         : {:.1e}'.format(
-            self.eri_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Convergance Threshold           : {:.1e}'.format(
-            self.conv_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Max. Number of Iterations       : {:d}'.format(self.max_iter)
-        self.ostream.print_header(cur_str.ljust(width))
-        self.ostream.print_header(cur_str.ljust(width))
-
-        self.ostream.print_blank()
-        self.ostream.flush()
-
     def _print_summary(self, rsp_results, max_states=None):
         """
         Prints a compact summary of TPA transition results.
@@ -1179,7 +1157,7 @@ class TpaTransitionDriver(NonlinearSolver):
 
         section = section.lower()
         assert_msg_critical(
-            section in ['summary', 'moments', 'strengths', 'all'],
+            section in ['summary', 'moments', 'all'],
             'TpaTransitionDriver.print_results: Invalid section label.')
 
         if section == 'all':
