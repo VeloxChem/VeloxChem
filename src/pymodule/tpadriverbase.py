@@ -165,7 +165,7 @@ class TpaDriverBase(NonlinearSolver):
         })
 
         if self.rank == mpi_master():
-            self._print_header('Two-Photon Absorbtion Driver Setup')
+            self._print_header('Two-Photon Absorption Driver Setup')
 
         start_time = time.time()
 
