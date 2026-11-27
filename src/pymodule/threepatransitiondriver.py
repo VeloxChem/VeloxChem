@@ -577,16 +577,6 @@ class ThreePATransitionDriver(NonlinearSolver):
         #         eigvals, eigvecs = np.linalg.eigh(tensor)
         #         diagonalized_tensors[key] = np.diag(eigvals)
 
-        # EXPERIMENTAL/UNVALIDATED 3PA conversion: do not report cross sections.
-        # Standard GM units apply to 2PA, not 3PA.
-        # a0 in cm, c in cm/s, gamma (0.1 eV) in au
-        alpha = fine_structure_constant()
-        a0 = bohr_in_angstrom() * 1.0e-8
-        c = speed_of_light_in_vacuum_in_SI() * 100.0
-        gamma = 0.1 / hartree_in_ev()
-        # TODO: double check au2gm for 3PA
-        au2gm = (4.0 * np.pi**3 * alpha * a0**8) / (3.0 * c**2 * gamma) * 1.0e+50
-
         if self.rank == mpi_master():
             T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
             for (abc, w_ind), T_abc in T_tensors.items():
@@ -609,9 +599,8 @@ class ThreePATransitionDriver(NonlinearSolver):
             T_tensors_np = T_tensors_np.real.copy()
 
             tpa_strengths_np = {'linear': [], 'circular': []}
-            # tpa_cross_sections = {'linear': {}, 'circular': {}}
 
-            for w_ind, w in enumerate(freqs):
+            for w_ind in range(len(freqs)):
                 Df = 0.0
                 Dg = 0.0
                 for i in range(3):
@@ -631,13 +620,6 @@ class ThreePATransitionDriver(NonlinearSolver):
 
                 tpa_strengths_np['linear'].append(D_linear)
                 tpa_strengths_np['circular'].append(D_circular)
-
-                # TODO: double check 3PA cross-sections
-
-                # Cross-section conversion is not validated or reported yet.
-                # w is negative here; use positive photon energy in the cube.
-                # tpa_cross_sections['linear'][w_ind] = au2gm * (-w)**3 * D_linear
-                # tpa_cross_sections['circular'][w_ind] = au2gm * (-w)**3 * D_circular
 
             tpa_strengths_np['linear'] = np.array(tpa_strengths_np['linear'])
             tpa_strengths_np['circular'] = np.array(tpa_strengths_np['circular'])
