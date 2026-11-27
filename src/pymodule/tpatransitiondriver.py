@@ -1215,7 +1215,7 @@ class TpaTransitionDriver(NonlinearSolver):
         :param x_unit:
             The unit of x-axis. Either 'au', 'ev', or 'nm'.
         :param broadening_value:
-            The broadening parameter value.
+            The half-width at half-maximum in total excitation energy.
         :param broadening_unit:
             The unit of the broadening parameter. Either 'au' or 'ev'.
         :param polarization:
@@ -1241,23 +1241,24 @@ class TpaTransitionDriver(NonlinearSolver):
         )
 
         if x_data is None:
-            photon_energies = np.array(rsp_results['photon_energies'], dtype=float)
+            energies = np.asarray(rsp_results['photon_energies'], dtype=float)
 
-            if x_unit.lower() == 'au':
-                energies = photon_energies
-                margin = (broadening_value if broadening_unit.lower() == 'au'
-                          else broadening_value / hartree_in_ev())
-            elif x_unit.lower() == 'ev':
-                energies = photon_energies * hartree_in_ev()
-                margin = (broadening_value if broadening_unit.lower() == 'ev'
-                          else broadening_value * hartree_in_ev())
-            else:
-                energies = 1.0 / (hartree_in_inverse_nm() * photon_energies)
-                margin = 0.05 * max(float(np.max(energies) - np.min(energies)), 1.0)
-
-            xmin = max(0.0, float(np.min(energies)) - 5.0 * margin)
-            xmax = float(np.max(energies)) + 5.0 * margin
+            gamma = (broadening_value if broadening_unit.lower() == 'au'
+                     else broadening_value / hartree_in_ev())
+            # get_spectrum takes the broadening as the HWHM in 2w, so the HWHM
+            # in photon energy is gamma / 2. At 10 HWHM from its center, a
+            # Lorentzian is 1/101 of its peak.
+            margin = 10.0 * gamma / 2.0
+            # A positive lower limit keeps the wavelengths finite.
+            xmin = max(0.01 * float(np.min(energies)),
+                       float(np.min(energies)) - margin)
+            xmax = float(np.max(energies)) + margin
             x_data = np.linspace(xmin, xmax, 1000)
+
+            if x_unit.lower() == 'ev':
+                x_data = x_data * hartree_in_ev()
+            elif x_unit.lower() == 'nm':
+                x_data = 1.0 / (hartree_in_inverse_nm() * x_data[::-1])
 
         spectrum = self.get_spectrum(rsp_results, x_data, x_unit,
                                      broadening_value, broadening_unit,
@@ -1289,7 +1290,7 @@ class TpaTransitionDriver(NonlinearSolver):
         :param x_unit:
             The unit of x values.
         :param b_value:
-            The value of the broadening parameter.
+            The half-width at half-maximum in total excitation energy.
         :param b_unit:
             The unit of the broadening parameter.
         :param polarization:

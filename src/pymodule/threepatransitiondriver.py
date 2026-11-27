@@ -61,6 +61,7 @@ from .resultsio import write_results_to_hdf5
 from .errorhandler import assert_msg_critical
 from .spectrumplot import plot_threepa_transition_spectrum
 
+
 class ThreePATransitionDriver(NonlinearSolver):
     """
     Implements a general quadratic response driver.
@@ -2037,16 +2038,16 @@ class ThreePATransitionDriver(NonlinearSolver):
     def plot_spectrum(self,
                       rsp_results,
                       x_data=None,
-                      x_unit='eV',
+                      x_unit='ev',
                       broadening_value=0.123984,
-                      broadening_unit='eV',
+                      broadening_unit='ev',
                       polarization='linear',
                       ax=None,
                       show_sticks=True):
         """
-        Plot the 3PA transition spectrum on the master MPI rank.
+        Plot the 3PA transition spectrum.
 
-        Cross sections are rported in units of
+        Cross sections are reported in units of
         10^-80 cm^6 s^2 photon^-2. Stick strengths are in atomic units.
 
         :param rsp_results:
@@ -2057,7 +2058,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         :param x_unit:
            The unit of the x-axis data. Either 'au', 'ev' or 'nm'.
         :param broadening_value:
-            The half-width at half-maximum in total excitation energy
+            The half-width at half-maximum in total excitation energy.
         :param broadening_unit:
             The unit of the broadening parameter. Either 'au' or 'ev'.
         :param polarization:
@@ -2069,11 +2070,9 @@ class ThreePATransitionDriver(NonlinearSolver):
             If True, overlay 3PA strengths in atomic units on a secondary axis.
 
         :return:
-            The matplotlib axis object.
+            The matplotlib axis object when ``ax`` is provided, otherwise
+            ``None``.
         """
-
-        if self.rank != mpi_master():
-            return None
 
         assert_msg_critical(
             x_unit.lower() in ['au', 'ev', 'nm'],
@@ -2081,21 +2080,17 @@ class ThreePATransitionDriver(NonlinearSolver):
         assert_msg_critical(
             broadening_unit.lower() in ['au', 'ev'],
             'ThreePATransitionDriver.plot_spectrum: broadening_unit should be au or ev')
-        assert_msg_critical(
-            np.isfinite(broadening_value) and broadening_value > 0.0,
-            'ThreePATransitionDriver.plot_spectrum: broadening_value should be a positive finite number')
 
         if x_data is None:
             energies = np.asarray(rsp_results['photon_energies'], dtype=float)
-            assert_msg_critical(
-                energies.ndim == 1 and energies.size > 0
-                and np.all(np.isfinite(energies)) and np.all(energies > 0.0),
-                'ThreePATransitionDriver.plot_spectrum: photon energies must be positive and finite')
 
             gamma = (broadening_value if broadening_unit.lower() == 'au'
                      else broadening_value / hartree_in_ev())
-            # A total-energy HWHM gamma corresponds to photon-energy gamma/3.
-            margin = 5.0 * gamma / 3.0
+            # get_spectrum takes the broadening as the HWHM in 3w, so the HWHM
+            # in photon energy is gamma / 3. At 10 HWHM from its center, a
+            # Lorentzian is 1/101 of its peak.
+            margin = 10.0 * gamma / 3.0
+            # A positive lower limit keeps the wavelengths finite.
             xmin = max(0.01 * float(np.min(energies)),
                        float(np.min(energies)) - margin)
             xmax = float(np.max(energies)) + margin
@@ -2130,7 +2125,7 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param rsp_results:
             A dictionary containing the results of the 3PA transition
-            calculation. The results must be available on the calling rank.
+            calculation.
         :param x_data:
             The list or array of incident photon energies or wavelengths.
         :param x_unit:
@@ -2163,29 +2158,11 @@ class ThreePATransitionDriver(NonlinearSolver):
         assert_msg_critical(
             polarization in ['linear', 'circular'],
             'ThreePATransitionDriver.get_spectrum: polarization should be linear or circular')
-        assert_msg_critical(
-            np.isfinite(b_value) and b_value > 0.0,
-            'ThreePATransitionDriver.get_spectrum: broadening must be positive and finite')
 
         x_data = np.asarray(x_data, dtype=float)
-        assert_msg_critical(
-            x_data.ndim == 1 and np.all(np.isfinite(x_data)),
-            'ThreePATransitionDriver.get_spectrum: x_data must be a finite one-dimensional grid')
-        assert_msg_critical(
-            np.all(x_data > 0.0) if x_unit == 'nm' else np.all(x_data >= 0.0),
-            'ThreePATransitionDriver.get_spectrum: wavelengths must be positive and photon energies non-negative')
-
         energies = np.asarray(rsp_results['photon_energies'], dtype=float)
-        assert_msg_critical(
-            energies.ndim == 1 and energies.size > 0
-            and np.all(np.isfinite(energies)) and np.all(energies > 0.0),
-            'ThreePATransitionDriver.get_spectrum: photon energies must be positive and finite')
-        channel = rsp_results['3pa_strengths'][polarization]
-        strengths = np.asarray([channel[idx] for idx in range(len(energies))],
+        strengths = np.asarray(rsp_results['3pa_strengths'][polarization],
                                dtype=float)
-        assert_msg_critical(
-            np.all(np.isfinite(strengths)),
-            'ThreePATransitionDriver.get_spectrum: strengths must be finite')
 
         if x_unit == 'au':
             x_au = x_data

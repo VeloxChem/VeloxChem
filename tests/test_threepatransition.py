@@ -1,5 +1,4 @@
 from mpi4py import MPI
-from types import SimpleNamespace
 from pathlib import Path
 import h5py
 import numpy as np
@@ -304,11 +303,6 @@ class TestThreePATransition:
             assert driver.plot_spectrum(threepa_results) is None
         finally:
             plt.close('all')
-
-    def test_plot_spectrum_nonmaster_returns_none(self):
-
-        driver = SimpleNamespace(rank=mpi_master() + 1)
-        assert ThreePATransitionDriver.plot_spectrum(driver, None) is None
 
     @staticmethod
     def get_synthetic_hdf5_results(nstates):
