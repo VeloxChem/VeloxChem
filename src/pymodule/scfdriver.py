@@ -2748,6 +2748,10 @@ class ScfDriver:
                 if self._pe:
                     # pe info, energy and potential matrix
                     self._scf_results['potfile'] = self._get_pe_potfile()
+                    # Only a potfile embedding is passed on for the response
+                    # to inherit. With the pdb_file and objects routes the
+                    # response must be given the embedding, and nothing
+                    # checks that it matches the SCF's.
                     if 'potfile' in self.embedding.get('inputs', {}):
                         self._scf_results['embedding'] = deepcopy(
                             self.embedding)
