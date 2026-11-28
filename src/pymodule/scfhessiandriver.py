@@ -80,7 +80,6 @@ class ScfHessianDriver(HessianDriver):
         - scf_driver: The SCF driver.
         - hessian: The Hessian in Hartree per Bohr**2.
         - flag: The type of Hessian driver.
-        - perturbed_density: Not set by this driver (always None).
         - do_print_hessian: The flag for printing the Hessian.
         - atom_pairs: The atom pairs to compute the Hessian for, or None for
           all atoms.
@@ -102,8 +101,6 @@ class ScfHessianDriver(HessianDriver):
         self.flag = 'SCF Hessian Driver'
         self.scf_driver = scf_drv
 
-        self.perturbed_density = None
-
         # flag for printing the Hessian
         self.do_print_hessian = False
 
@@ -122,8 +119,6 @@ class ScfHessianDriver(HessianDriver):
         self.cphf_dict = {}
 
         self._input_keywords['hessian'].update({
-            'orbrsp_only':
-                ('bool', 'whether to only run CPHF orbital response'),
             'use_subcomms':
                 ('bool', 'whether to use subcommunicators in orbital response'),
         })
@@ -1073,6 +1068,10 @@ class ScfHessianDriver(HessianDriver):
         assert_msg_critical(
             self.scf_driver.solvation_model is None,
             'ScfHessianDriver: Solvation model not implemented')
+
+        assert_msg_critical(
+            not self.scf_driver._gostshyp,
+            'ScfHessianDriver: GOSTSHYP not implemented')
 
         # sanity checks
         molecule_sanity_check(molecule)
