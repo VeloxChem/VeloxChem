@@ -39,7 +39,7 @@ TOLERANCES = {
     'oscillator_strengths': (1.0e-4, 1.0e-3),
     'tpa_strengths_linear': (1.0e-2, 1.0e-3),
     'tpa_strengths_circular': (1.0e-2, 1.0e-3),
-    'tpa_cross_sections': (0.0, 1.0e-3),
+    'cross_sections': (0.0, 1.0e-3),
     '3pa_strengths_linear': (1.0e-2, 1.0e-3),
     '3pa_strengths_circular': (1.0e-2, 1.0e-3),
     'response_functions': (1.0e-3, 1.0e-4),

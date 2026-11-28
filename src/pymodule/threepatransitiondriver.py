@@ -390,7 +390,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             })
 
             # add rsp type
-            ret_dict.update({'rsp_type': 'threepa_transition'})
+            ret_dict.update({'rsp_type': '3pa_transition'})
 
             self.print_results(ret_dict)
 

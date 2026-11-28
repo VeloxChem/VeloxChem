@@ -363,7 +363,7 @@ class TestThreePATransition:
                                             [0.44, -0.55, 0.66]][:nstates]),
             'excitation_details': [['1a -> 2a (0.90)'],
                                    ['1b -> 3b (0.80)']][:nstates],
-            'rsp_type': 'threepa_transition',
+            'rsp_type': '3pa_transition',
         }
 
     @staticmethod

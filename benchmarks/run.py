@@ -60,7 +60,7 @@ H5_ARRAYS = {
     'photon_energies': 'rsp/photon_energies',
     'tpa_strengths_linear': 'rsp/tpa_strengths/linear',
     'tpa_strengths_circular': 'rsp/tpa_strengths/circular',
-    'tpa_cross_sections': 'rsp/cross_sections',
+    'cross_sections': 'rsp/cross_sections',
     '3pa_strengths_linear': 'rsp/3pa_strengths/linear',
     '3pa_strengths_circular': 'rsp/3pa_strengths/circular',
     'opt_energies': 'opt/opt_energies',
