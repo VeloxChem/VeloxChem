@@ -203,6 +203,102 @@ def fika_embedding_sanity_check(embedding):
                         f'fika embedding: unknown inputs {sorted(unknown)}')
 
 
+# The keys of the @pe input group: the settings of the fika embedding with
+# switching and induced_dipoles flattened into prefixed keys.
+fika_pe_input_keys = {
+    'damping': 'str_lower',
+    'thole_a': 'float',
+    'switching': 'str_lower',
+    'switching_r_on': 'float',
+    'switching_r_off': 'float',
+    'switching_unit': 'str_lower',
+    'induced_tolerance': 'float',
+    'induced_field_accuracy': 'float',
+    'induced_max_iterations': 'int',
+    'induced_summation': 'str_lower',
+    'fock_threshold': 'float',
+    'fock_summation': 'str_lower',
+}
+
+
+def fika_settings_from_input(pe_options):
+    """
+    Converts the options of the @pe input group into the settings of the
+    fika embedding (see fika_embedding_sanity_check). Keys that are not given
+    keep their defaults.
+
+    :param pe_options:
+        The dictionary of the @pe input group: key and value strings, with
+        the keys of fika_pe_input_keys.
+
+    :return:
+        The settings dictionary, with embedding_method 'fika'.
+    """
+
+    unknown = set(pe_options) - set(fika_pe_input_keys)
+    assert_msg_critical(
+        not unknown,
+        f'fika embedding: unknown @pe options {sorted(unknown)}; the @pe ' +
+        f'group takes {", ".join(fika_pe_input_keys)}')
+
+    values = {}
+    for key, val in pe_options.items():
+        value_type = fika_pe_input_keys[key]
+        text = str(val).strip()
+        try:
+            if value_type == 'float':
+                values[key] = float(text)
+            elif value_type == 'int':
+                values[key] = int(text)
+            else:
+                values[key] = text.lower()
+        except ValueError:
+            assert_msg_critical(
+                False, f'fika embedding: @pe option {key} needs a value ' +
+                f'of type {value_type}, not {text}')
+
+    settings = {'embedding_method': 'fika'}
+
+    if 'damping' in values:
+        settings['damping'] = (None if values['damping'] == 'none' else
+                               values['damping'])
+    if 'thole_a' in values:
+        settings['thole_a'] = values['thole_a']
+
+    radii = {
+        key[len('switching_'):]: values[key]
+        for key in ('switching_r_on', 'switching_r_off', 'switching_unit')
+        if key in values
+    }
+    if 'switching' in values:
+        assert_msg_critical(
+            values['switching'] == 'none',
+            'fika embedding: @pe option switching takes only none; give ' +
+            'the radii as switching_r_on and switching_r_off')
+        assert_msg_critical(
+            not radii,
+            'fika embedding: @pe option switching: none excludes ' +
+            'switching_r_on, switching_r_off and switching_unit')
+        settings['switching'] = None
+    elif radii:
+        settings['switching'] = radii
+
+    dipoles = {
+        key[len('induced_'):]: values[key]
+        for key in ('induced_tolerance', 'induced_field_accuracy',
+                    'induced_max_iterations', 'induced_summation')
+        if key in values
+    }
+    if dipoles:
+        settings['induced_dipoles'] = dipoles
+
+    for key in ('fock_threshold', 'fock_summation'):
+        if key in values:
+            settings[key] = values[key]
+
+    return settings
+
+
 class FikaEmbedding:
     """
     Polarizable embedding through fika: the classical system (from a PDB

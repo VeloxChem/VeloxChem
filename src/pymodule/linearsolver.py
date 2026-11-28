@@ -117,7 +117,9 @@ class LinearSolver:
         - xc_screening_threshold: The value a basis function must reach over a
           grid box to be kept for it.
         - pe: The flag for running polarizable embedding calculation.
-        - pe_options: The dictionary with options for polarizable embedding.
+        - pe_options: The options of the @pe input group, which set the
+          settings of the fika embedding formed from potfile
+          (fika_settings_from_input); emptied once they are applied.
         - electric_field: The static electric field.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.

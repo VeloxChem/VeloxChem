@@ -8,7 +8,8 @@ from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.fikaembedding import (FikaEmbedding,
-                                     fika_embedding_sanity_check)
+                                     fika_embedding_sanity_check,
+                                     fika_settings_from_input)
 from veloxchem.oneeints import compute_electric_field_integrals
 from veloxchem.oneeints import compute_nuclear_potential_integrals
 from veloxchem.veloxchemlib import mpi_master, bohr_in_angstroms
@@ -694,6 +695,50 @@ class TestFikaSwitching:
         else:
             assert switching == [f'- switching       : {switching_line}']
         assert any(line.startswith('- tolerance') for line in lines)
+
+    @pytest.mark.parametrize('pe_options, expected', [
+        ({}, {}),
+        ({'damping': 'Thole', 'thole_a': '2.0'},
+         {'damping': 'thole', 'thole_a': 2.0}),
+        ({'damping': 'none'}, {'damping': None}),
+        ({'switching': 'None'}, {'switching': None}),
+        ({'switching_r_on': '2.5', 'switching_r_off': '3.2',
+          'switching_unit': 'Bohr'},
+         {'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}),
+        ({'induced_tolerance': '1.0e-9', 'induced_field_accuracy': '1.0e-10',
+          'induced_max_iterations': '50', 'induced_summation': 'Direct'},
+         {'induced_dipoles': {'tolerance': 1.0e-9, 'field_accuracy': 1.0e-10,
+                              'max_iterations': 50, 'summation': 'direct'}}),
+        ({'fock_threshold': '1.0e-13', 'fock_summation': 'multipole'},
+         {'fock_threshold': 1.0e-13, 'fock_summation': 'multipole'}),
+    ])
+    def test_settings_from_pe_input(self, pe_options, expected):
+
+        # the @pe group gives strings; the settings have types and the
+        # nested switching and induced_dipoles dictionaries
+        settings = fika_settings_from_input(pe_options)
+        assert settings == dict({'embedding_method': 'fika'}, **expected)
+
+        fika_embedding_sanity_check({
+            'settings': settings,
+            'inputs': {
+                'potfile': 'pe.pot'
+            },
+        })
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    @pytest.mark.parametrize('pe_options, message', [
+        ({'induced_dipoles': '1.0e-9'}, 'unknown @pe options'),
+        ({'thole_a': 'large'}, 'needs a value of type float'),
+        ({'induced_max_iterations': '1.5'}, 'needs a value of type int'),
+        ({'switching': 'yes'}, 'switching takes only none'),
+        ({'switching': 'none', 'switching_r_on': '1.0'}, 'excludes'),
+    ])
+    def test_settings_from_pe_input_errors(self, pe_options, message):
+
+        with pytest.raises(Exception, match=message):
+            fika_settings_from_input(pe_options)
 
 
 class TestFikaEmbedding:

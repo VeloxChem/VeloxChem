@@ -173,8 +173,9 @@ class ScfDriver:
           a grid box to be kept for it, None for the integrator's default.
         - potfile: The potential file for polarizable embedding.
         - embedding: The dictionary of the fika embedding settings.
-        - pe_options: The dictionary of polarizable embedding options from
-          the method settings; not used by the fika embedding.
+        - pe_options: The options of the @pe input group, which set the
+          settings of the fika embedding formed from potfile
+          (fika_settings_from_input); emptied once they are applied.
         - pressure: The applied hydrostatic pressure.
         - pressure_units: The units of the applied pressure.
         - gostshyp_num_lebedev_points: The number of Lebedev points per van der Waals sphere.

@@ -681,7 +681,8 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
 
     A ``potfile`` is a fika potential file. It replaces the inputs of an
     assigned fika embedding and keeps its settings, and it replaces any other
-    embedding.
+    embedding. The options of the @pe input group (``pe_options``) set the
+    settings of the embedding formed from a potfile.
 
     :param method_dict:
         The dictionary of method settings.
@@ -695,7 +696,13 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
         else:
             obj.pe_options = {}
 
-    from .fikaembedding import is_fika_embedding, fika_embedding_sanity_check
+        # the @pe options apply to the embedding formed from the potfile
+        assert_msg_critical(
+            not obj.pe_options or obj.potfile,
+            f'{type(obj).__name__}: the @pe options need a potfile')
+
+    from .fikaembedding import (is_fika_embedding, fika_embedding_sanity_check,
+                                fika_settings_from_input)
 
     if obj.potfile:
         potfile = None
@@ -726,6 +733,9 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
         else:
             settings = {'embedding_method': 'fika'}
 
+        if obj.pe_options:
+            settings.update(fika_settings_from_input(obj.pe_options))
+
         obj.embedding = {
             'settings': settings,
             'inputs': {
@@ -748,6 +758,7 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
 
     if is_fika_embedding(obj.embedding):
         fika_embedding_sanity_check(obj.embedding)
+        # the @pe options are in the settings of the embedding now
         obj.pe_options = {}
         obj._pe = True
         return

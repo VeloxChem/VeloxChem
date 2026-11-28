@@ -519,6 +519,86 @@ class TestFikaScf:
             warned = ('absent from the SCF reference: embedding' in printed)
             assert warned == (not scf_embedding)
 
+    def test_pe_input_options(self, tmp_path, capsys):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+
+        # as main.py passes an input file with a @pe group
+        method_dict = {
+            'potfile': str(potfile),
+            'pe_options': {
+                'damping': 'thole',
+                'induced_tolerance': '1.0e-9',
+            },
+        }
+        expected = {
+            'embedding_method': 'fika',
+            'damping': 'thole',
+            'induced_dipoles': {
+                'tolerance': 1.0e-9
+            },
+        }
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.update_settings({}, method_dict)
+        assert scf_drv.embedding['settings'] == expected
+        assert scf_drv.pe_options == {}
+
+        capsys.readouterr()
+        scf_results = scf_drv.compute(molecule, basis)
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            assert 'damping         : Thole (a = 2.1304), non-default' in printed
+            assert 'tolerance       : 1.0e-09' in printed
+
+        # the response inherits the embedding of the SCF, which is the one
+        # it forms from the same method settings
+        lrs_drv = LinearResponseSolver()
+        lrs_drv.frequencies = [0.0]
+        lrs_drv.update_settings({}, method_dict)
+        capsys.readouterr()
+        lrs_drv.compute(molecule, basis, scf_results)
+        assert lrs_drv.embedding['settings'] == expected
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            assert 'damping         : Thole (a = 2.1304), non-default' in printed
+            assert 'will be overwritten' not in printed
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_pe_input_options_need_potfile(self):
+
+        scf_drv = ScfRestrictedDriver()
+        with pytest.raises(VeloxChemError, match='@pe options need a potfile'):
+            scf_drv.update_settings({}, {'pe_options': {'damping': 'thole'}})
+
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
     def test_potfile_anisotropic_polarizabilities(self, tmp_path,
                                                   potfile_storage):
