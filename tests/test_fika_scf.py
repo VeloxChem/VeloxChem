@@ -452,6 +452,73 @@ class TestFikaScf:
             printed = capsys.readouterr().out
             assert ('potfile replaces the inputs' in printed) == warns
 
+    @pytest.mark.parametrize('scf_embedding, route', [
+        (False, 'update_settings'),
+        (False, 'embedding'),
+        (True, 'embedding'),
+    ])
+    def test_response_embedding_absent_from_scf(self, tmp_path, capsys,
+                                                scf_embedding, route):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.ostream.mute()
+        if scf_embedding:
+            scf_drv.embedding = embedding
+        scf_results = scf_drv.compute(molecule, basis)
+
+        lrs_drv = LinearResponseSolver()
+        lrs_drv.frequencies = [0.0]
+        if route == 'update_settings':
+            # as main.py passes the potfile of an input file
+            lrs_drv.update_settings({}, {'potfile': str(potfile)})
+        else:
+            lrs_drv.embedding = embedding
+        capsys.readouterr()
+        lrs_drv.compute(molecule, basis, scf_results)
+
+        # a response embedding on a gas-phase SCF is allowed, with a warning
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            warned = ('absent from the SCF reference: embedding' in printed)
+            assert warned == (not scf_embedding)
+
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
     def test_potfile_anisotropic_polarizabilities(self, tmp_path,
                                                   potfile_storage):

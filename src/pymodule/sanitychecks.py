@@ -121,6 +121,16 @@ def _warn_if_environment_absent_from_scf(obj, scf_results):
                 scf_results.get(key, None) is None):
             environments_absent_from_scf.append(key)
 
+    # A potfile given to update_settings is already an embedding here, as is
+    # a fika embedding set directly; an SCF with the fika embedding has
+    # embedding_method 'fika' in its results.
+    from .fikaembedding import is_fika_embedding
+
+    if (is_fika_embedding(getattr(obj, 'embedding', None)) and
+            scf_results.get('embedding_method', None) is None and
+            'potfile' not in environments_absent_from_scf):
+        environments_absent_from_scf.append('embedding')
+
     if (getattr(obj, 'pressure', 0.0) not in (None, 0.0) and
             scf_results.get('pressure', 0.0) in (None, 0.0)):
         environments_absent_from_scf.append('pressure')
