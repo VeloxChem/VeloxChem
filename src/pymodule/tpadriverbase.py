@@ -889,26 +889,6 @@ class TpaDriverBase(NonlinearSolver):
 
         return 'Isotropic Average of gamma Tensor at Given Frequencies'
 
-    def _get_hdf5_group_name(self):
-        """
-        Gets the HDF5 group name for final gamma-based TPA results.
-
-        :return:
-            The group name.
-        """
-
-        return 'tpa'
-
-    def _get_hdf5_value_label(self):
-        """
-        Gets the HDF5 value label for final gamma-based TPA results.
-
-        :return:
-            The value label.
-        """
-
-        return 'TPA result'
-
     def _write_final_hdf5(self, fname, results):
         """
         Writes gamma-based TPA results to the specified HDF5 file.
