@@ -31,6 +31,7 @@
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from pathlib import Path
+from copy import deepcopy
 import numpy as np
 
 from .veloxchemlib import parse_xc_func
@@ -668,8 +669,9 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
     """
     Checks PE settings and updates relevant attributes.
 
-    A ``potfile`` is a fika potential file and takes priority over an
-    assigned embedding.
+    A ``potfile`` is a fika potential file. It replaces the inputs of an
+    assigned fika embedding and keeps its settings, and it replaces any other
+    embedding.
 
     :param method_dict:
         The dictionary of method settings.
@@ -696,10 +698,26 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
                 'PE sanity check: potfile does not exist')
 
         potfile = obj.comm.bcast(potfile, root=mpi_master())
+
+        # The settings of a fika embedding (damping, switching, ...) are
+        # kept; only its inputs are replaced by the potfile.
+        if is_fika_embedding(obj.embedding):
+            settings = deepcopy(obj.embedding.get('settings', {}))
+            replaced = sorted(
+                key for key in obj.embedding.get('inputs', {})
+                if key != 'potfile')
+            if replaced:
+                obj.ostream.print_warning(
+                    f'{type(obj).__name__}: potfile replaces the inputs ' +
+                    f'{", ".join(replaced)} of the embedding; its settings ' +
+                    'are kept.')
+                obj.ostream.print_blank()
+                obj.ostream.flush()
+        else:
+            settings = {'embedding_method': 'fika'}
+
         obj.embedding = {
-            'settings': {
-                'embedding_method': 'fika'
-            },
+            'settings': settings,
             'inputs': {
                 'potfile': potfile
             },

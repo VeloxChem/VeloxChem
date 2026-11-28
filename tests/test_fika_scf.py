@@ -394,6 +394,64 @@ class TestFikaScf:
         if MPI.COMM_WORLD.Get_rank() == mpi_master():
             assert abs(results['E_emb']) > 0.0
 
+    @pytest.mark.parametrize('old_inputs, warns', [
+        ({'potfile': 'old.pot'}, False),
+        ({'pdb_file': 'old.pdb', 'solvent': {'HOH': 'ahlstrom'}}, True),
+    ])
+    def test_potfile_keeps_fika_settings(self, tmp_path, capsys, old_inputs,
+                                         warns):
+
+        from veloxchem.sanitychecks import pe_sanity_check
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+
+        settings = {
+            'embedding_method': 'fika',
+            'damping': 'thole',
+            'thole_a': 2.0,
+        }
+
+        # a potfile replaces the inputs of a fika embedding, and its
+        # settings are kept
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.embedding = {'settings': settings, 'inputs': old_inputs}
+        scf_drv.potfile = str(potfile)
+        pe_sanity_check(scf_drv)
+
+        assert scf_drv._pe
+        assert scf_drv.potfile is None
+        assert scf_drv.embedding['settings'] == settings
+        # the potfile path is resolved on the master rank and broadcast
+        assert list(scf_drv.embedding['inputs']) == ['potfile']
+        assert (Path(scf_drv.embedding['inputs']['potfile']).name ==
+                potfile.name)
+        # the assigned dictionary is not changed
+        assert settings['damping'] == 'thole'
+
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert scf_drv.embedding['inputs']['potfile'] == str(potfile)
+            printed = capsys.readouterr().out
+            assert ('potfile replaces the inputs' in printed) == warns
+
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
     def test_potfile_anisotropic_polarizabilities(self, tmp_path,
                                                   potfile_storage):
