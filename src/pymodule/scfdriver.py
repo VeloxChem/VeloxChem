@@ -360,6 +360,7 @@ class ScfDriver:
         self._pe = False
         self.embedding = None
         self._embedding_drv = None
+        self._pe_energy = 0.0
 
         # gostshyp setup
         self._gostshyp = False
@@ -815,6 +816,7 @@ class ScfDriver:
         self._nuc_mm_energy = 0.0
         self._ef_nuc_energy = 0.0
         self._e_gostshyp = 0.0
+        self._pe_energy = 0.0
         self._is_converged = False
         self._scf_results = None
         self._scf_energy = 0.0
@@ -2429,6 +2431,8 @@ class ScfDriver:
                 use_density_factor=use_density_factor)
 
             self._e_gostshyp = e_pr
+            if self._pe:
+                self._pe_energy = e_emb
 
             # ErrVec is timed in two parts, before and after CPCM; the profiler
             # adds them up.
@@ -5123,8 +5127,6 @@ class ScfDriver:
 
         enuc = self._nuc_energy
 
-        # TODO: extract nuclei-MM energy also for polarizable embedding
-
         enuc_mm = self._nuc_mm_energy
 
         e_d4 = self._d4_energy
@@ -5141,6 +5143,11 @@ class ScfDriver:
         elif self._cpcm:
             e_el -= self.cpcm_drv.cpcm_epol
 
+        # the PE energy, including its nuclei-MM part, is printed separately
+        # as the solvation energies are
+        if self._pe:
+            e_el -= self._pe_energy
+
         if self._gostshyp:
             e_el -= self._e_gostshyp
 
@@ -5153,7 +5160,7 @@ class ScfDriver:
         # print energy differently for SMD and CPCM
         if self._smd:
             valstr = 'SMD Solvation Energy               :'
-            valstr += f'{self.smd_energy:20.10f} a.u'
+            valstr += f'{self.smd_energy:20.10f} a.u.'
             self.ostream.print_header(valstr.ljust(92))
             valstr = '... ENP contribution               :'
             valstr += f'{self.cpcm_drv.cpcm_epol:20.10f} a.u.'
@@ -5164,6 +5171,11 @@ class ScfDriver:
         elif self._cpcm:
             valstr = 'Electrostatic Solvation Energy     :'
             valstr += f'{self.cpcm_drv.cpcm_epol:20.10f} a.u.'
+            self.ostream.print_header(valstr.ljust(92))
+
+        if self._pe:
+            valstr = 'Polarizable Embedding Energy       :'
+            valstr += f'{self._pe_energy:20.10f} a.u.'
             self.ostream.print_header(valstr.ljust(92))
 
         if self._gostshyp:
