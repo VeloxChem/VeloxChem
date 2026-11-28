@@ -94,15 +94,13 @@ from .environment import get_ri_free_memory
 from .checkpoint import write_cpcm_charges, read_cpcm_charges
 from .resultsio import create_hdf5, write_scf_results_to_hdf5
 
-# NOTE: RI-JK falls back to the four-center integrals from these numbers of
-# atoms on, whatever memory it would need: in a basis set of at most double-zeta
-# valence without diffuse functions, in a triple-zeta one without diffuse
-# functions, and in any basis set (see ScfDriver._get_ri_jk_atom_limit).
-#
-# NOTE: the limits are an empirical default set for speed, not memory: the
-# sizes from which RI-JK is taken to have no advantage in time over the
-# four-center integrals, which depends on the machine. force_ri bypasses them,
-# and the memory fallback is decided apart from them.
+# Numbers of atoms from which RI-JK falls back to the four-center integrals:
+# for basis sets of at most double-zeta valence without diffuse functions, for
+# triple-zeta basis sets without diffuse functions, and for any other basis set
+# (ScfDriver._get_ri_jk_atom_limit). The limits are empirical and set for
+# speed, not memory: from these sizes RI-JK is taken to have no time advantage
+# over the four-center integrals, which depends on the machine. force_ri
+# bypasses them; the memory fallback is decided separately.
 _RI_JK_FALLBACK_ATOMS_DOUBLE_ZETA = 128
 _RI_JK_FALLBACK_ATOMS_TRIPLE_ZETA = 256
 _RI_JK_FALLBACK_ATOMS = 512
@@ -126,19 +124,57 @@ class ScfDriver:
         The output stream.
 
     Instance variables
-        - acc_type: The type of SCF convergence accelerator.
+        - acc_type: The type of SCF convergence accelerator (DIIS or L2_DIIS).
         - max_err_vecs: The maximum number of error vectors.
         - max_iter: The maximum number of SCF iterations.
+        - pfon: The flag for using pseudo fractional occupation numbers.
+        - pfon_temperature: The initial pFON temperature.
+        - pfon_delta_temperature: The pFON temperature decrease per
+          iteration.
+        - pfon_nocc: The number of occupied orbitals used in pFON.
+        - pfon_nvir: The number of virtual orbitals used in pFON.
+        - level_shifting: The initial level shift of the virtual orbitals.
+        - level_shifting_delta: The level shift decrease per iteration.
+        - level_shift_smoothing: The smoothing coefficient of the level shift
+          (0 <= smoothing < 1, 0 for no smoothing).
+        - density_damping: The flag for using density damping.
         - conv_thresh: The SCF convergence threshold.
-        - eri_thresh: The electron repulsion integrals screening threshold.
-        - eri_thresh_tight: The tightened ERI screening threshold.
         - ovl_thresh: The atomic orbitals linear dependency threshold.
         - diis_thresh: The DIIS switch-on threshold.
+        - eri_thresh: The electron repulsion integrals screening threshold.
+        - eri_thresh_tight: The tightened ERI screening threshold, used when
+          linearly dependent vectors are removed.
         - restart: The flag for restarting from checkpoint file.
         - checkpoint_file: The name of checkpoint file.
+        - dispersion: The flag for calculating D4 dispersion correction.
+        - guess_unpaired_electrons: The unpaired electrons on atoms for the
+          initial guess of an unrestricted calculation.
+        - ri: The flag for using the resolution of the identity.
+        - ri_coulomb: Whether RI-J is used, set from ri and the functional.
+        - ri_jk: Whether RI-JK is used, set from ri and the functional.
+        - ri_auxiliary_basis: The RI auxiliary basis set, None for the
+          default of the RI kind.
+        - ri_metric_threshold: The linear dependence threshold of the RI-JK
+          metric.
+        - ri_metric_route: How the RI-JK metric is inverted (cholesky or
+          eigenvalues).
+        - ri_dense_threshold: The B-vector fill fraction from which the RI-JK
+          exchange expands the B vectors into dense blocks.
+        - ri_memory_budget: The memory per rank in GB the SCF's RI driver may
+          hold, None to derive it from the free memory.
+        - force_ri: The flag for using RI whatever memory it needs, and RI-JK
+          whatever the number of atoms.
+        - ri_guess_thresh: The relative eigenvalue threshold when a density is
+          factorized for the RI-JK exchange.
+        - ri_mode: The SIMD RI mode (in_memory).
         - xcfun: The XC functional.
         - grid_level: The accuracy level of DFT grid.
-        - pe_options: The dictionary with options for polarizable embedding.
+        - xc_screening_threshold: The value a basis function must reach over
+          a grid box to be kept for it, None for the integrator's default.
+        - potfile: The potential file for polarizable embedding.
+        - embedding: The dictionary of the fika embedding settings.
+        - pe_options: The dictionary of polarizable embedding options from
+          the method settings; not used by the fika embedding.
         - pressure: The applied hydrostatic pressure.
         - pressure_units: The units of the applied pressure.
         - gostshyp_num_lebedev_points: The number of Lebedev points per van der Waals sphere.
@@ -147,7 +183,21 @@ class ScfDriver:
         - gostshyp_switching_thresh: The (I)SWIG switching function threshold.
         - gostshyp_r_ext: The extension radius for the outer cavity correction in angstrom.
         - gostshyp_tco_tol: The screening threshold for three-center overlap integrals.
-        - dispersion: The flag for calculating D4 dispersion correction.
+        - solvation_model: The solvation model (C-PCM or SMD), None for none.
+        - cpcm_drv: The C-PCM driver, set by compute.
+        - cpcm_epsilon: The dielectric constant of the solvent (C-PCM).
+        - cpcm_grid_per_sphere: The numbers of C-PCM grid points per sphere,
+          for non-hydrogen and hydrogen atoms.
+        - cpcm_cg_thresh: The threshold for solving the C-PCM charges.
+        - cpcm_x: The parameter of the C-PCM scaling function.
+        - cpcm_radii_scaling: The scaling factor of the C-PCM vdW radii.
+        - cpcm_custom_vdw_radii: The custom vdW radii for C-PCM.
+        - smd_drv: The SMD driver, set by compute.
+        - smd_solvent: The solvent name for the SMD model.
+        - smd_energy: The SMD solvation energy.
+        - smd_cds_energy: The CDS contribution to the SMD solvation energy.
+        - point_charges: The point-charge file path or array.
+        - qm_vdw_params: The QM vdW parameter file path or array.
         - electric_field: The static electric field.
         - timing: The flag for printing timing information.
         - profiling: The flag for printing profiling information.
@@ -155,12 +205,15 @@ class ScfDriver:
         - memory_tracing: The flag for tracing memory allocation.
         - print_level: The verbosity level.
         - program_end_time: The end time of the program.
-        - filename: The filename.
+        - filename: The base name of output files.
+        - trim_mos: The flag for removing molecular orbitals with
+          coefficients above 1 / sqrt(ovl_thresh).
 
-        The ``scf_type``, ``comm``, ``rank``, ``nodes``, ``ostream``,
-        ``num_iter``, ``is_converged``, ``scf_energy``, ``density``,
-        ``molecular_orbitals``, ``scf_results``, and ``history`` properties
-        provide read-only access to calculation state.
+        The ``scf_type``, ``comm``, ``rank``, ``nodes`` (``nnodes``),
+        ``ostream``, ``num_iter``, ``is_converged``, ``scf_energy``,
+        ``density``, ``molecular_orbitals`` (``mol_orbs``), ``scf_results``
+        (``scf_tensors``), and ``history`` properties provide read-only access
+        to calculation state.
     """
 
     def __init__(self, comm, ostream):
@@ -171,7 +224,7 @@ class ScfDriver:
 
         # scf accelerator
         self.acc_type = 'L2_DIIS'
-        # NOTE: the accelerator a calculation runs, set by compute.
+        # the accelerator the current calculation uses, set in compute
         self._acc_type_used = None
         self.max_err_vecs = 10
         self.max_iter = 50
@@ -249,48 +302,48 @@ class ScfDriver:
 
         # RI
         self.ri = True
-        # NOTE: ri_coulomb and ri_jk are not input keywords;
-        # dft_and_ri_sanity_check sets them from ri and the functional, in
-        # update_settings and compute.
+        # ri_coulomb and ri_jk are not input keywords; dft_and_ri_sanity_check
+        # sets them from ri and the functional.
         self.ri_coulomb = True
         self.ri_jk = True
-        # NOTE: None takes the auxiliary basis set of the RI kind used
-        # (sanitychecks.get_ri_auxiliary_basis).
+        # None selects the default of the RI kind used
+        # (sanitychecks.get_ri_auxiliary_basis)
         self.ri_auxiliary_basis = None
         self.ri_metric_threshold = 1.0e-12
         self.ri_metric_route = 'cholesky'
-        # NOTE: the density of the B vectors at which the SIMD RI-JK exchange of
-        # the SCF expands them into squares for a matrix product rather than
-        # walking their values: 0 or below expands always, above 1 never. It is a
-        # Python attribute and not an input keyword. The RI-JK gradient and
-        # response drivers always expand.
+        # Fraction of filled B-vector values from which the SIMD RI-JK exchange
+        # expands the B vectors into dense blocks for a matrix product instead
+        # of iterating over their values: 0 or below always expands, above 1
+        # never. Not an input keyword. The RI-JK gradient and response drivers
+        # always expand.
         self.ri_dense_threshold = 0.0
-        # NOTE: the memory the SIMD RI driver may hold, per rank, in GB. None
-        # works it out from what is free when the SCF starts, less a reserve for
-        # the node and one for each rank. A value is taken as it is, with no
-        # reserves. It is a Python attribute and not an input keyword, as the
-        # budgets of the gradient and of response are. It bounds the SCF's driver
-        # alone; the gradient and response work out their own.
+        # Memory in GB per rank that the SCF's SIMD RI driver may hold. None
+        # derives it from the free memory at the start of the SCF less a node
+        # reserve and a rank reserve; a value is used as given. Not an input
+        # keyword. The gradient and response drivers set their own budgets.
         self.ri_memory_budget = None
-        # NOTE: whether RI is used whatever memory it is predicted to need, and
-        # RI-JK whatever the number of atoms (_ri_jk_exceeds_atom_limit). The
-        # prediction is still made and printed, with a warning where it exceeds
-        # the budget or the atoms reach the limit, and nothing falls back to
-        # the four-center integrals. It covers what is formed on this SCF as
-        # well: the gradient drivers read it from the SCF driver, and the
-        # response solvers from the SCF results ('force_ri').
+        # Use RI whatever memory it is predicted to need, and RI-JK whatever
+        # the number of atoms. The prediction is still printed, with a warning
+        # where it exceeds the budget or the atom limit is reached. The
+        # gradient drivers read force_ri from this driver, the response solvers
+        # from the SCF results.
         self.force_ri = False
-        # NOTE: the auxiliary atoms this rank holds. An empty list is none of them,
-        # and the whole molecule is a list of every atom.
+        # Eigenvalues of a density below this fraction of its largest
+        # eigenvalue (or of 1, if larger) are dropped when the density is
+        # factorized for the RI-JK exchange (_simd_ri_jk_occupied). The guess
+        # density is positive semidefinite; its zero eigenvalues are at the
+        # level of round-off.
+        self.ri_guess_thresh = 1.0e-10
+        # the auxiliary atoms this rank holds; an empty list means none
         self._ri_aux_atoms = []
         self.ri_mode = 'in_memory'
         self._ri_drv = None
-        # NOTE: True after release_ri, until the next SCF forms a driver; read
-        # by the gradients to say why they find none.
+        # True from release_ri until the next SCF forms a driver; the gradients
+        # read it to explain why they find no driver
         self._ri_released = False
         self._ri_fallback = False
-        # NOTE: whether RI-JK falls back for the number of atoms, set by
-        # compute and read by _comp_diis.
+        # whether RI-JK falls back for the number of atoms; set in compute,
+        # read in _comp_diis
         self._ri_jk_atom_fallback = False
         self._ri_rss_at_setup = 0
         self._ri_memory_check = None
@@ -358,13 +411,6 @@ class ScfDriver:
         # timing and profiling
         self.timing = False
         self.profiling = False
-
-        # NOTE: the smallest eigenvalue of the initial density, relative to the
-        # largest, whose eigenvector is kept as an orbital of the first exchange.
-        # The guess is positive semidefinite and its rank is sharp -- the
-        # eigenvalues below it are at the level of the arithmetic -- so this only
-        # has to separate them from nothing.
-        self.ri_guess_thresh = 1.0e-10
         self.memory_profiling = False
         self.memory_tracing = False
 
@@ -639,10 +685,9 @@ class ScfDriver:
 
         parse_input(self, method_keywords, method_dict)
 
-        # NOTE: ri_coulomb and ri_jk are set from ri and the functional by
-        # dft_and_ri_sanity_check. A value in the input, or in the
-        # method_settings group of a checkpoint file that read_settings passes
-        # here, is not used.
+        # ri_coulomb and ri_jk are set from ri and the functional by
+        # dft_and_ri_sanity_check. Values in the input, or in the
+        # method_settings of a checkpoint file (read_settings), are ignored.
         ignored_ri_keys = [
             key for key in ('ri_coulomb', 'ri_jk') if key in method_dict
         ]
@@ -680,7 +725,7 @@ class ScfDriver:
                 not self._pe,
                 'SCF driver: The \'point_charges\' option is incompatible ' +
                 'with polarizable embedding')
-            # Note: we allow restarting SCF with point charges
+            # restarting SCF with point charges is allowed
 
         # check pairwise compatibility of the environment settings
         environment_compatibility_sanity_check(self)
@@ -755,10 +800,9 @@ class ScfDriver:
 
         profiler = Profiler()
 
-        # NOTE: kept so that a caller can read the per-iteration timings after the
-        # calculation. The profiler fills timing_dict with FockERI and FockXC among
-        # its labels when timing is set, and it was a local until the benchmarks
-        # needed to separate the two-electron build from the quadrature.
+        # Kept so that a caller can read the per-iteration timings after the
+        # calculation (profiler.timing_dict, with FockERI and FockXC among its
+        # labels when timing is set).
         self._profiler = profiler
 
         # Zero unless the resolution of the identity is used, and set below.
@@ -887,20 +931,17 @@ class ScfDriver:
             if self.acc_type.upper() == 'L2_DIIS':
                 self.acc_type = 'DIIS'
 
-        # NOTE: the accelerator of this calculation is set here and not
-        # written into acc_type: whether RI is used depends on the molecule
-        # (_ri_jk_exceeds_atom_limit), and a driver that used RI on one
-        # molecule would otherwise keep plain DIIS for one that falls back.
+        # The accelerator of this calculation is not written into acc_type:
+        # whether RI is used depends on the molecule, and a driver that used RI
+        # for one molecule would otherwise keep plain DIIS for the next one.
         self._acc_type_used = self.acc_type.upper()
 
-        # NOTE: RI takes plain DIIS, as the first step of the two-level DIIS
-        # would form the metric and the B vectors for the valence basis too.
-        # The number of atoms is checked here, with the basis set of the
-        # calculation: a molecule whose atoms reach the RI-JK limit falls back
-        # to the four-center integrals and keeps the two-level DIIS. The
-        # memory fallback is decided in _comp_diis, after the auxiliary basis
-        # is read and the memory predicted, and a calculation that falls back
-        # for memory keeps plain DIIS.
+        # RI uses plain DIIS, as the first step of the two-level DIIS would
+        # form the metric and the B vectors for the valence basis as well. The
+        # RI-JK atom limit is checked here with the full basis set; a molecule
+        # at or above it falls back to the four-center integrals and keeps the
+        # two-level DIIS. The memory fallback is decided later in _comp_diis
+        # and keeps plain DIIS.
         fock_type = self._get_2e_fock_build_params()[0]
         use_ri_coulomb = self.ri_coulomb and fock_type == 'j'
         use_ri_jk = self.ri_jk and fock_type != 'j'
@@ -1059,7 +1100,7 @@ class ScfDriver:
                                                           bohr_in_angstrom())
                             self.point_charges[3, idx] = float(q)
                             if self.qm_vdw_params is not None:
-                                # Note: read MM vdw parameters only when QM vdw
+                                # read MM vdw parameters only when QM vdw
                                 # parameters are present
                                 self.point_charges[4, idx] = float(sigma)
                                 self.point_charges[5, idx] = float(epsilon)
@@ -1850,8 +1891,7 @@ class ScfDriver:
 
         diis_start_time = tm.time()
 
-        # NOTE: the line which marks where the time printed at the end of this
-        # step starts, in the reduced-basis line or in the SCF finish line.
+        # marks the start of the time printed by _print_scf_finish
         if self._first_step:
             self.ostream.print_info('Starting Reduced Basis SCF calculation...')
         elif self._acc_type_used == 'L2_DIIS':
@@ -1914,8 +1954,8 @@ class ScfDriver:
             eigvals, eigvecs = screened_eigh(S, self.ovl_thresh)
             oao_mat = eigvecs * (1.0 / np.sqrt(eigvals))
 
-            # NOTE: the reduced-basis step prints neither this nor the
-            # one-electron integrals (_comp_one_ints).
+            # the reduced-basis step prints neither this nor the one-electron
+            # integral timings (_comp_one_ints)
             if self.print_level > 1 and not self._first_step:
                 self.ostream.print_info('Orthogonalization matrix computed in' +
                                         ' {:.2f} sec.'.format(tm.time() - t0))
@@ -1941,8 +1981,6 @@ class ScfDriver:
 
         if (linear_dependency and self.eri_thresh > self.eri_thresh_tight):
 
-            # TODO: double check if it is necessary to tighten threshold
-
             self.eri_thresh = self.eri_thresh_tight
 
             if self.rank == mpi_master():
@@ -1961,23 +1999,19 @@ class ScfDriver:
 
         profiler.check_memory_usage('Initial guess')
 
-        # NOTE: what the resolution of the identity pays before the first Fock
-        # build -- the metric and the B vectors. It is one cost for the whole
-        # calculation rather than one per iteration, and it belongs neither to the
-        # builds nor to the rest of them, so it is timed on its own.
+        # The RI setup (metric, B vectors or three-center integrals) is paid
+        # once per calculation and is timed separately from the Fock builds.
         ri_setup_t0 = tm.time()
 
-        # NOTE: whether RI fell back to the four-center integrals is decided again
-        # for every calculation, as the molecule and the memory can differ between
-        # two calls of one driver. One flag serves RI-J and RI-JK, as a calculation
-        # takes one of them or neither.
+        # The RI fallback is decided again for every calculation, as the
+        # molecule and the free memory can differ between calls. One flag
+        # serves RI-J and RI-JK.
         self._ri_fallback = False
 
         self._ri_released = False
 
-        # NOTE: what this rank holds before the setup, against which its peak is
-        # held after the SCF when memory is profiled, and what was predicted for
-        # it, which is set only where the driver holds what it predicted.
+        # Resident memory before the RI setup, and the prediction, for
+        # _print_ri_memory_check. The prediction is set only where RI is used.
         self._ri_rss_at_setup = psutil.Process().memory_info().rss
         self._ri_memory_check = None
 
@@ -1985,15 +2019,12 @@ class ScfDriver:
         use_ri_coulomb = self.ri_coulomb and fock_type == 'j'
         use_ri_jk = self.ri_jk and fock_type != 'j'
 
-        # NOTE: the number of atoms is checked in compute, with the basis set
-        # of the calculation, before the accelerator is chosen. In the first
-        # step of the two-level DIIS ao_basis is the valence basis, whose label
-        # "<name>(Valence)" has no basis set category and would be given the
-        # limit of any basis set. A molecule whose atoms reach the limit falls
-        # back without reading the auxiliary basis or predicting the memory.
-        # The decision is the same on every rank, as the molecule and the basis
-        # set are. The warning is printed outside the first step, once for the
-        # calculation.
+        # The RI-JK atom limit is checked in compute with the full basis set:
+        # in the first step of the two-level DIIS, ao_basis here is the
+        # valence basis, whose label "<name>(Valence)" has no basis set
+        # category. A molecule at or above the limit falls back without
+        # reading the auxiliary basis or predicting the memory. The warning is
+        # printed once, outside the first step.
         if use_ri_jk:
             if not self._first_step:
                 self._print_ri_jk_atom_limit_warning(molecule, ao_basis)
@@ -2006,9 +2037,8 @@ class ScfDriver:
             ri_aux_label = get_ri_auxiliary_basis(self.ri_auxiliary_basis,
                                                   'RI-J')
 
-            # NOTE: def2-universal-jkfit is used for RI-J only where it is set,
-            # in place of def2-universal-jfit, the RI-J default and a smaller
-            # basis set.
+            # def2-universal-jkfit is used for RI-J only where it is set; the
+            # RI-J default is the smaller def2-universal-jfit.
             if ri_aux_label.lower() == 'def2-universal-jkfit':
                 self.ostream.print_warning(
                     'RI-J uses def2-universal-jkfit as set, an auxiliary ' +
@@ -2027,16 +2057,15 @@ class ScfDriver:
 
             mode = rimode.in_memory
 
-            # NOTE: the parts are cut from the budget, and every rank has to cut
-            # the same ones or a rank would sweep a part no other rank knows of. The
-            # budget is therefore the smallest of the ranks' and not each one's own.
+            # NOTE: the parts are cut from the budget, and every rank must cut
+            # the same parts. Use the smallest budget of all ranks, not each
+            # rank's own.
             budget = min(
                 self.comm.allgather(self._get_ri_memory_budget(ao_basis)))
 
-            # NOTE: as for RI-JK below, the integrals are held in memory. A
-            # calculation whose peak exceeds the budget falls back to the
-            # four-center integrals, and ri, ri_coulomb and ri_jk are left as they
-            # were set.
+            # The three-center integrals are held in memory. Where the peak
+            # exceeds the budget, RI-J falls back to the four-center integrals;
+            # ri, ri_coulomb and ri_jk keep their settings.
             peak = self._ri_drv.peak_memory(molecule, ao_basis, basis_ri,
                                             self.eri_thresh, budget,
                                             self.rank, self.nodes)
@@ -2067,15 +2096,14 @@ class ScfDriver:
                 self.ostream.print_blank()
                 self.ostream.flush()
 
-                # NOTE: the driver is not kept unprepared, as what reads it after
-                # the SCF would take it for the one the matrices were formed with.
+                # Drop the unprepared driver; code reading it after the SCF
+                # would take it for the one the matrices were formed with.
                 self._ri_drv = None
 
             else:
-                # NOTE: the metric is inverted once on the master and handed to
-                # the ranks, for the reason the RI-JK path does it: the inversion
-                # picks its own fallback from the matrix, and two ranks choosing
-                # differently would build with metrics which are not the same.
+                # The metric is inverted on the master and broadcast: the
+                # inversion picks its fallback from the matrix, and ranks
+                # choosing differently would build with different metrics.
                 metric = PackedMatrix()
 
                 if self.rank == mpi_master():
@@ -2084,18 +2112,16 @@ class ScfDriver:
 
                 metric = metric.broadcast(self.comm, root=mpi_master())
 
-                # NOTE: the parts are what the ranks divide, so there have to be
-                # at least as many of them as there are ranks. Unlike the RI-JK
-                # path the auxiliary basis is not divided between the ranks by
-                # atom: both sweeps here run over parts, and a part is the unit
-                # either of them takes.
+                # The ranks divide the parts, so there are at least as many
+                # parts as ranks. Unlike RI-JK, the auxiliary basis is not
+                # divided by atom: both sweeps of RI-J run over parts.
                 self._ri_drv.prepare(molecule, ao_basis, basis_ri,
                                      self.eri_thresh, budget,
                                      self.ri_metric_threshold, mode, metric,
                                      self.rank, self.nodes)
 
-                # NOTE: the driver keeps a copy of its own, and this one would
-                # otherwise stay alive through every iteration below.
+                # the driver keeps its own copy; free this one before the
+                # iterations
                 del metric
 
                 self.ostream.print_info(
@@ -2130,44 +2156,33 @@ class ScfDriver:
 
             self._ri_drv = SimdRIJKFockDriver()
 
-            # NOTE: the exchange half transformation either walks the values of the
-            # B vectors or expands them into a square and hands that to a matrix
-            # product. The second does more arithmetic on a unit which runs it
-            # faster, and which wins follows from how dense the B vectors are. The
-            # default of zero expands always, which is what every calculation has
-            # done: the walk is reached only by asking for it.
+            # Expanding the B vectors into dense blocks does more arithmetic
+            # than iterating over their values, but in a faster matrix product;
+            # which wins depends on how dense the B vectors are. The default of
+            # 0 always expands.
             self._ri_drv.set_dense_threshold(self.ri_dense_threshold)
 
-            # NOTE: a hybrid range separated functional is built from two sets of B
-            # vectors, the plain operator's and the attenuated one's, each fitted in
-            # its own metric. Whether that is what this calculation needs is a
-            # property of the functional and not of the iteration, so it is decided
-            # here, once, and not from the parameters of a build.
+            # A range-separated hybrid needs two sets of B vectors, for the
+            # full-range and the attenuated operator, each fitted in its own
+            # metric.
             range_separated = (self._dft and self.xcfun.is_range_separated())
 
             omega = self.xcfun.get_rs_omega() if range_separated else 0.0
 
             self._check_ri_mode()
 
-            # NOTE: every term of the Coulomb and of the exchange is a sum over the
-            # auxiliary basis, so a rank given a share of its atoms forms a share of
-            # the Fock matrix and the reduction at the end of the build adds the
-            # shares. One rank is given the whole of it in the order of the
-            # molecule, which is what it was given before this was divided.
+            # Every Coulomb and exchange term is a sum over the auxiliary basis.
+            # Each rank forms the share of the Fock matrix from its auxiliary
+            # atoms, and the reduction at the end of the build adds the shares.
+            # The atoms are divided by their work (aux_atom_weights), not by
+            # their number: equal numbers of auxiliary functions per rank can
+            # still leave unequal work, and the build waits for the slowest
+            # rank.
 
-            # NOTE: the atoms are divided by the work they carry and not by their
-            # number. Dealing them round robin gave the ranks equal counts of
-            # auxiliary functions and unequal counts of values, and the build ends
-            # when the last rank ends: at fourteen ranks the slowest transform was
-            # 3.3 times the quickest, while every rank's own share had fallen with
-            # the ranks exactly as it should.
-            # NOTE: **a list of atoms is those atoms, and an empty list is none.**
-            # One rank is given every atom by name. A rank of more ranks than the
-            # molecule has atoms of any weight is dealt none of them, and the
-            # driver reads its empty share as such: it holds no B vectors and
-            # answers zeros. An empty list once meant the whole molecule as well,
-            # and such a rank formed the whole molecule's B vectors and added a
-            # whole Fock matrix to the others' shares.
+            # NOTE: a list of auxiliary atoms is those atoms, and an empty list
+            # means none, not the whole molecule. With more ranks than weighted
+            # atoms a rank can get none; it then holds no B vectors and
+            # contributes zeros. A single rank is given every atom by index.
             all_atoms = list(range(molecule.number_of_atoms()))
 
             if self.nodes == 1:
@@ -2186,24 +2201,20 @@ class ScfDriver:
                                                   self._ri_aux_atoms,
                                                   range_separated)
 
-            # NOTE: whether RI-JK is used at all has to be decided the same on
-            # every rank, as the ranks add shares of one Fock matrix. The shares
-            # are not equal, so the decision is taken from the largest of them
-            # against the smallest budget rather than from each rank's own.
+            # NOTE: all ranks must take the same RI-JK decision, as they add
+            # shares of one Fock matrix. The largest share is compared with the
+            # smallest budget.
             largest = max(self.comm.allgather(needed))
             budget = min(self.comm.allgather(budget))
 
-            # NOTE: the B vectors are held in memory. A calculation whose B
-            # vectors do not fit falls back to the four-center integrals below.
+            # the B vectors are held in memory (see _check_ri_mode)
             mode = rimode.in_memory
 
-            # NOTE: the metric may be inverted through its Cholesky factor, which
-            # is an order of magnitude cheaper, or through its eigenvalues, which
-            # is what the conventional RI-JK driver does. The two are not equally
-            # behaved on a fitting basis whose metric is poorly conditioned: the
-            # Cholesky route solves triangular systems whose error accumulates down
-            # the substitution, and convergence trouble with the resolution of the
-            # identity is known to come from it.
+            # The metric is inverted through its Cholesky factor (about an order
+            # of magnitude cheaper) or through its eigenvalues (as the
+            # conventional RI-JK driver does). For a poorly conditioned metric
+            # the error of the Cholesky route accumulates in the triangular
+            # solves, a known cause of RI convergence problems.
             routes = {'cholesky': False, 'eigenvalues': True}
 
             assert_msg_critical(
@@ -2212,21 +2223,18 @@ class ScfDriver:
 
             use_inverse_square_root = routes[self.ri_metric_route]
 
-            # NOTE: the B vectors are not the most the way which holds them
-            # reaches. Forming them holds a batch of the integrals beside them, and
-            # a Fock build holds the W matrices of a range, which is the whole
-            # auxiliary basis where the budget allows it. It is that peak which is
-            # held against the budget and printed; the memory the rest of the
-            # calculation holds outside the driver is not in it.
+            # The driver's peak exceeds the B vectors: forming them holds a
+            # batch of integrals alongside, and a Fock build holds the W
+            # matrices of an auxiliary range (the whole auxiliary basis where the
+            # budget allows). This peak is compared with the budget and printed;
+            # memory held outside the driver is not included. Where it exceeds
+            # the budget, RI-JK falls back to the four-center integrals; ri,
+            # ri_coulomb and ri_jk keep their settings, as the next calculation
+            # on this driver may fit.
 
-            # NOTE: a calculation whose peak exceeds the budget falls back to the
-            # four-center integrals, which hold nothing beside the Fock matrices.
-            # ri, ri_coulomb and ri_jk are left as they were set: they are what
-            # was asked for, and the fallback is what this calculation could
-            # serve, which the next one on the same driver may not share.
-            # NOTE: the orbitals are counted on every rank, including one which
-            # holds nothing, as the count broadcasts from the master and a rank
-            # which skipped it would meet the next collective out of step.
+            # NOTE: call this on every rank, including a rank that holds no
+            # auxiliary atoms: it broadcasts from the master, and a rank that
+            # skips it falls out of step with the next collective.
             norbitals = self._get_ri_jk_max_orbitals(molecule, ao_basis,
                                                      den_mat)
             peak = self._ri_drv.peak_memory(molecule, ao_basis, basis_ri,
@@ -2280,36 +2288,32 @@ class ScfDriver:
             self.ostream.print_blank()
             self.ostream.flush()
 
-            # NOTE: the driver is not kept unprepared, as what reads it after the
-            # SCF would take it for the one the Fock matrices were formed with.
+            # drop the unprepared driver, as for RI-J above
             if self._ri_fallback:
                 self._ri_drv = None
                 self._ri_aux_atoms = []
 
-        # NOTE: the time of the metric and the B vectors, which is printed as part
-        # of the RI setup, and None where they are not formed.
+        # time of the metric and the B vectors, printed with the RI setup; None
+        # where they are not formed
         b_vectors_time = None
 
-        # NOTE: the metric and the B vectors, which a calculation which fell back
-        # to the four-center integrals does not form.
         if use_ri_jk and not self._ri_fallback:
             ri_prep_t0 = tm.time()
 
-            # NOTE: the metric is inverted once on the master and handed to the
-            # ranks. The fallbacks are chosen from the matrix itself, and a fitting
-            # basis close to linear dependence could have two ranks choose
-            # differently and build with metrics which are not the same, so the
-            # choice is taken in one place.
+            # The metric is inverted on the master and broadcast, as for RI-J:
+            # the inversion picks its fallback from the matrix, and for a
+            # fitting basis close to linear dependence ranks could choose
+            # differently.
             metric_erf = PackedMatrix()
 
-            # NOTE: the lines saying how each metric was inverted, which are
-            # formed on the master, where the metrics are made, and printed by it.
+            # lines saying how each metric was inverted, formed and printed on
+            # the master
             metric_route_lines = []
 
             if self.rank == mpi_master():
                 if range_separated:
-                    # NOTE: the two come out of one call, which forms both
-                    # operators over one set of primitive pairs.
+                    # one call forms both metrics over one set of primitive
+                    # pairs
                     metric, metric_erf = self._ri_drv.make_metric_rs(
                         molecule, basis_ri, self.ri_metric_threshold,
                         use_inverse_square_root, mode, omega)
@@ -2320,8 +2324,8 @@ class ScfDriver:
                             'Long-range (erf) RI metric', metric_erf),
                     ]
                 else:
-                    # NOTE: make_metric also answers the way of building, which
-                    # is the way it was asked for when that is in_memory.
+                    # make_metric also returns the mode, unchanged for
+                    # in_memory
                     metric, _ = self._ri_drv.make_metric(
                         molecule, basis_ri, self.ri_metric_threshold,
                         use_inverse_square_root, mode)
@@ -2336,29 +2340,26 @@ class ScfDriver:
             if range_separated:
                 metric_erf = metric_erf.broadcast(self.comm, root=mpi_master())
 
-            # NOTE: an empty share of the auxiliary atoms means this rank was dealt
-            # none of them. The number of ranks is the fewest parts the driver's
-            # direct way cuts its Coulomb pass into; the way which holds the B
-            # vectors does not read it.
+            # self.nodes is the minimum number of parts for the direct mode of
+            # the C++ driver; the in-memory mode does not read it.
             self._ri_drv.prepare(molecule, ao_basis, basis_ri, self.eri_thresh,
                                  budget, self.ri_metric_threshold,
                                  use_inverse_square_root, mode,
                                  self._ri_aux_atoms, metric, self.nodes,
                                  omega, metric_erf)
 
-            # NOTE: the ranks' shares have to cover the auxiliary basis between
-            # them, once, or the Fock matrix they add up to is not the whole
-            # one. A share which missed atoms, or named one on two ranks, would
-            # converge to a wrong energy and say nothing.
+            # The ranks' shares must cover every auxiliary function exactly
+            # once; otherwise the SCF converges to a wrong energy without an
+            # error.
             self._check_ri_aux_functions(self._ri_drv, basis_ri, self.comm)
 
-            # NOTE: the driver keeps copies of its own, and these would otherwise
-            # stay alive through every iteration below, a second set of the
-            # metrics which peak_memory counts only while the B vectors are formed.
+            # The driver keeps its own copies; free these before the
+            # iterations (peak_memory counts them only while the B vectors are
+            # formed).
             del metric, metric_erf
 
-            # NOTE: one line per metric, as the full-range and the long-range
-            # metric of a range-separated functional can be inverted differently.
+            # one line per metric, as the full-range and the long-range metric
+            # can be inverted differently
             if range_separated:
                 self.ostream.print_info(
                     'Range-separated functional: two sets of B vectors at ' +
@@ -2375,9 +2376,9 @@ class ScfDriver:
 
         uses_ri = (use_ri_coulomb or use_ri_jk) and not self._ri_fallback
 
-        # NOTE: the RI setup is the time from the choice of the auxiliary basis
-        # to the end of the B vectors (RI-JK) or of the three-center integrals
-        # (RI-J), the memory estimate and the metric included.
+        # The RI setup time runs from the choice of the auxiliary basis to the
+        # end of the B vectors (RI-JK) or the three-center integrals (RI-J),
+        # including the memory estimate and the metric.
         if uses_ri:
             valstr = f'RI setup done in {self._ri_setup_time:.2f} sec'
             if b_vectors_time is not None:
@@ -2406,10 +2407,9 @@ class ScfDriver:
             else:
                 self._num_iter = i
 
-            # NOTE: iteration 0 is the Fock build from the initial guess, before
-            # the first DIIS step. It is timed as Preparation, the key under which
-            # the response solvers time the build from their initial trial
-            # vectors.
+            # Iteration 0 is the Fock build from the initial guess. It is timed
+            # as Preparation, the key the response solvers use for the build
+            # from their initial trial vectors.
             if self._num_iter == 0:
                 profiler.set_timing_key('Preparation')
             else:
@@ -2430,8 +2430,8 @@ class ScfDriver:
 
             self._e_gostshyp = e_pr
 
-            # NOTE: ErrVec is timed in two parts, before and after CPCM, which
-            # the profiler adds up.
+            # ErrVec is timed in two parts, before and after CPCM; the profiler
+            # adds them up.
             profiler.start_timer('ErrVec')
 
             e_el = self._comp_energy(fock_mat, vxc_mat, e_emb, e_pr, kin_mat,
@@ -2555,7 +2555,7 @@ class ScfDriver:
             else:
                 eff_fock_mat = None
 
-            # Note: skip level-shifting only for the initial fresh guess (first
+            # Skip level-shifting only for the initial fresh guess (first
             # SCF cycle, _num_iter == 0). For restart or user-supplied start
             # orbitals, _num_iter starts at 1 and level shifting applies from
             # the first iteration.
@@ -2611,9 +2611,9 @@ class ScfDriver:
                 den_mat = None
             den_mat = self.comm.bcast(den_mat, root=mpi_master())
 
-            # Note: skip density_damping for iteration 0
-            # Track whether density damping actually modified the density;
-            # this is used to skip the next convergence check.
+            # Skip density_damping for iteration 0. Track whether density
+            # damping actually modified the density; this is used to skip the
+            # next convergence check.
             use_density_damping = False
             if self.density_damping and self._num_iter > 0:
                 if e_grad < 1.0e-2:
@@ -2718,21 +2718,17 @@ class ScfDriver:
                     # RI info
                     self._scf_results['ri_coulomb'] = self.ri_coulomb
                     self._scf_results['ri_jk'] = self.ri_jk
-                    # NOTE: the auxiliary basis set as set, None where the RI
-                    # kind chooses it, as the response takes it over: a
-                    # response with another functional then chooses its own.
+                    # The auxiliary basis set as set (None selects the default
+                    # of the RI kind). The response takes it over, so a
+                    # response with another functional picks its own default.
                     self._scf_results[
                         'ri_auxiliary_basis'] = self.ri_auxiliary_basis
-                    # NOTE: ri_coulomb and ri_jk above are what was asked for.
-                    # Whether the Fock matrices were in fact formed from the
-                    # four-center integrals, for want of memory or (RI-JK) for
-                    # the number of atoms, is kept beside them, so that a
-                    # calculation which takes these results (response) follows
-                    # the ground state it was handed.
+                    # ri_coulomb and ri_jk are what was asked for; ri_fallback
+                    # says whether the Fock matrices were formed from the
+                    # four-center integrals (for memory, or for the RI-JK atom
+                    # limit), so that the response follows this ground state.
                     self._scf_results['ri_fallback'] = bool(self._ri_fallback)
-                    # NOTE: whether the drivers formed on these results use RI
-                    # whatever memory they are predicted to need, as this SCF
-                    # did (force_ri).
+                    # the response solvers read force_ri from here
                     self._scf_results['force_ri'] = bool(self.force_ri)
 
                 if self._dft:
@@ -3116,8 +3112,8 @@ class ScfDriver:
 
         # timing printout
 
-        # NOTE: these lines form one block with the point-charge and
-        # orthogonalization lines printed after them in _comp_diis, and the
+        # These lines form one block with the point-charge and
+        # orthogonalization lines printed after them in _comp_diis; the
         # orthogonalization line ends the block with a blank line. The
         # reduced-basis step prints none of them.
         if (self.rank == mpi_master() and self.print_level > 1 and
@@ -3182,30 +3178,23 @@ class ScfDriver:
             The density matrix of one spin, as a numpy array.
 
         :return:
-            This rank's share of the Coulomb matrix of that density, as a numpy
-            array. The shares are added by the reduction the caller makes at the
-            end of the build, as they are for every other way of building.
+            This rank's share of the Coulomb matrix of that density (not
+            doubled), as a numpy array. The caller doubles it, as for the
+            four-center 'j' build, and reduces the shares at the end of the
+            build.
         """
-
-        # NOTE: once and not twice. The caller doubles what comes back, as it does
-        # for the conventional driver of this approximation and for the four-centre
-        # build of a matrix of the `j` kind. The RI-JK driver doubles it itself,
-        # because what it answers is a whole Fock matrix rather than a Coulomb one.
 
         nao = density.shape[0]
 
         packed_density = PackedMatrix(nao, nao, mat_t.symmetric)
         packed_density.from_numpy(np.ascontiguousarray(density))
 
-        # NOTE: both sweeps divide over the parts and what couples them is the
-        # fitting, whose right hand side has to be complete before it is solved.
-        # That sum is the one thing the ranks exchange, and it is one value per
-        # auxiliary basis function.
+        # Both sweeps run over this rank's parts. They are coupled only through
+        # the fitting, whose right-hand side (one value per auxiliary function)
+        # is summed over the ranks before it is solved.
 
-        # NOTE: the driver's own division and not one worked out again here. It
-        # held the integrals of these parts and of no others, so a rank asked for a
-        # part of someone else's would form them again and be right at the price of
-        # the memory holding them was meant to save.
+        # The driver holds the integrals of its own parts only; any other part
+        # would be computed again.
         mine = self._ri_drv.owned_parts()
 
         local = np.array(self._ri_drv.compute_gamma(packed_density, mine),
@@ -3214,9 +3203,8 @@ class ScfDriver:
         total = np.zeros_like(local)
         self.comm.Allreduce(local, total, op=MPI.SUM)
 
-        # NOTE: every rank holds the inverted metric and applies it, rather than one
-        # applying it and sending. It is one multiply of the square of the auxiliary
-        # basis against a single right hand side, which is nothing beside a sweep.
+        # Every rank applies the inverted metric itself: one matrix-vector
+        # product in the auxiliary dimension, small beside a sweep.
 
         gamma = self._ri_drv.solve_fitting(total)
 
@@ -3225,18 +3213,12 @@ class ScfDriver:
 
         self._ri_drv.compute_coulomb(gamma, mine, fock)
 
-        # NOTE: **a share and not the whole.** This rank swept its own parts, so
-        # what it holds is the Coulomb matrix of those and the ranks have to add
-        # them. That sum is the one the caller already makes for every other way of
-        # building, at the end of the build, so it is not made here as well: adding
-        # the shares twice gave a Coulomb matrix as many times too large as there
-        # were ranks, which on a closed shell stopped the SCF converging and on an
-        # open shell converged it to an energy that was wrong by twenty hartree
-        # without saying anything.
-        #
-        # NOTE: the fitting above is the exception and is reduced here, because
-        # `solve_fitting` needs a right hand side which is already complete and the
-        # caller's reduction comes far too late for that.
+        # NOTE: this is the Coulomb matrix of this rank's parts only. The
+        # caller reduces the shares at the end of the build, as for every other
+        # Fock build, so they must not be reduced here as well: a second
+        # reduction multiplies J by the number of ranks. Only the right-hand
+        # side of the fitting is reduced here, as solve_fitting needs it
+        # complete.
 
         return fock.to_numpy()
 
@@ -3253,15 +3235,13 @@ class ScfDriver:
         :param exchange_scaling_factor:
             The fraction of exact exchange.
         :param erf_exchange_scaling_factor:
-            The coefficient of the exchange of the attenuated operator, which is
-            the erf coefficient of a hybrid range-separated functional and zero
-            for every other calculation. It is subtracted as the plain exchange
-            is, so this is the same number the four-centre way is passed.
+            The exchange coefficient of the attenuated (erf) operator of a
+            range-separated hybrid, zero otherwise; the same value the
+            four-center 'kx_rs' build is passed.
         :param use_density_factor:
-            Whether the exchange should be formed from the density rather than
-            from the stored orbitals. pFON and density damping pass a density
-            which the stored orbitals do not describe, so the factor of the
-            density has to be used for it.
+            Whether the exchange is formed from a factorization of the density
+            instead of the stored orbitals, as needed for pFON and density
+            damping, whose densities the stored orbitals do not describe.
 
         :return:
             The Fock matrix as a numpy array.
@@ -3284,15 +3264,14 @@ class ScfDriver:
                                     exchange_scaling_factor,
                                     erf_exchange_scaling_factor)
 
-        # NOTE: the limit is of the Fock matrix being expanded, which is the square
-        # of the basis and is modest, and not the budget of the B vectors, which
-        # bounds something else entirely and may be set small on purpose.
+        # max_memory (GiB) bounds the expansion of this Fock matrix; it is
+        # unrelated to the RI memory budget, which may be set small.
 
         return fock.to_numpy(max_memory=2.0 * nao * nao * 8 / 1024**3 + 1.0)
 
     def _simd_ri_jk_occupied(self, density, spin, use_density_factor=False):
         """
-        The occupied orbitals one spin's exchange is formed from.
+        Gets the orbital coefficients one spin's exchange is formed from.
 
         :param density:
             That spin's density matrix as a numpy array.
@@ -3308,25 +3287,21 @@ class ScfDriver:
         """
 
         if use_density_factor or self.molecular_orbitals.is_empty():
-            # NOTE: the first build has no orbitals yet, as they come from the
-            # matrix it is about to make. Any C with C C^T equal to the density
-            # gives that density's exchange, and the eigenvectors of the density
-            # scaled by the roots of its eigenvalues are such a C. The initial
-            # guess is a sum of atomic densities, whose rank is the occupied
-            # orbitals of the atoms and is about half again the occupied orbitals
-            # of the molecule, so this costs about that much more than an ordinary
-            # build -- against a build of the four center integrals, which is what
-            # it replaces and which is an order of magnitude dearer.
-
-            # NOTE: the same factorization serves a density which is not
-            # idempotent, as pFON and density damping make it: the stored
-            # orbitals carry integer occupations and do not reproduce it.
-
-            # NOTE: they are formed on the master and handed over rather than
-            # formed again on every rank. The exchange depends on C only through
-            # C C^T, so a sign or a rotation between the ranks would not matter,
-            # but which eigenvalues the threshold keeps could differ between them
-            # and then their shares would not be shares of one matrix.
+            # The first build has no orbitals yet. Any C with C C^T equal to the
+            # density gives that density's exchange, for example the
+            # eigenvectors of the density scaled by the square roots of its
+            # eigenvalues. The initial guess is a sum of atomic densities, whose
+            # rank is about 1.5 times the number of occupied orbitals of the
+            # molecule. The build costs about that much more than a regular
+            # one; a four-center build costs about an order of magnitude more.
+            #
+            # The same factorization serves the non-idempotent densities of
+            # pFON and density damping, which the stored orbitals (integer
+            # occupations) do not reproduce.
+            #
+            # C is formed on the master and broadcast: ranks could keep
+            # different eigenvalues at the threshold, and their shares would
+            # then not belong to one matrix.
             if self.rank == mpi_master():
                 occupation, vectors = np.linalg.eigh(density)
 
@@ -3379,9 +3354,8 @@ class ScfDriver:
 
         nao = den_alpha.shape[0]
 
-        # NOTE: the two spins occupy different numbers of orbitals, so the two sets
-        # of coefficients have different numbers of columns and the driver is told
-        # both rather than one and a count.
+        # The two spins can occupy different numbers of orbitals; the driver
+        # gets one coefficient matrix per spin.
 
         orbitals_a = self._simd_ri_jk_occupied(
             den_alpha, 'alpha', use_density_factor=use_density_factor)
@@ -3394,8 +3368,8 @@ class ScfDriver:
         coeffs_b = PackedMatrix(nao, orbitals_b.shape[1], mat_t.general)
         coeffs_b.from_numpy(orbitals_b)
 
-        # NOTE: the Coulomb is of the total density and is formed once, where the
-        # closed shell build is handed one spin's density and doubles it.
+        # J is formed once from the total density (the closed-shell build gets
+        # one spin's density and doubles it).
 
         packed_density = PackedMatrix(nao, nao, mat_t.symmetric)
         packed_density.from_numpy(np.ascontiguousarray(den_alpha + den_beta))
@@ -3405,10 +3379,7 @@ class ScfDriver:
                                               exchange_scaling_factor,
                                               erf_exchange_scaling_factor)
 
-        # NOTE: the limit is of the Fock matrix being expanded, which is the square
-        # of the basis and is modest, and not the budget of the B vectors, which
-        # bounds something else entirely and may be set small on purpose.
-
+        # as in the closed-shell build, unrelated to the RI memory budget
         limit = 2.0 * nao * nao * 8 / 1024**3 + 1.0
 
         return fock_a.to_numpy(max_memory=limit), fock_b.to_numpy(
@@ -3416,8 +3387,8 @@ class ScfDriver:
 
     def _get_ri_jk_max_orbitals(self, molecule, ao_basis, den_mat):
         """
-        Gets the most orbitals the exchange of a SIMD RI-JK build is formed
-        from, of both spins together for an open shell.
+        Gets the largest number of orbitals a SIMD RI-JK exchange is formed
+        from, both spins together for an open shell.
 
         :param molecule:
             The molecule.
@@ -3432,8 +3403,8 @@ class ScfDriver:
 
         nspins = 1 if self.scf_type == 'restricted' else 2
 
-        # NOTE: pFON and density damping hand the build a density which is not
-        # idempotent, and its factor may have as many columns as the basis.
+        # pFON and density damping give non-idempotent densities, whose factor
+        # may have as many columns as there are basis functions.
         if self.pfon or self.density_damping:
             return nspins * ao_basis.get_dimensions_of_basis()
 
@@ -3441,17 +3412,16 @@ class ScfDriver:
         if nspins == 2:
             nocc.append(molecule.number_of_beta_occupied_orbitals(ao_basis))
 
-        # NOTE: the first build has no orbitals and factors the guess density
-        # instead, keeping the eigenvalues _simd_ri_jk_occupied keeps. The guess
-        # is a sum of atomic densities, whose rank is about half again the
-        # occupied orbitals of the molecule.
+        # The first build has no orbitals and factorizes the guess density
+        # instead, keeping the eigenvalues _simd_ri_jk_occupied keeps; its rank
+        # is about 1.5 times the number of occupied orbitals.
 
         # NOTE: whether there are orbitals is decided on the master. A restart
-        # and set_start_orbitals set them on the master only, and they reach
-        # the other ranks in _prepare_for_ri_fock_build, after this count. Were
-        # each rank to test its own orbitals, the master would skip the
-        # broadcast below and the other ranks would wait in it. guess is None
-        # when the master has orbitals.
+        # and set_start_orbitals set them on the master only; they reach the
+        # other ranks in _prepare_for_ri_fock_build, after this count. If each
+        # rank tested its own orbitals, the master would skip the broadcast
+        # below and the other ranks would wait in it. guess is None when the
+        # master has orbitals.
         guess = None
         if (self.rank == mpi_master() and
                 self.molecular_orbitals.is_empty()):
@@ -3481,14 +3451,13 @@ class ScfDriver:
             The line.
         """
 
-        # NOTE: the route is read from the type of the matrix returned. The
-        # Cholesky routes (cholesky_inverse, and cholesky_factor for the direct
-        # way) return a lower triangular matrix and inverse_square_root a
-        # symmetric one (PackedLinearAlgebra.cpp). The metric is inverted through
-        # its inverse square root when that is asked for (ri_metric_route
-        # 'eigenvalues') and when the Cholesky factorization asked for fails,
-        # which the driver does not report otherwise: a metric which is not
-        # numerically positive definite has no Cholesky factor.
+        # The route is read from the type of the returned matrix: the Cholesky
+        # routes (cholesky_inverse, and cholesky_factor for the direct mode)
+        # return a lower triangular matrix, inverse_square_root a symmetric one
+        # (PackedLinearAlgebra.cpp). The inverse square root is used when asked
+        # for (ri_metric_route 'eigenvalues') and when the Cholesky
+        # factorization fails for a metric that is not numerically positive
+        # definite; the driver does not report the latter otherwise.
         if metric.get_type() == mat_t.lower_triangular:
             return f'{name} inverted by Cholesky factorization.'
 
@@ -3512,12 +3481,10 @@ class ScfDriver:
         if self.ri_memory_budget is not None:
             return int(self.ri_memory_budget * 1.0e9)
 
-        # NOTE: what is free less a reserve, rather than a fraction of what is
-        # free. The B vectors are the one thing which has to stay resident for the
-        # whole calculation, so halving the free memory refuses calculations which
-        # fit. Since a budget which is too small falls back to the four-center
-        # integrals rather than refusing, too tight a default costs speed silently
-        # instead of loudly.
+        # The free memory less a reserve, not a fraction of the free memory:
+        # the B vectors stay resident for the whole calculation, and halving the
+        # free memory would refuse calculations that fit. A budget that is too
+        # small falls back to the four-center integrals, at a cost in speed.
 
         return get_ri_free_memory(self.comm,
                                   self._get_ri_rank_reserve(ao_basis))
@@ -3573,23 +3540,20 @@ class ScfDriver:
         if self.ri_memory_budget is not None:
             return 0
 
-        # NOTE: what the rest of the SCF allocates goes as the square of the
-        # basis. It comes in two parts:
-        # - what the builds hold beside the driver, the Fock and density
-        #   matrices, the exchange-correlation work, and the transients of DIIS
-        #   and the diagonalization between builds;
-        # - the DIIS history, which grows by 2 to 3 matrices an iteration until
-        #   it holds max_err_vecs of them and then stays.
-        # Both together, measured on rank 0 of full-length RI-J SCFs on two
-        # nodes of eight ranks as its growth less its driver measured alone,
-        # took 25 to 55 matrices (780 to 3336 functions); the most was at the
-        # smaller sizes, where the 0.5 GiB floor applies. The first part is
-        # reserved at 18 and the second at 3 a vector, each for each spin of an
-        # open shell: 48 matrices for a closed shell.
-        # NOTE: the first part was once 6 matrices, from the first build alone.
-        # RI-JK did not show the rest, as its driver peaks during the build
-        # while the SCF peaks between builds, but the RI-J driver holds nearly
-        # its whole peak throughout.
+        # The rest of the SCF allocates matrices of the size of the basis
+        # squared, in two parts:
+        # - beside the driver: the Fock and density matrices, the
+        #   exchange-correlation work, and the DIIS and diagonalization
+        #   transients between builds (18 matrices reserved);
+        # - the DIIS history, which grows by 2 to 3 matrices per iteration up
+        #   to max_err_vecs vectors (3 matrices per vector reserved).
+        # Both are reserved for each spin: 48 matrices for a closed shell with
+        # the default max_err_vecs. The first part covers the SCF peak between
+        # builds, which adds to the RI-J driver as it holds nearly its whole
+        # peak throughout. Measured on rank 0 of RI-J SCFs on two nodes of eight
+        # ranks, with 780 to 3336 basis functions, the rest of the SCF took 25
+        # to 55 matrices, the most at the smaller sizes, where the 0.5 GiB
+        # floor applies.
         nao = ao_basis.get_dimensions_of_basis()
         nspins = 1 if self.scf_type == 'restricted' else 2
         nmatrices = (18 + 3 * self.max_err_vecs) * nspins
@@ -3604,8 +3568,8 @@ class ScfDriver:
         this driver. The SIMD RI-J driver keeps no such storage.
         """
 
-        # NOTE: the next Fock build of this driver forms the storage again; a
-        # new calculation with this SCF driver forms a new RI driver.
+        # The next Fock build of this driver forms the storage again; a new
+        # calculation with this SCF driver forms a new RI driver.
         if isinstance(self._ri_drv, SimdRIJKFockDriver):
             self._ri_drv.release_work_storage()
 
@@ -3622,8 +3586,8 @@ class ScfDriver:
         self._ri_aux_atoms = []
         self._ri_released = True
 
-        # NOTE: the B vectors are freed in blocks the allocator may keep
-        # resident; they are returned here.
+        # the allocator may keep the freed B-vector blocks resident; return
+        # them to the system
         release_free_memory()
 
     def _print_ri_memory_check(self):
@@ -3638,16 +3602,12 @@ class ScfDriver:
 
         label, predicted, reserve = self._ri_memory_check
 
-        # NOTE: the growth of the peak and not the peak itself. What a rank held
-        # before the setup was not free when the budget was taken, so it is not
-        # what the prediction and the reserve were held against. The growth is
-        # the driver and the rest of the SCF together, which is why the two are
-        # printed beside it.
-        #
-        # NOTE: at least zero. The start is the resident memory read at the
-        # setup and the end the kernel's high-water mark, and the two counters
-        # can differ by a few hundred kB, which turns a growth near zero
-        # negative.
+        # The growth of the peak, not the peak: memory a rank held before the
+        # setup was not free when the budget was taken. The growth covers the
+        # driver and the rest of the SCF, so the prediction and the reserve are
+        # printed beside it. It is clamped at zero, as the start (resident
+        # memory at the setup) and the end (the kernel's high-water mark) are
+        # different counters that can differ by a few hundred kB.
         grown = max(Profiler.get_peak_memory() - self._ri_rss_at_setup, 0)
         grown_all = self.comm.allgather(grown)
         largest = max(grown_all)
@@ -3682,9 +3642,9 @@ class ScfDriver:
             to, or None where it applies to any basis set.
         """
 
-        # NOTE: a basis set not in molecularbasis._known_basis_set_categories
-        # (one read from the user's own file under another name) is given the
-        # limit of any basis set.
+        # A basis set not in molecularbasis._known_basis_set_categories (for
+        # example one read from a user file under another name) gets the limit
+        # for any basis set.
         label = ao_basis.get_main_basis_label()
         category = get_basis_set_category(label)
 
@@ -3793,13 +3753,13 @@ class ScfDriver:
         force_ri = self.force_ri
         ri_memory_budget = self.ri_memory_budget
 
-        # NOTE: the choice is made again at every geometry, against the memory
-        # free there. Where it differs between the geometries of a finite
-        # difference, the difference of RI and four-center results, divided by
-        # the step, enters the derivative. The SCF, and through force_ri and
-        # its fallback what is formed on it, takes the choice made at the
-        # reference geometry: force_ri where it used RI, and a budget of zero,
-        # which every RI driver exceeds, where it fell back.
+        # Otherwise the choice is made again at every geometry, against the
+        # memory free there, and where it differs between geometries the
+        # difference of RI and four-center results, divided by the step, enters
+        # the derivative. Keep the choice of the reference geometry: force_ri
+        # where it used RI, and a budget of zero, which every RI driver
+        # exceeds, where it fell back. Drivers formed on this SCF follow
+        # through force_ri and ri_fallback.
         if self._uses_ri_jk() or self._uses_ri_coulomb():
             self.force_ri = True
             self.ostream.print_info(
@@ -3923,11 +3883,9 @@ class ScfDriver:
         if self._uses_ri_coulomb() and fock_type == 'j':
             fock_mat_np = self._simd_ri_j_fock(den_mat[0])
         elif self._uses_ri_jk() and fock_type != 'j':
-            # NOTE: the driver returns twice the Coulomb less the scaled exchange
-            # already, which is the matrix this branch is asked for, so nothing is
-            # scaled here. A range-separated functional has its attenuated exchange
-            # subtracted inside the same call, in the same pass over the auxiliary
-            # basis, so the correction below is not made for this path.
+            # The driver returns 2J - c_x K, with the attenuated exchange of a
+            # range-separated functional already subtracted; no scaling or
+            # range-separated correction is applied below.
             fock_mat_np = self._simd_ri_jk_fock(
                 den_mat[0], exchange_scaling_factor,
                 erf_k_coef if need_omega else 0.0,
@@ -3943,9 +3901,7 @@ class ScfDriver:
             # for pure functional
             fock_mat_np *= 2.0
 
-        # NOTE: the simd resolution of the identity has already subtracted the
-        # attenuated exchange, inside the build rather than after it, so the four
-        # centre correction is made for every other way of building but not for it.
+        # the SIMD RI-JK build has already subtracted the attenuated exchange
         if need_omega and not self._uses_ri_jk():
             # for range-separated functional
             fock_mat = fock_drv.compute(screener, den_mat_for_fock, 'kx_rs',
@@ -4015,10 +3971,7 @@ class ScfDriver:
             # for pure functional
             # den_mat_for_Jab is D_total
             if self._uses_ri_coulomb():
-                # NOTE: the total density and no factor. A restricted build hands
-                # the density of one spin and doubles what comes back; here the two
-                # spins are already added, and the Coulomb matrix of the total
-                # density is what each of them sees.
+                # the total density, not doubled as in the restricted build
                 J_ab_np = self._simd_ri_j_fock(den_mat[0] + den_mat[1])
             else:
                 fock_mat = fock_drv.compute(screener, den_mat_for_Jab, 'j',
@@ -4031,12 +3984,10 @@ class ScfDriver:
 
         else:
             if self._uses_ri_jk():
-                # NOTE: the Coulomb of the total density and both exchanges in one
-                # call, which is handed a set of coefficients for each spin. Where
-                # there are no orbitals yet the build is handed coefficients which
-                # reproduce the density of the guess, so it serves the first
-                # iteration too and does not fall back to the four centre way for
-                # it.
+                # One call forms J of the total density and both exchanges.
+                # Before there are orbitals, the build gets coefficients that
+                # reproduce the guess density, so the first iteration uses
+                # RI-JK as well.
                 fock_mat_a_np, fock_mat_b_np = (
                     self._simd_ri_jk_fock_unrestricted(
                         den_mat[0], den_mat[1], exchange_scaling_factor,
@@ -4065,16 +4016,12 @@ class ScfDriver:
                 J_ab_np = fock_mat.to_numpy()
                 fock_mat = Matrix()
 
-            # NOTE: the four centre branch above answers with the Coulomb and the two
-            # exchanges apart, and is composed here. The simd branch answers with
-            # the two matrices already composed, which is what its driver forms,
-            # so it is left alone rather than taken apart and put back together.
+            # the SIMD RI-JK branch returns the composed matrices
             if not self._uses_ri_jk():
                 fock_mat_a_np = J_ab_np - K_a_np
                 fock_mat_b_np = J_ab_np - K_b_np
 
-        # NOTE: as in the restricted build above -- the simd way subtracts both
-        # spins' attenuated exchange inside the call and takes no correction here.
+        # the SIMD RI-JK build has already subtracted the attenuated exchange
         if need_omega and not self._uses_ri_jk():
             # for range-separated functional
             fock_mat = fock_drv.compute(screener, den_mat_for_Ka, 'kx_rs',
@@ -4154,14 +4101,13 @@ class ScfDriver:
             ]:
                 xc_drv = XCIntegrator()
 
-                # NOTE: what this keeps is what the matrix phases of the quadrature
-                # are quadratic in, and those are most of its time. None leaves the
-                # integrator's own default, which is what a calculation should use;
-                # it is settable so that the default can be measured against
-                # something rather than assumed.
+                # None keeps the integrator's default. The threshold sets which
+                # basis functions are kept for a grid box; the matrix steps of
+                # the quadrature, most of its time, are quadratic in their
+                # number.
                 if self.xc_screening_threshold is not None:
                     xc_drv.set_screening_threshold(self.xc_screening_threshold)
-                # Note: vxc_mat will remain distributed across MPI processes.
+                # vxc_mat will remain distributed across MPI processes.
                 # XC energy and Vxc matrix will be reduced in _comp_energy
                 # and _comp_full_fock
                 vxc_mat = xc_drv.integrate_vxc_fock(molecule, basis, den_mat,
@@ -4588,7 +4534,7 @@ class ScfDriver:
             e_a = self.molecular_orbitals.ea_to_numpy()
             occ_a = self.molecular_orbitals.occa_to_numpy()
 
-            # Note: in case of linear dependency, mo_a and ref_mo_a may have
+            # in case of linear dependency, mo_a and ref_mo_a may have
             # different number of MOs
             for col in range(min(mo_a.shape[1], ref_mo_a.shape[1])):
                 if np.dot(mo_a[:, col], ref_mo_a[:, col]) < 0.0:
@@ -4892,14 +4838,11 @@ class ScfDriver:
             The start time of SCF calculation.
         """
 
-        # NOTE: _comp_diis passes its diis_start_time, which is set before the
-        # one-electron integrals. The time printed is the one-electron
-        # integrals, the orthogonalization matrix, the screening of the
-        # four-center integrals, the RI setup, the rows of the timing table, the
-        # checkpoint written after the iterations and, when the SCF converged,
-        # the results file, apart from the dipole moment, the printing and the
-        # convergence checks, which are not timed. The reduced-basis step writes
-        # neither file.
+        # start_time is set in _comp_diis before the one-electron integrals.
+        # The printed wall time covers the one-electron integrals, the
+        # orthogonalization, the ERI screening, the RI setup, the iterations,
+        # the checkpoint and, when the SCF converged, the results file. The
+        # reduced-basis step writes neither file.
         if self._first_step:
             valstr = '...done. SCF energy in reduced basis set: '
             valstr += '{:.12f}'.format(self._scf_energy)
@@ -5192,7 +5135,7 @@ class ScfDriver:
 
         e_el = etot - enuc - enuc_mm - e_d4 - e_ef_nuc
 
-        # note: exclude solvation energies since they will be printed separately
+        # exclude solvation energies since they are printed separately
         if self._smd:
             e_el -= self.smd_energy
         elif self._cpcm:
@@ -5207,7 +5150,7 @@ class ScfDriver:
         valstr = f'Electronic Energy                  :{e_el:20.10f} a.u.'
         self.ostream.print_header(valstr.ljust(92))
 
-        # note: print energy differently for SMD and CPCM
+        # print energy differently for SMD and CPCM
         if self._smd:
             valstr = 'SMD Solvation Energy               :'
             valstr += f'{self.smd_energy:20.10f} a.u'
