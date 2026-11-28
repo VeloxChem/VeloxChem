@@ -2940,7 +2940,10 @@ class ScfDriver:
         return self._pe or self.point_charges is not None
 
     def _get_pe_potfile_text(self):
-        """Returns the text identifying the embedding in checkpoints."""
+        """
+        Returns the text identifying the embedding in checkpoints (master
+        rank).
+        """
 
         assert_msg_critical(
             is_fika_embedding(self.embedding),

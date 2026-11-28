@@ -1073,7 +1073,10 @@ class LinearSolver:
                 for line in self._embedding_drv.get_info():
                     self.ostream.print_info(line)
                 self.ostream.print_blank()
-            potfile_text = fika_embedding_text(self.embedding)
+            # The text holds a hash of the potfile, which only the master
+            # rank reads; the checkpoint is written and checked there.
+            if self.rank == mpi_master():
+                potfile_text = fika_embedding_text(self.embedding)
 
         return {
             'potfile_text': potfile_text,

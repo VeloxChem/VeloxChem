@@ -30,6 +30,7 @@
 #  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 from mpi4py import MPI
+import hashlib
 import json
 import time
 import numpy as np
@@ -41,7 +42,8 @@ from .veloxchemlib import (mpi_master, bohr_in_angstroms,
                            FikaTholeDamping)
 from .errorhandler import assert_msg_critical
 from .fikapotfilesource import (normalize_potfile_source,
-                                potfile_source_description)
+                                potfile_source_description,
+                                potfile_source_path)
 
 # Default inner switching function of the fika embedding (angstrom).
 default_fika_switching = {'r_on': 1.0, 'r_off': 1.9}
@@ -66,8 +68,11 @@ def is_fika_embedding(embedding):
 
 def fika_embedding_text(embedding):
     """
-    Gets a canonical text of a fika embedding dictionary (its settings and
-    inputs; objects by type), e.g. to compare checkpoints.
+    Gets a canonical text of a fika embedding dictionary to compare
+    checkpoints: its settings and inputs (objects by type), and for a potfile
+    given as a file the SHA-256 hash of the file. A checkpoint written with
+    other content at the same path then does not match. Call it on the master
+    rank, which reads the potfile.
 
     :param embedding:
         The embedding dictionary.
@@ -76,7 +81,16 @@ def fika_embedding_text(embedding):
         The text.
     """
 
-    return json.dumps(embedding, sort_keys=True,
+    data = dict(embedding)
+
+    potfile = embedding.get('inputs', {}).get('potfile')
+    if potfile is not None:
+        path = potfile_source_path(potfile)
+        if path is not None:
+            with open(path, 'rb') as fh:
+                data['potfile_sha256'] = hashlib.sha256(fh.read()).hexdigest()
+
+    return json.dumps(data, sort_keys=True,
                       default=lambda obj: f'<{type(obj).__name__}>')
 
 

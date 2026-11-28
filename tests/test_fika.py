@@ -9,6 +9,7 @@ from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.fikaembedding import (FikaEmbedding,
                                      fika_embedding_sanity_check,
+                                     fika_embedding_text,
                                      fika_settings_from_input)
 from veloxchem.oneeints import compute_electric_field_integrals
 from veloxchem.oneeints import compute_nuclear_potential_integrals
@@ -725,6 +726,40 @@ class TestFikaSwitching:
                 'potfile': 'pe.pot'
             },
         })
+
+    def test_embedding_text_hashes_potfile(self, tmp_path):
+
+        potfile = tmp_path / 'pe.pot'
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        # the text of a file potfile changes with the content of the file,
+        # not only with its path
+        potfile.write_text('@charges\nO -0.669 HOH\n@end\n')
+        text_a = fika_embedding_text(embedding)
+        assert fika_embedding_text(embedding) == text_a
+        potfile.write_text('@charges\nO -1.338 HOH\n@end\n')
+        assert fika_embedding_text(embedding) != text_a
+
+        # an inline potfile carries its text already and gets no hash
+        inline = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': {
+                    'type': 'string',
+                    'text': '@charges\nO -0.669 HOH\n@end\n'
+                }
+            },
+        }
+        assert 'potfile_sha256' not in fika_embedding_text(inline)
 
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')

@@ -599,6 +599,92 @@ class TestFikaScf:
         with pytest.raises(VeloxChemError, match='@pe options need a potfile'):
             scf_drv.update_settings({}, {'pe_options': {'damping': 'thole'}})
 
+    def test_response_restart_needs_same_potfile_content(self, tmp_path,
+                                                         capsys):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        def potfile_text(scale):
+            return f"""
+                @environment
+                units: angstrom
+                xyz:
+                O  3.000000  0.000000  0.000000  HOH_pe  1  O
+                H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+                H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+                @end
+                @charges
+                O  {-0.669 * scale:.6f}  HOH_pe
+                H  {0.3345 * scale:.6f}  HOH_pe
+                H  {0.3345 * scale:.6f}  HOH_pe
+                @end
+                @polarizabilities
+                O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                @end
+            """
+
+        # one directory for all ranks: the response checkpoint is written
+        # collectively with parallel HDF5, so all ranks need the same path
+        shared_dir = Path(MPI.COMM_WORLD.bcast(str(tmp_path),
+                                               root=mpi_master()))
+        potfile = shared_dir / 'fika.pot'
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        def write_potfile(scale):
+            if MPI.COMM_WORLD.Get_rank() == mpi_master():
+                potfile.write_text(potfile_text(scale))
+            MPI.COMM_WORLD.barrier()
+
+        def run(prefix):
+            # the response restarts only when the SCF restarted
+            scf_drv = ScfRestrictedDriver()
+            scf_drv.ostream.mute()
+            scf_drv.embedding = embedding
+            scf_drv.checkpoint_file = str(shared_dir / f'{prefix}_scf.h5')
+            scf_results = scf_drv.compute(molecule, basis)
+
+            lrs_drv = LinearResponseSolver()
+            lrs_drv.frequencies = [0.0]
+            lrs_drv.embedding = embedding
+            lrs_drv.checkpoint_file = str(shared_dir / f'{prefix}_rsp.h5')
+            capsys.readouterr()
+            results = lrs_drv.compute(molecule, basis, scf_results)
+            restarted = ('Restarting from checkpoint file' in
+                         capsys.readouterr().out)
+            if MPI.COMM_WORLD.Get_rank() != mpi_master():
+                return None, None
+            return results['response_functions'][('x', 'x', 0.0)], restarted
+
+        write_potfile(1.0)
+        run('a')
+        alpha_same, restarted = run('a')
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert restarted
+
+        # other content at the same path: the checkpoint does not match
+        write_potfile(2.0)
+        alpha_changed, restarted = run('a')
+        alpha_fresh, _ = run('b')
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert not restarted
+            assert abs(alpha_changed - alpha_fresh) < 1.0e-6
+            assert abs(alpha_changed - alpha_same) > 1.0e-4
+
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
     def test_potfile_anisotropic_polarizabilities(self, tmp_path,
                                                   potfile_storage):
