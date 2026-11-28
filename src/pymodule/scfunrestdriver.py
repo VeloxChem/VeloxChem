@@ -57,7 +57,7 @@ class ScfUnrestrictedDriver(ScfDriver):
     def __init__(self, comm=None, ostream=None):
         """
         Initializes spin unrestricted open shell SCF driver to default setup
-        (convergence threshold, initial guess, etc) by calling base class
+        (convergence threshold, initial guess, etc.) by calling base class
         constructor.
         """
 
@@ -77,7 +77,7 @@ class ScfUnrestrictedDriver(ScfDriver):
     def _comp_gradient(self, fock_mat, ovl_mat, den_mat, oao_mat):
         """
         Computes spin unrestricted open shell electronic gradient using
-        Fock/Kohn-Sham matrix. Overloaded base class method.
+        Fock/Kohn-Sham matrix. Overrides the base class method.
 
         :param fock_mat:
             The Fock/Kohn-Sham matrix.
@@ -126,7 +126,7 @@ class ScfUnrestrictedDriver(ScfDriver):
     def _comp_density_change(self, den_mat, old_den_mat):
         """
         Computes norm of spin unrestricted open shell density change between
-        two density matrices. Overloaded base class method.
+        two density matrices. Overrides the base class method.
 
         :param den_mat:
             The current density matrix.
@@ -155,9 +155,9 @@ class ScfUnrestrictedDriver(ScfDriver):
     def _gen_molecular_orbitals(self, molecule, ao_basis, eff_fock_mat,
                                 oao_mat):
         """
-        Generates spin unrestricted molecular orbital by diagonalizing
-        spin unrestricted open shell Fock/Kohn-Sham matrix. Overloaded base
-        class method.
+        Generates spin unrestricted molecular orbitals by diagonalizing the
+        spin unrestricted open shell Fock/Kohn-Sham matrices. Overrides the
+        base class method.
 
         :param molecule:
             The molecule.
@@ -240,7 +240,7 @@ class ScfUnrestrictedDriver(ScfDriver):
     def get_scf_type_str(self):
         """
         Gets string for spin unrestricted open shell SCF calculation.
-        Overloaded base class method.
+        Overrides the base class method.
 
         :return:
             The string for spin unrestricted open shell SCF calculation.
@@ -258,7 +258,8 @@ class ScfUnrestrictedDriver(ScfDriver):
 
     def natural_orbitals(self, scf_results=None):
         """
-        Compute the UHF natural orbitals
+        Computes the natural orbitals of the unrestricted SCF, the
+        eigenvectors of the total density.
 
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
@@ -271,25 +272,22 @@ class ScfUnrestrictedDriver(ScfDriver):
             scf_results = self.scf_results
 
         if self.rank == mpi_master():
-            # Get total density
             D_total = scf_results['D_alpha'] + scf_results['D_beta']
 
-            # Get some MO coefficients and create C^-1
+            # the total density in the alpha MO basis: D = C D_MO C^T and
+            # C^T S C = 1 give D_MO = C^T S D S C
             C = scf_results['C_alpha']
             S = scf_results['S']
             C_inv = np.matmul(S, C)
 
-            # Transform total density to MO basis
             D_MO = np.linalg.multi_dot([C_inv.T, D_total, C_inv])
 
-            # Diagonalize
             occupations, eigenvectors = np.linalg.eigh(D_MO)
 
-            # Create the final orbitals
             C_natural = np.matmul(C, eigenvectors)
 
-            # Compute the orbital energy as expectation value of the averaged Fock
-            # matrix (they are not eigenvalues!)
+            # orbital energies: expectation values of the averaged Fock
+            # matrix, not eigenvalues
             F_alpha = scf_results['F_alpha']
             F_beta = scf_results['F_beta']
             F_avg = 0.5 * (F_alpha + F_beta)
@@ -297,14 +295,12 @@ class ScfUnrestrictedDriver(ScfDriver):
             orbital_energies = np.diag(
                 np.linalg.multi_dot([C_natural.T, F_avg, C_natural]))
 
-            # Sort by orbital energies or by occupation numbers?
-            # idx = orbital_energies.argsort() # Sort by orbital energies
-            idx = occupations.argsort()[::-1]  # Sort by occupation numbers
+            # sorted by occupation numbers, largest first
+            idx = occupations.argsort()[::-1]
             orbital_energies = orbital_energies[idx]
             occupations = occupations[idx]
             C_natural = C_natural[:, idx]
 
-            # Create the MolecularOrbitals object and return
             natural_orbitals = MolecularOrbitals([C_natural],
                                                  [orbital_energies],
                                                  [occupations], molorb.rest)
@@ -329,10 +325,10 @@ class ScfUnrestrictedDriver(ScfDriver):
         for key, val in vars(self).items():
             if isinstance(val, (MPI.Intracomm, OutputStream)):
                 continue
-            # NOTE: the RI driver the SCF formed is not copied. The simd RI
-            # drivers have no copy in Python, and the copy forms its own when it
-            # runs the SCF. A gradient of a copy which has not run the SCF stops
-            # with an error before any work (ScfGradientDriver.compute,
+            # The RI driver is not copied: the SIMD RI drivers cannot be
+            # copied in Python, and the copy forms its own when it runs the
+            # SCF. A gradient from a copy that has not run the SCF stops with
+            # an error before any work (ScfGradientDriver.compute,
             # TddftGradientDriver.compute).
             if key == '_ri_drv':
                 continue

@@ -219,7 +219,7 @@ class ScfDriver:
     def __init__(self, comm, ostream):
         """
         Initializes SCF driver to default setup (convergence threshold, initial
-        guess, etc).
+        guess, etc.).
         """
 
         # scf accelerator

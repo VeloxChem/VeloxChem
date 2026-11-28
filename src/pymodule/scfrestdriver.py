@@ -57,7 +57,7 @@ class ScfRestrictedDriver(ScfDriver):
     def __init__(self, comm=None, ostream=None):
         """
         Initializes spin restricted closed shell SCF driver to default setup
-        (convergence threshold, initial guess, etc) by calling base class
+        (convergence threshold, initial guess, etc.) by calling base class
         constructor.
         """
 
@@ -77,7 +77,7 @@ class ScfRestrictedDriver(ScfDriver):
     def _comp_gradient(self, fock_mat, ovl_mat, den_mat, oao_mat):
         """
         Computes spin restricted closed shell electronic gradient using
-        Fock/Kohn-Sham matrix. Overloaded base class method.
+        Fock/Kohn-Sham matrix. Overrides the base class method.
 
         :param fock_mat:
             The Fock/Kohn-Sham matrix.
@@ -118,7 +118,7 @@ class ScfRestrictedDriver(ScfDriver):
     def _comp_density_change(self, den_mat, old_den_mat):
         """
         Computes norm of spin restricted closed shell density change between
-        two density matrices. Overloaded base class method.
+        two density matrices. Overrides the base class method.
 
         :param den_mat:
             The current density matrix.
@@ -145,8 +145,8 @@ class ScfRestrictedDriver(ScfDriver):
     def _gen_molecular_orbitals(self, molecule, ao_basis, eff_fock_mat,
                                 oao_mat):
         """
-        Generates spin restricted molecular orbital by diagonalizing
-        spin restricted closed shell Fock/Kohn-Sham matrix. Overloaded base
+        Generates spin restricted molecular orbitals by diagonalizing the
+        spin restricted closed shell Fock/Kohn-Sham matrix. Overrides the base
         class method.
 
         :param molecule:
@@ -203,7 +203,7 @@ class ScfRestrictedDriver(ScfDriver):
     def get_scf_type_str(self):
         """
         Gets string for spin restricted closed shell SCF calculation.
-        Overloaded base class method.
+        Overrides the base class method.
 
         :return:
             The string for spin restricted closed shell SCF calculation.
@@ -235,10 +235,10 @@ class ScfRestrictedDriver(ScfDriver):
         for key, val in vars(self).items():
             if isinstance(val, (MPI.Intracomm, OutputStream)):
                 continue
-            # NOTE: the RI driver the SCF formed is not copied. The simd RI
-            # drivers have no copy in Python, and the copy forms its own when it
-            # runs the SCF. A gradient of a copy which has not run the SCF stops
-            # with an error before any work (ScfGradientDriver.compute,
+            # The RI driver is not copied: the SIMD RI drivers cannot be
+            # copied in Python, and the copy forms its own when it runs the
+            # SCF. A gradient from a copy that has not run the SCF stops with
+            # an error before any work (ScfGradientDriver.compute,
             # TddftGradientDriver.compute).
             if key == '_ri_drv':
                 continue
