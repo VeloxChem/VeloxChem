@@ -650,6 +650,51 @@ class TestFikaSwitching:
         assert embedding.damping is not None
         assert embedding.switching is None
 
+    @pytest.mark.parametrize('settings, damping_line, switching_line', [
+        ({}, None, None),
+        ({'switching': {'r_on': 1.0, 'r_off': 1.9}}, None, None),
+        ({'switching': {'r_on': 1.0 / bohr_in_angstroms(),
+                        'r_off': 1.9 / bohr_in_angstroms(),
+                        'unit': 'bohr'}}, None, None),
+        ({'damping': 'thole'}, 'Thole (a = 2.1304), non-default', None),
+        ({'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}, None,
+         'S(r), r_on = 2.5000, r_off = 3.2000 bohr, non-default'),
+        ({'switching': None}, None, 'none, non-default'),
+    ])
+    def test_embedding_info_non_default_only(self, settings, damping_line,
+                                             switching_line):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': dict({'embedding_method': 'fika'}, **settings),
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        fika_embedding_sanity_check(options)
+        lines = FikaEmbedding(molecule, basis, options).get_info()
+
+        # damping and switching are printed only where they are not default
+        damping = [line for line in lines if line.startswith('- damping')]
+        switching = [line for line in lines if line.startswith('- switching')]
+        if damping_line is None:
+            assert damping == []
+        else:
+            assert damping == [f'- damping         : {damping_line}']
+        if switching_line is None:
+            assert switching == []
+        else:
+            assert switching == [f'- switching       : {switching_line}']
+        assert any(line.startswith('- tolerance') for line in lines)
+
 
 class TestFikaEmbedding:
 

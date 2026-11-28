@@ -364,9 +364,32 @@ class FikaEmbedding:
         self.timing += time.time() - t0
         return result
 
+    def _has_default_switching(self):
+        """
+        Checks whether the switching function is the default for the damping:
+        default_fika_switching without damping, none with damping.
+
+        :return:
+            True if the switching function is the default.
+        """
+
+        if self.damping is not None:
+            return self.switching is None
+
+        if self.switching is None:
+            return False
+
+        scale = 1.0 / bohr_in_angstroms()
+        return bool(
+            np.isclose(self.switching.r_on,
+                       default_fika_switching['r_on'] * scale) and
+            np.isclose(self.switching.r_off,
+                       default_fika_switching['r_off'] * scale))
+
     def get_info(self):
         """
-        Gets lines describing the embedding (for the output header).
+        Gets lines describing the embedding (for the output header). Damping
+        and switching are listed only where they differ from the defaults.
         """
 
         system = self.classical_system
@@ -386,12 +409,17 @@ class FikaEmbedding:
         lines.append('- residues        : ' +
                      f'{system.number_of_residues(True)} polarizable, ' +
                      f'{system.number_of_residues(False)} nonpolarizable')
-        lines.append('- damping         : ' + (
-            'none' if self.damping is None else f'Thole (a = {self.damping.a})'))
-        lines.append('- switching       : ' + (
-            'none' if self.switching is None else
-            f'S(r), r_on = {self.switching.r_on:.4f}, '
-            f'r_off = {self.switching.r_off:.4f} bohr'))
+        # Damping and switching are listed only where they differ from the
+        # defaults: no damping, and default_fika_switching without damping
+        # (none with damping, as the two are mutually exclusive).
+        if self.damping is not None:
+            lines.append('- damping         : ' +
+                         f'Thole (a = {self.damping.a}), non-default')
+        if not self._has_default_switching():
+            lines.append('- switching       : ' + (
+                'none' if self.switching is None else
+                f'S(r), r_on = {self.switching.r_on:.4f}, '
+                f'r_off = {self.switching.r_off:.4f} bohr') + ', non-default')
         induced = self.driver_options.induced
         lines.append(f'- tolerance       : {induced.tolerance:.1e} ' +
                      f'(field accuracy {induced.field_accuracy:.1e}, ' +
