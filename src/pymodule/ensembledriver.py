@@ -31,6 +31,7 @@
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from pathlib import Path
+from copy import deepcopy
 from mpi4py import MPI
 import numpy as np
 import sys
@@ -48,6 +49,7 @@ from .cppsolver import ComplexResponseSolver
 from .spectrumaverager import SpectrumAverager
 from .ensembleparser import EnsembleParser
 from .embeddingpotfilewriter import EmbeddingPotfileWriter
+from .fikaembedding import fika_settings_from_input
 from .errorhandler import assert_msg_critical
 from .inputparser import parse_bool, parse_input, parse_seq_range
 
@@ -305,6 +307,11 @@ class EnsembleDriver:
             if key not in {'basis', 'basis_path', 'pe_options'}
         }
 
+        # the @pe group sets the fika embedding of every snapshot
+        pe_options = self.method_dict.get('pe_options') or {}
+        fika_settings = (fika_settings_from_input(pe_options)
+                         if pe_options else None)
+
         # Common method settings take precedence over explicit @scf/@response
         # settings.
         scf_options = {**self.scf_dict, **method_options}
@@ -333,6 +340,7 @@ class EnsembleDriver:
             property_options=property_options,
             potdir=self.output_dir,
             basis_path=basis_path,
+            fika_settings=fika_settings,
         )
 
         if (self.spectrum_dict and results.get("rsp_all") and
@@ -567,6 +575,43 @@ class EnsembleDriver:
                 )
             setattr(driver, key, val)
 
+    @staticmethod
+    def _get_fika_settings(fika_r_on, fika_r_off, fika_settings=None):
+        """
+        Gets the settings of the fika embedding of the snapshots.
+
+        :param fika_r_on:
+            Inner switching radius (angstrom).
+        :param fika_r_off:
+            Outer switching radius (angstrom).
+        :param fika_settings:
+            Settings that replace the defaults and the switching radii, or
+            None.
+
+        :return:
+            The settings dictionary.
+        """
+
+        settings = {
+            "embedding_method": "fika",
+            "damping": None,
+            "switching": {
+                "r_on": float(fika_r_on),
+                "r_off": float(fika_r_off),
+            },
+        }
+
+        if fika_settings:
+            settings.update(deepcopy(fika_settings))
+            # Damping and switching are mutually exclusive: damping without
+            # a switching entry replaces the switching of fika_r_on/fika_r_off.
+            damping = settings.get("damping")
+            if (damping is not None and str(damping).lower() != "none" and
+                    "switching" not in fika_settings):
+                del settings["switching"]
+
+        return settings
+
     def _build_scf_driver(self, scf_options: dict):
         """
         Build SCF driver from scf_options['scf_type'].
@@ -659,6 +704,7 @@ class EnsembleDriver:
         fika_r_on: float = 1.0,
         fika_r_off: float = 1.9,
         basis_path: str | Path = ".",
+        fika_settings: dict | None = None,
     ):
         """
         Drives the computation over the ensemble of snapshots.
@@ -707,6 +753,12 @@ class EnsembleDriver:
             above it.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
+        :param fika_settings: (dict)
+            Settings of the fika embedding (see fika_embedding_sanity_check),
+            for example from the @pe input group, that replace the defaults
+            and fika_r_on/fika_r_off. Thole damping without a switching entry
+            replaces the switching of fika_r_on/fika_r_off, as damping and
+            switching are mutually exclusive.
 
         :return:
             Dictionary with keys:
@@ -747,6 +799,9 @@ class EnsembleDriver:
         embedding_method = str(embedding_method).lower()
         if embedding_method != "fika":
             raise ValueError("embedding_method must be 'fika'.")
+
+        embedding_settings = self._get_fika_settings(fika_r_on, fika_r_off,
+                                                     fika_settings)
 
         # Detect whether PE / NPE models are needed
         has_any_pe = any(np.asarray(s.get("pe_coords", [])).size > 0 for s in snapshots)
@@ -833,14 +888,7 @@ class EnsembleDriver:
                         f"Missing potfile for frame {frame}: {potfile}. " +
                         "Set write_pe_potfiles=True or provide the file.")
                 fika_embedding = {
-                    "settings": {
-                        "embedding_method": "fika",
-                        "damping": None,
-                        "switching": {
-                            "r_on": float(fika_r_on),
-                            "r_off": float(fika_r_off),
-                        },
-                    },
+                    "settings": deepcopy(embedding_settings),
                     "inputs": {
                         "potfile": str(potfile),
                     },
