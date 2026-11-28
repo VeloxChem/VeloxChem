@@ -77,11 +77,19 @@ class ScfHessianDriver(HessianDriver):
         The SCF driver.
 
     Instance variables
+        - scf_driver: The SCF driver.
         - hessian: The Hessian in Hartree per Bohr**2.
         - flag: The type of Hessian driver.
-        - perturbed_density: The perturbed density
+        - perturbed_density: Not set by this driver (always None).
+        - do_print_hessian: The flag for printing the Hessian.
+        - atom_pairs: The atom pairs to compute the Hessian for, or None for
+          all atoms.
         - xc_screening_threshold: The value a basis function must reach over a
           grid box to be kept for it.
+        - use_subcomms: The flag for using subcommunicators in the orbital
+          response.
+        - method_dict: The input dictionary of method settings.
+        - cphf_dict: The input dictionary of CPHF (orbital response) settings.
     """
 
     def __init__(self, scf_drv):
@@ -102,7 +110,6 @@ class ScfHessianDriver(HessianDriver):
         self.atom_pairs = None
 
         # TODO: determine _block_size_factor for SCF Hessian driver
-        # self._block_size_factor = 4
 
         self._xcfun_ldstaging = scf_drv._xcfun_ldstaging
 
@@ -110,8 +117,7 @@ class ScfHessianDriver(HessianDriver):
 
         self.use_subcomms = False
 
-        # option dictionaries from input
-        # TODO: cleanup
+        # option dictionaries from input, passed to the orbital response
         self.method_dict = {}
         self.cphf_dict = {}
 
@@ -174,7 +180,7 @@ class ScfHessianDriver(HessianDriver):
         # use the grid box size chosen by the SCF driver
         self._xcfun_ldstaging = self.scf_driver._xcfun_ldstaging
 
-        # Save the electronic energy
+        # the SCF energy
         self.elec_energy = self.scf_driver.get_scf_energy()
 
         # sanity checks: inherit method settings from the SCF results so
@@ -319,8 +325,8 @@ class ScfHessianDriver(HessianDriver):
 
         cphf_solution_dict = cphf_solver.cphf_results
 
-        # NOTE: the CPHF solve is done and the rest of the Hessian reads only
-        # cphf_results; its RI set is let go before the second derivatives.
+        # The rest of the Hessian reads only cphf_results, so the RI driver of
+        # the orbital response is released before the second derivatives.
         cphf_solver.release_ri()
         dist_cphf_ov = cphf_solution_dict['dist_cphf_ov']
         dist_cphf_rhs = cphf_solution_dict['dist_cphf_rhs']
@@ -343,17 +349,18 @@ class ScfHessianDriver(HessianDriver):
                     atoms.append(i)
                 if j not in atoms:
                     atoms.append(j)
-            # Note: sort the list for consistency with hessianorbitalresponse
+            # NOTE: sorted, as in HessianOrbitalResponse. dist_cphf_ov and
+            # dist_cphf_rhs hold the atoms in ascending order and are indexed
+            # by the position in this list.
             atoms = sorted(atoms)
         else:
             atoms = list(range(natm))
 
-        # Note: keep this consistent with hessianorbitalresponseunrest
+        # the atoms of this rank for the second-derivative terms below
         local_atoms = atoms[self.rank::self.nodes]
 
-        # In case of atom_pairs, dist_cphf_ov and dist_cphf_rhs do not contain
-        # vectors for all atoms. So we need to use idx_i and idx_j to keep
-        # track of the actual indices in dist_cphf_ov and dist_cphf_rhs
+        # With atom_pairs, dist_cphf_ov and dist_cphf_rhs hold vectors only for
+        # the atoms in the pairs; idx_i and idx_j are the positions there.
         for idx_i, i in enumerate(atoms):
             for x in range(3):
                 dist_cphf_ov_ix_data = dist_cphf_ov[idx_i * 3 + x].data
@@ -412,12 +419,11 @@ class ScfHessianDriver(HessianDriver):
                 idx for idx, nelec in enumerate(core_electrons) if nelec > 0
             ]
 
-        # NOTE: the derivative integrals of the electron repulsion are
-        # four-center also where the SCF and the orbital response use the
-        # resolution of the identity. The Hessian is then the analytical
-        # Hessian of the four-center energy evaluated with the RI density
-        # and response, not the derivative of the RI gradient, and differs
-        # from a Hessian by finite differences of RI gradients.
+        # The derivative integrals of the electron repulsion are four-center
+        # also where the SCF and the orbital response use RI. The Hessian is
+        # then the analytical Hessian of the four-center energy evaluated with
+        # the RI density and response, and differs from a Hessian by finite
+        # differences of RI gradients.
         fock_hess_2000_drv = FockGeom2000Driver()
         fock_hess_1100_drv = FockGeom1100Driver()
         fock_hess_1010_drv = FockGeom1010Driver()
@@ -736,7 +742,7 @@ class ScfHessianDriver(HessianDriver):
             screener_atom_j = T4CScreener()
             screener_atom_j.partition_atom(ao_basis, molecule, 'eri', j)
 
-            # Note: use general matrix on both sides
+            # general matrices for both densities
             fock_hess_1010 = fock_hess_1010_drv.compute(
                 ao_basis, screener_atom_i, screener_atom_j, den_mat_for_fock2,
                 den_mat_for_fock2, i, j, fock_type, exchange_scaling_factor,
@@ -882,7 +888,7 @@ class ScfHessianDriver(HessianDriver):
                             coef_rr * np.outer(vec_ij, vec_ij) -
                             coef_I * np.eye(3))
 
-                        # convert hessian to atomic unit
+                        # convert hessian to atomic units
                         hess_ii /= (hartree_in_kjpermol() *
                                     (10.0 / bohr_in_angstrom())**2)
 
@@ -896,8 +902,9 @@ class ScfHessianDriver(HessianDriver):
             # Nuclear-nuclear repulsion contribution
             hessian_nuclear_nuclear = self.hess_nuc_contrib(molecule, ao_basis)
 
-            # Doing this post-hoc is much easier to implement, and the cost of
-            # the nuclear nuclear contribution is neglible
+            # With atom_pairs, the nuclear, XC and D4 terms are not restricted
+            # to the pairs when computed; their blocks outside the pairs are
+            # zeroed here.
             if atom_pairs is not None:
                 for i in range(natm):
                     for j in range(natm):
@@ -1147,8 +1154,8 @@ class ScfHessianDriver(HessianDriver):
 
         cphf_solution_dict = cphf_solver.cphf_results
 
-        # NOTE: the CPHF solve is done and the rest of the Hessian reads only
-        # cphf_results; its RI set is let go before the second derivatives.
+        # The rest of the Hessian reads only cphf_results, so the RI driver of
+        # the orbital response is released before the second derivatives.
         cphf_solver.release_ri()
         dist_cphf_ov = cphf_solution_dict['dist_cphf_ov']
         dist_cphf_rhs = cphf_solution_dict['dist_cphf_rhs']
@@ -1171,17 +1178,17 @@ class ScfHessianDriver(HessianDriver):
                     atoms.append(i)
                 if j not in atoms:
                     atoms.append(j)
-            # Note: sort the list for consistency with hessianorbitalresponseunrest
+            # sorted, as in UnrestrictedHessianOrbitalResponse (see
+            # compute_analytical_restricted)
             atoms = sorted(atoms)
         else:
             atoms = list(range(natm))
 
-        # Note: keep this consistent with hessianorbitalresponseunrestunrest
+        # the atoms of this rank for the second-derivative terms below
         local_atoms = atoms[self.rank::self.nodes]
 
-        # In case of atom_pairs, dist_cphf_ov and dist_cphf_rhs do not contain
-        # vectors for all atoms. So we need to use idx_i and idx_j to keep
-        # track of the actual indices in dist_cphf_ov and dist_cphf_rhs
+        # With atom_pairs, dist_cphf_ov and dist_cphf_rhs hold vectors only for
+        # the atoms in the pairs; idx_i and idx_j are the positions there.
         for idx_i, i in enumerate(atoms):
             for x in range(3):
                 dist_cphf_ov_ix_data = dist_cphf_ov[idx_i * 3 + x].data
@@ -1240,12 +1247,11 @@ class ScfHessianDriver(HessianDriver):
                 idx for idx, nelec in enumerate(core_electrons) if nelec > 0
             ]
 
-        # NOTE: the derivative integrals of the electron repulsion are
-        # four-center also where the SCF and the orbital response use the
-        # resolution of the identity. The Hessian is then the analytical
-        # Hessian of the four-center energy evaluated with the RI density
-        # and response, not the derivative of the RI gradient, and differs
-        # from a Hessian by finite differences of RI gradients.
+        # The derivative integrals of the electron repulsion are four-center
+        # also where the SCF and the orbital response use RI. The Hessian is
+        # then the analytical Hessian of the four-center energy evaluated with
+        # the RI density and response, and differs from a Hessian by finite
+        # differences of RI gradients.
         fock_hess_2000_drv = FockGeom2000Driver()
         fock_hess_1100_drv = FockGeom1100Driver()
         fock_hess_1010_drv = FockGeom1010Driver()
@@ -1608,13 +1614,13 @@ class ScfHessianDriver(HessianDriver):
             screener_atom_j = T4CScreener()
             screener_atom_j.partition_atom(ao_basis, molecule, 'eri', j)
 
-            # Note: use general matrix on both sides
+            # general matrices for both densities
             hess_Jab_1010 = fock_hess_1010_drv.compute(
                 ao_basis, screener_atom_i, screener_atom_j, Dab_for_fock_2,
                 Dab_for_fock_2, i, j, 'j', 0.0, 0.0, thresh_int)
 
             if fock_type != 'j':
-                # Note: use general matrix on both sides
+                # general matrices for both densities
                 hess_Ka_1010 = fock_hess_1010_drv.compute(
                     ao_basis, screener_atom_i, screener_atom_j, Da_for_fock_2,
                     Da_for_fock_2, i, j, 'kx', exchange_scaling_factor, 0.0,
@@ -1626,7 +1632,7 @@ class ScfHessianDriver(HessianDriver):
 
             # for range-separated functionals
             if need_omega:
-                # Note: use general matrix on both sides
+                # general matrices for both densities
                 hess_Ka_1010_rs = fock_hess_1010_drv.compute(
                     ao_basis, screener_atom_i, screener_atom_j, Da_for_fock_2,
                     Da_for_fock_2, i, j, 'kx_rs', erf_k_coef, omega, thresh_int)
@@ -1774,7 +1780,7 @@ class ScfHessianDriver(HessianDriver):
                             coef_rr * np.outer(vec_ij, vec_ij) -
                             coef_I * np.eye(3))
 
-                        # convert hessian to atomic unit
+                        # convert hessian to atomic units
                         hess_ii /= (hartree_in_kjpermol() *
                                     (10.0 / bohr_in_angstrom())**2)
 
@@ -1788,8 +1794,9 @@ class ScfHessianDriver(HessianDriver):
             # Nuclear-nuclear repulsion contribution
             hessian_nuclear_nuclear = self.hess_nuc_contrib(molecule, ao_basis)
 
-            # Doing this post-hoc is much easier to implement, and the cost of
-            # the nuclear nuclear contribution is neglible
+            # With atom_pairs, the nuclear, XC and D4 terms are not restricted
+            # to the pairs when computed; their blocks outside the pairs are
+            # zeroed here.
             if atom_pairs is not None:
                 for i in range(natm):
                     for j in range(natm):
@@ -1842,6 +1849,8 @@ class ScfHessianDriver(HessianDriver):
             The molecule.
         :param ao_basis:
             The AO basis set.
+        :param dist_cphf_ov:
+            The distributed CPHF solutions (occupied-virtual), three per atom.
         """
 
         # Number of atoms and atomic charges
@@ -1851,7 +1860,8 @@ class ScfHessianDriver(HessianDriver):
         # Dipole integrals
         dipole_mats = compute_electric_dipole_integrals(molecule, ao_basis,
                                                         [0.0, 0.0, 0.0])
-        # Note: compute_dipole_gradient uses r instead of mu for dipole operator
+        # compute_electric_dipole_integrals gives the integrals of r; the
+        # electronic dipole operator is -r
         dipole_ints = (
             -1.0 * dipole_mats[0],
             -1.0 * dipole_mats[1],
@@ -1954,6 +1964,9 @@ class ScfHessianDriver(HessianDriver):
             The molecule.
         :param ao_basis:
             The AO basis set.
+        :param dist_cphf_ov:
+            The distributed CPHF solutions (occupied-virtual, alpha then beta),
+            three per atom.
         """
 
         # Number of atoms and atomic charges
@@ -1963,7 +1976,8 @@ class ScfHessianDriver(HessianDriver):
         # Dipole integrals
         dipole_mats = compute_electric_dipole_integrals(molecule, ao_basis,
                                                         [0.0, 0.0, 0.0])
-        # Note: compute_dipole_gradient uses r instead of mu for dipole operator
+        # compute_electric_dipole_integrals gives the integrals of r; the
+        # electronic dipole operator is -r
         dipole_ints = (
             -1.0 * dipole_mats[0],
             -1.0 * dipole_mats[1],
@@ -2083,6 +2097,10 @@ class ScfHessianDriver(HessianDriver):
         :param molecule:
             The molecule.
         :param basis:
+            The AO basis set.
+
+        :return:
+            The SCF energy.
         """
 
         if self.numerical:
@@ -2109,6 +2127,9 @@ class ScfHessianDriver(HessianDriver):
             The molecule.
         :param basis:
             The AO basis set.
+
+        :return:
+            The gradient.
         """
 
         scf_energy_not_used = self.compute_energy(molecule, basis)
@@ -2131,14 +2152,16 @@ class ScfHessianDriver(HessianDriver):
             The molecule.
         :param basis:
             The AO basis set.
+
+        :return:
+            The dipole moment (master rank), None on other ranks.
         """
 
-        # Note: This routine does not recalculate the SCF, so it needs to be
-        # called after compute_energy or compute_gradient.
-
+        # reads scf_results, so it is called after compute_energy or
+        # compute_gradient
         scf_results = self.scf_driver.scf_results
 
-        # NOTE: a fixed origin, the one of the analytical dipole gradient
+        # NOTE: a fixed origin, as in the analytical dipole gradient
         # (compute_dipole_gradient_restricted and _unrestricted). The default
         # origin of FirstOrderProperties, the center of nuclear charge, moves
         # with the atoms; for a charged molecule the finite differences of
