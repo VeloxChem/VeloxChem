@@ -391,8 +391,10 @@ void FmmDipoleInteraction::apply(std::span<const Point3D<double>> mu,
   }
   const std::vector<double> no_charges;
   std::vector<Point3D<double>> undamped(n);
-  // The tree keeps every pair within r_off in its near sums, where the weight applies S directly
-  // (no short-range cancellation); the correction then adds only the damping part inside r_off.
+  // When the near radius covers r_off, every pair within r_off is in the near sums, where the
+  // weight applies S directly, and the correction adds only the damping part inside r_off.
+  // Otherwise (a root cube of edge below 2 r_off) the near sums are bare and the correction adds
+  // S - 1 as in the direct coupling.
   const double radius = corrections_.near_field_radius();
   const bool weighted = radius > 0.0 && radius <= fmm_->near_radius();
   const detail::NearFieldWeight weight =

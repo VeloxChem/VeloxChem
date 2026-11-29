@@ -387,6 +387,18 @@ class TestFikaSwitching:
         assert multipole.converged
         assert np.array_equal(multipole.dipoles, np.zeros((1, 3)))
 
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_non_finite_field_rejected(self):
+
+        # without the switch, a charge of another residue at a site position
+        # gives a NaN direct field; the solver stops instead of taking the
+        # NaN residual as converged
+        drv = FikaInducedDipolesDriver()
+        drv.options.summation = FikaChargeSummation.direct
+        with pytest.raises(Exception, match='non-finite residual'):
+            drv.compute(self._charge_system(0.0), None)
+
     def test_multipole_near_field_switch(self):
 
         # A spread system whose FMM near radius covers r_off: the switch is

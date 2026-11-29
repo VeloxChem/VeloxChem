@@ -105,7 +105,8 @@ struct InducedDipoles {
 /// count. Throws std::invalid_argument for inconsistent sizes, a nonpositive tolerance, an initial
 /// guess that is not finite, or a polarizability that is not positive definite, and
 /// std::runtime_error when B turns out not to be positive definite (p . B p <= 0 for a search
-/// direction or a nonzero guess: a polarization catastrophe, e.g. of undamped close sites).
+/// direction or a nonzero guess: a polarization catastrophe, e.g. of undamped close sites) or a
+/// residual or p . B p is not finite (a non-finite field or dipole coupling).
 auto solve_induced_dipoles(const PolarizableSites& sites, std::span<const Point3D<double>> field,
                            const DipoleInteraction& interaction,
                            const InducedDipoleOptions& options = {}) -> InducedDipoles;
