@@ -276,7 +276,8 @@ class EmbeddingParser(TrajectoryParserBase):
             if len(fields) not in (6, 7):
                 raise ValueError(
                     f"{source}: xyz line {line_number}: needs element, "
-                    "three coordinates, residue, resid and atom name")
+                    "three coordinates, residue name, residue index and atom "
+                    "name")
             try:
                 coordinates = [float(value) * scale for value in fields[1:4]]
             except ValueError:

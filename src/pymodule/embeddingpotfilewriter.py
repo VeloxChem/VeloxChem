@@ -486,17 +486,30 @@ class EmbeddingPotfileWriter:
         shared = np.intersect1d(np.unique(pe_ids), np.unique(npe_ids))
         if shared.size:
             frame = int(snapshot.get("frame", -1))
+            pe_resids = np.asarray(snapshot.get("pe_resids", pe_ids),
+                                   dtype=int)
+            labels = [
+                f"{int(index)} (source resid "
+                f"{int(pe_resids[pe_ids == index][0])})" for index in shared
+            ]
             raise ValueError(
                 "Snapshot contains residues split between PE and NPE regions "
-                f"(frame {frame}, shared residue ids: {shared.tolist()}). "
+                f"(frame {frame}, shared residue indices: "
+                f"{', '.join(labels)}). "
                 "PE/NPE partitioning must be residue-exclusive.")
 
     @classmethod
-    def _validate_residue_atom_patterns(cls, atom_names, residue_ids, resnames,
-                                        region: str):
+    def _validate_residue_atom_patterns(cls, atom_names, residue_ids, resids,
+                                        resnames, region: str):
         atom_names = np.asarray(atom_names, dtype=object)
         residue_ids = np.asarray(residue_ids, dtype=int)
+        resids = np.asarray(resids, dtype=int)
         resnames = np.asarray(resnames, dtype=object)
+
+        def label(residue_id):
+            resid = int(resids[residue_ids == residue_id][0])
+            return f"residue index {int(residue_id)} (source resid {resid})"
+
         for resname in np.unique(resnames):
             mask = (resnames == resname)
             unique_ids = np.unique(residue_ids[mask])
@@ -510,11 +523,11 @@ class EmbeddingPotfileWriter:
                 if current != reference:
                     raise ValueError(
                         f"Inconsistent {region} atom pattern detected for "
-                        f"residue name '{resname}'. Residue id "
-                        f"{int(unique_ids[0])} has pattern {reference}, while "
-                        f"residue id {int(residue_id)} has pattern {current}. "
-                        f"{region} residues with the same residue name must "
-                        "contain the same ordered atom list.")
+                        f"residue name '{resname}'. "
+                        f"{label(unique_ids[0]).capitalize()} has pattern "
+                        f"{reference}, while {label(residue_id)} has pattern "
+                        f"{current}. {region} residues with the same residue "
+                        "name must contain the same ordered atom list.")
 
     @staticmethod
     def _snapshot_arrays(snapshot):
@@ -566,6 +579,7 @@ class EmbeddingPotfileWriter:
                     )
             self._validate_residue_atom_patterns(data["atom_names"],
                                                  data["resindices"],
+                                                 data["resids"],
                                                  data["resnames"],
                                                  region.upper())
         self._ensure_no_split_residues_between_pe_and_npe(snapshot)
@@ -646,11 +660,12 @@ class EmbeddingPotfileWriter:
         output = StringIO()
         self._write_source(output, snapshot, source)
         output.write("@environment\nunits: angstrom\nxyz:\n")
-        # The resid column holds the residue index (resindices), not the
-        # PDB resid: the potfile reader groups atoms into residues by this
-        # column alone, and a PDB can reuse a resid across chains (or after
-        # resid 9999). The reader then merges two residues with the same
-        # resid on adjacent lines or rejects them as a split residue.
+        # The residue index field holds resindices, not the source resid:
+        # the potfile reader groups atoms into residues by this field alone,
+        # and a PDB can reuse a resid across chains (or after resid 9999).
+        # With the source resid, the reader would merge two residues with
+        # the same resid on adjacent lines, and stop with "duplicate residue
+        # index" when they are not adjacent.
         for region, data in (("pe", pe), ("npe", npe)):
             for coords, element, resname, resindex, atom_name in zip(
                     data["coords"], data["elements"], data["resnames"],

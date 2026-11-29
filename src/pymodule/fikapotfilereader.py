@@ -45,15 +45,18 @@ class FikaPotfileReader:
 
     The environment lists the atoms as
 
-        element x y z residue resid atom_name
+        element x y z residue_name residue_index atom_name
 
     and may be followed by ``@charges`` and ``@polarizabilities`` sections
     holding one template per residue name. A residue name ending in ``_pe``
     is polarizable, one ending in ``_npe`` is nonpolarizable; without these
-    suffixes, the presence of a polarizability template decides. Coordinates
-    are in the unit given by the ``units`` entry (angstrom by default) and
-    are converted to bohr. Polarizabilities must be isotropic (equal diagonal
-    and zero off-diagonal components); an anisotropic tensor is an error.
+    suffixes, the presence of a polarizability template decides. The
+    residue index groups the atoms into residues: consecutive lines with the
+    same index form one residue, and each residue needs its own index.
+    Coordinates are in the unit given by the ``units`` entry (angstrom by
+    default) and are converted to bohr. Polarizabilities must be isotropic
+    (equal diagonal and zero off-diagonal components); an anisotropic tensor
+    is an error.
 
     :param comm:
         The MPI communicator: the master rank reads the file and broadcasts
@@ -139,7 +142,7 @@ class FikaPotfileReader:
             if len(fields) not in (6, 7):
                 raise ValueError(
                     f'{source}: xyz line {number}: needs element, three ' +
-                    'coordinates, residue, resid and atom name')
+                    'coordinates, residue name, residue index and atom name')
             element = chemical_element_identifier(fields[0].upper())
             if element <= 0:
                 raise ValueError(
@@ -154,13 +157,12 @@ class FikaPotfileReader:
                 raise ValueError(
                     f'{source}: xyz line {number}: invalid coordinates')
             try:
-                resid = int(fields[5])
+                key = int(fields[5])
             except ValueError:
                 raise ValueError(
-                    f'{source}: xyz line {number}: invalid resid ' +
+                    f'{source}: xyz line {number}: invalid residue index ' +
                     f"'{fields[5]}'")
             name = fields[4]
-            key = resid
             if key not in residues:
                 residues[key] = {
                     'name': name,
@@ -172,8 +174,9 @@ class FikaPotfileReader:
                     residues['names'].append(name)
             elif last_key != key:
                 raise ValueError(
-                    f'{source}: xyz line {number}: residue {name} {resid} ' +
-                    'is split')
+                    f'{source}: xyz line {number}: duplicate residue index ' +
+                    f'{key} ({name}); each residue needs its own index, ' +
+                    'on consecutive lines')
             residues[key]['elements'].append(element)
             residues[key]['coordinates'].append(
                 [x * scale for x in coordinates])

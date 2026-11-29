@@ -28,6 +28,31 @@ def make_simple_tip3_pdb(tmp_path):
     return pdb_path
 
 
+def make_reused_resid_pdb(tmp_path):
+    """
+    Writes a PDB with one QM atom and three TIP3 waters: resid 2 of chain W,
+    resid 3 of chain W and resid 2 of chain X, in this order.
+    """
+
+    pdb_path = tmp_path / "reused_resid.pdb"
+    records = [
+        _make_pdb_record(1, "C1", "LIG", "A", 1, 0.0, 0.0, 0.0, "C",
+                         record_name="HETATM"),
+    ]
+    serial = 2
+    for chain, resid, x in (("W", 2, 3.0), ("W", 3, -3.0), ("X", 2, 0.0)):
+        y = 3.0 if chain == "X" else 0.0
+        for name, dx, dy, element in (("OH2", 0.0, 0.0, "O"),
+                                      ("H1", 0.7, 0.0, "H"),
+                                      ("H2", -0.3, 0.7, "H")):
+            records.append(
+                _make_pdb_record(serial, name, "TIP3", chain, resid, x + dx,
+                                 y + dy, 0.0, element, record_name="HETATM"))
+            serial += 1
+    pdb_path.write_text("\n".join(records + ["END"]) + "\n")
+    return pdb_path
+
+
 def _make_pdb_record(serial, atom_name, residue_name, chain, resid, x, y, z, element,
                      record_name="ATOM"):
     """Format a single ATOM/HETATM record for a PDB file."""
@@ -268,30 +293,10 @@ class TestEnsembleParser:
 
     def test_potfile_keeps_residues_with_reused_resid(self, tmp_path):
 
-        # three waters, two of them resid 2 in different chains (W and X),
-        # with resid 3 between them
-        pdb_path = tmp_path / "reused_resid.pdb"
-        records = [
-            _make_pdb_record(1, "C1", "LIG", "A", 1, 0.0, 0.0, 0.0, "C",
-                             record_name="HETATM"),
-        ]
-        serial = 2
-        for chain, resid, x in (("W", 2, 3.0), ("W", 3, -3.0), ("X", 2, 0.0)):
-            y = 3.0 if chain == "X" else 0.0
-            for name, dx, dy, element in (("OH2", 0.0, 0.0, "O"),
-                                          ("H1", 0.7, 0.0, "H"),
-                                          ("H2", -0.3, 0.7, "H")):
-                records.append(
-                    _make_pdb_record(serial, name, "TIP3", chain, resid,
-                                     x + dx, y + dy, 0.0, element,
-                                     record_name="HETATM"))
-                serial += 1
-        pdb_path.write_text("\n".join(records + ["END"]) + "\n")
-
         parser = EmbeddingParser()
         parser.ostream.mute()
         _, embedding = parser.read_pdb(
-            pdb_path,
+            make_reused_resid_pdb(tmp_path),
             qm_region="resname LIG",
             pe_cutoff=5.0,
         )
@@ -301,6 +306,59 @@ class TestEnsembleParser:
         classical_system = FikaPotfileReader().read(
             embedding["inputs"]["potfile"])
         assert classical_system.number_of_residues(True) == 3
+
+    def test_potfile_writer_errors_name_source_resid(self, tmp_path):
+
+        ens_parser = EnsembleParser()
+        ens_parser.ostream.mute()
+        snapshot = ens_parser.structures(
+            pdb_file=make_reused_resid_pdb(tmp_path),
+            qm_region="resname LIG",
+            pe_cutoff=5.0,
+        )[0]
+        assert snapshot["pe_resids"].tolist() == [2, 2, 2, 3, 3, 3, 2, 2, 2]
+        assert snapshot["pe_resindices"].tolist() == [1, 1, 1, 2, 2, 2,
+                                                      3, 3, 3]
+
+        writer = EmbeddingPotfileWriter()
+        writer.ostream.mute()
+        writer.set_env_models(pe_model="SEP")
+
+        changed = dict(snapshot)
+        changed["pe_atom_names"] = np.array(
+            ["OH2", "H1", "H2"] * 2 + ["OH2", "H2", "H1"], dtype=object)
+        with pytest.raises(ValueError,
+                           match=(r"Residue index 1 \(source resid 2\) has "
+                                  r"pattern .*, while residue index 3 "
+                                  r"\(source resid 2\) has pattern")):
+            writer.validate_snapshot(changed)
+
+        shared = {
+            "pe_resids": np.array([2, 2, 2]),
+            "pe_resindices": np.array([3, 3, 3]),
+            "npe_resids": np.array([2]),
+            "npe_resindices": np.array([3]),
+        }
+        with pytest.raises(ValueError,
+                           match=(r"shared residue indices: "
+                                  r"3 \(source resid 2\)")):
+            writer.validate_partition(shared)
+
+    def test_potfile_reader_rejects_duplicate_resid(self):
+
+        lines = []
+        for x, resid in ((0.0, 1), (3.0, 2), (6.0, 1)):
+            lines.extend([
+                f"O  {x:.3f}  0.000  0.000  HOH_pe  {resid}  O",
+                f"H  {x + 0.757:.3f}  0.000  0.586  HOH_pe  {resid}  H1",
+                f"H  {x - 0.757:.3f}  0.000  0.586  HOH_pe  {resid}  H2",
+            ])
+        text = "\n".join(["@environment", "units: angstrom", "xyz:"] +
+                         lines + ["@end"]) + "\n"
+        with pytest.raises(ValueError,
+                           match=(r"xyz line 7: duplicate residue index 1 "
+                                  r"\(HOH_pe\)")):
+            FikaPotfileReader().read({"type": "string", "text": text})
 
     def test_embedding_parser_read_pdb_rejects_other_extensions(self,
                                                                 tmp_path):
