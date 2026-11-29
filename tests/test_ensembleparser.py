@@ -266,6 +266,42 @@ class TestEnsembleParser:
         assert classical_system.number_of_residues(True) == 1
         fika_embedding_sanity_check(embedding)
 
+    def test_potfile_keeps_residues_with_reused_resid(self, tmp_path):
+
+        # three waters, two of them resid 2 in different chains (W and X),
+        # with resid 3 between them
+        pdb_path = tmp_path / "reused_resid.pdb"
+        records = [
+            _make_pdb_record(1, "C1", "LIG", "A", 1, 0.0, 0.0, 0.0, "C",
+                             record_name="HETATM"),
+        ]
+        serial = 2
+        for chain, resid, x in (("W", 2, 3.0), ("W", 3, -3.0), ("X", 2, 0.0)):
+            y = 3.0 if chain == "X" else 0.0
+            for name, dx, dy, element in (("OH2", 0.0, 0.0, "O"),
+                                          ("H1", 0.7, 0.0, "H"),
+                                          ("H2", -0.3, 0.7, "H")):
+                records.append(
+                    _make_pdb_record(serial, name, "TIP3", chain, resid,
+                                     x + dx, y + dy, 0.0, element,
+                                     record_name="HETATM"))
+                serial += 1
+        pdb_path.write_text("\n".join(records + ["END"]) + "\n")
+
+        parser = EmbeddingParser()
+        parser.ostream.mute()
+        _, embedding = parser.read_pdb(
+            pdb_path,
+            qm_region="resname LIG",
+            pe_cutoff=5.0,
+        )
+
+        # the reader groups atoms by the resid column; the PDB resid 2
+        # of chains W and X must stay two residues
+        classical_system = FikaPotfileReader().read(
+            embedding["inputs"]["potfile"])
+        assert classical_system.number_of_residues(True) == 3
+
     def test_embedding_parser_read_pdb_rejects_other_extensions(self,
                                                                 tmp_path):
         parser = EmbeddingParser()

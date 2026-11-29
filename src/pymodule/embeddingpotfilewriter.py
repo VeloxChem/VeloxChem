@@ -646,14 +646,19 @@ class EmbeddingPotfileWriter:
         output = StringIO()
         self._write_source(output, snapshot, source)
         output.write("@environment\nunits: angstrom\nxyz:\n")
+        # The resid column holds the residue index (resindices), not the
+        # PDB resid: the potfile reader groups atoms into residues by this
+        # column alone, and a PDB can reuse a resid across chains (or after
+        # resid 9999). The reader then merges two residues with the same
+        # resid on adjacent lines or rejects them as a split residue.
         for region, data in (("pe", pe), ("npe", npe)):
-            for coords, element, resname, resid, atom_name in zip(
+            for coords, element, resname, resindex, atom_name in zip(
                     data["coords"], data["elements"], data["resnames"],
-                    data["resids"], data["atom_names"]):
+                    data["resindices"], data["atom_names"]):
                 x, y, z = coords
                 output.write(
                     f"{str(element):<2} {x:12.6f} {y:12.6f} {z:12.6f}  "
-                    f"{str(resname)}_{region}  {int(resid)}  "
+                    f"{str(resname)}_{region}  {int(resindex)}  "
                     f"{str(atom_name)}\n")
         output.write("@end\n\n@charges\n")
 
