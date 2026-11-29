@@ -49,7 +49,7 @@ from .cppsolver import ComplexResponseSolver
 from .spectrumaverager import SpectrumAverager
 from .ensembleparser import EnsembleParser
 from .embeddingpotfilewriter import EmbeddingPotfileWriter
-from .fikaembedding import fika_settings_from_input
+from .fikaembedding import default_fika_switching, fika_settings_from_input
 from .errorhandler import assert_msg_critical
 from .inputparser import parse_bool, parse_input, parse_seq_range
 
@@ -576,14 +576,16 @@ class EnsembleDriver:
             setattr(driver, key, val)
 
     @staticmethod
-    def _get_fika_settings(fika_r_on, fika_r_off, fika_settings=None):
+    def _get_fika_settings(fika_r_on=None, fika_r_off=None, fika_settings=None):
         """
         Gets the settings of the fika embedding of the snapshots.
 
         :param fika_r_on:
-            Inner switching radius (angstrom).
+            Inner switching radius (angstrom), or None for the fika default
+            (default_fika_switching).
         :param fika_r_off:
-            Outer switching radius (angstrom).
+            Outer switching radius (angstrom), or None for the fika default
+            (default_fika_switching).
         :param fika_settings:
             Settings that replace the defaults and the switching radii, or
             None.
@@ -591,6 +593,11 @@ class EnsembleDriver:
         :return:
             The settings dictionary.
         """
+
+        if fika_r_on is None:
+            fika_r_on = default_fika_switching["r_on"]
+        if fika_r_off is None:
+            fika_r_off = default_fika_switching["r_off"]
 
         settings = {
             "embedding_method": "fika",
@@ -701,8 +708,8 @@ class EnsembleDriver:
         qm_charge: int | None = None,
         qm_multiplicity: int | None = None,
         embedding_method: str = "fika",
-        fika_r_on: float = 1.0,
-        fika_r_off: float = 1.9,
+        fika_r_on: float | None = None,
+        fika_r_off: float | None = None,
         basis_path: str | Path = ".",
         fika_settings: dict | None = None,
     ):
@@ -740,17 +747,18 @@ class EnsembleDriver:
             Must be 'fika' (the default). The environment is read from the
             per-snapshot potfile, generated from the snapshots or supplied in
             potdir. The fika embedding uses the inner switching function
-            (default r_on/r_off of 1.0/1.9 angstrom, see fika_r_on/fika_r_off)
+            (by default the radii of default_fika_switching in fikaembedding;
+            see fika_r_on/fika_r_off)
             on the permanent-charge and induced-dipole interactions of pairs of
             different residues, and needs isotropic PE polarizabilities (those
             of the SEP and CP3 models are); an anisotropic polarizability in a
             potfile is an error.
         :param fika_r_on: (float)
             Inner switching radius (angstrom) of the fika embedding: S(r) = 0
-            below it.
+            below it. None: r_on of default_fika_switching.
         :param fika_r_off: (float)
             Outer switching radius (angstrom) of the fika embedding: S(r) = 1
-            above it.
+            above it. None: r_off of default_fika_switching.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
         :param fika_settings: (dict)

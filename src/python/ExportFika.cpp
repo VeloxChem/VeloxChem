@@ -265,7 +265,8 @@ export_fika(py::module& m) -> void
                  return fika::InnerSwitch{r_on, r_off};
              }),
              "Inner switching function of the short-range coupling of pairs of different "
-             "residues: 0 at r <= r_on, 1 at r >= r_off, a C1 cosine in between. Radii in bohr.",
+             "residues: 0 at r <= r_on, 1 at r >= r_off, a smooth step in between (its form: "
+             "fika::InnerSwitch in fika_switching.hpp). Radii in bohr.",
              "r_on"_a,
              "r_off"_a)
         .def_readwrite("r_on", &fika::InnerSwitch::r_on)

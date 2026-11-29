@@ -356,6 +356,20 @@ class TestEnsembleDriver:
         if fika_settings and isinstance(fika_settings.get('switching'), dict):
             assert settings['switching'] is not fika_settings['switching']
 
+    def test_fika_settings_default_radii(self):
+
+        from veloxchem.fikaembedding import default_fika_switching
+
+        # without fika_r_on/fika_r_off the radii are those of the fika
+        # embedding; one given radius keeps the default of the other
+        settings = EnsembleDriver._get_fika_settings()
+        assert settings['switching'] == default_fika_switching
+        settings = EnsembleDriver._get_fika_settings(fika_r_off=2.5)
+        assert settings['switching'] == {
+            'r_on': default_fika_switching['r_on'],
+            'r_off': 2.5,
+        }
+
     def test_compute_from_input_passes_pe_options(self, monkeypatch):
 
         captured = {}
