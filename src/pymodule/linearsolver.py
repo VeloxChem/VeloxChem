@@ -1073,6 +1073,9 @@ class LinearSolver:
                 for line in self._embedding_drv.get_info():
                     self.ostream.print_info(line)
                 self.ostream.print_blank()
+                for warning in self._embedding_drv.get_warnings():
+                    self.ostream.print_warning(warning)
+                    self.ostream.print_blank()
             # The text holds a hash of the potfile, which only the master
             # rank reads; the checkpoint is written and checked there.
             if self.rank == mpi_master():

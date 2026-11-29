@@ -709,6 +709,39 @@ class TestFikaSwitching:
             assert switching == [f'- switching       : {switching_line}']
         assert any(line.startswith('- tolerance') for line in lines)
 
+    @pytest.mark.parametrize('settings, expected', [
+        ({}, None),
+        ({'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}, None),
+        ({'switching': None}, 'no switching function'),
+        ({'damping': 'thole'}, 'no switching function'),
+    ])
+    def test_embedding_warns_without_switching(self, settings, expected):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': dict({'embedding_method': 'fika'}, **settings),
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        # without the switching function the header warns about
+        # overpolarization
+        warnings = FikaEmbedding(molecule, basis, options).get_warnings()
+        if expected is None:
+            assert warnings == []
+        else:
+            assert len(warnings) == 1
+            assert expected in warnings[0]
+            assert 'overpolariz' in warnings[0]
+
     @pytest.mark.parametrize('pe_options, expected', [
         ({}, {}),
         ({'damping': 'Thole', 'thole_a': '2.0'},

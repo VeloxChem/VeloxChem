@@ -536,6 +536,25 @@ class FikaEmbedding:
                      f'Fock threshold {self.driver_options.fock_threshold:.1e})')
         return lines
 
+    def get_warnings(self):
+        """
+        Gets warnings about the embedding settings (for the output header):
+        without the switching function, close sites of different residues
+        (for example bonded across a peptide bond) can be overpolarized.
+
+        :return:
+            The list of warning texts (empty with the switching function).
+        """
+
+        if self.switching is not None:
+            return []
+
+        return [
+            'fika embedding: no switching function. Close polarizable sites '
+            'of different residues (for example bonded across a peptide '
+            'bond) can be overpolarized.'
+        ]
+
 
 class FikaEmbeddingSCF(FikaEmbedding):
     """

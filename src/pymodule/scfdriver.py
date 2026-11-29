@@ -1063,6 +1063,9 @@ class ScfDriver:
             for line in self._embedding_drv.get_info():
                 self.ostream.print_info(line)
             self.ostream.print_blank()
+            for warning in self._embedding_drv.get_warnings():
+                self.ostream.print_warning(warning)
+                self.ostream.print_blank()
 
         # set up point charges without PE
         elif self.point_charges is not None:
