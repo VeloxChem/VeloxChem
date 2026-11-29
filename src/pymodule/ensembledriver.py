@@ -898,6 +898,12 @@ class EnsembleDriver:
             scf_results = scf_driver.compute(molecule, basis)
             scf_all.append((frame, scf_results))
 
+            # Nothing below reads the RI driver the SCF formed (no gradient
+            # runs here); it is released so that the response, which forms
+            # its own, decides RI or four-center with that memory free, as
+            # the input-file run does in main.py.
+            scf_driver.release_ri()
+
             if do_rsp:
                 rsp_driver = self._build_property_driver(property_options)
                 # property is routing metadata; do not setattr it on the driver
@@ -909,6 +915,10 @@ class EnsembleDriver:
                 rsp_driver.embedding = fika_embedding
                 rsp_results = rsp_driver.compute(molecule, basis, scf_results)
                 rsp_all.append((frame, rsp_results))
+
+                # Only rsp_results is kept; the response's RI set is released
+                # before the SCF of the next snapshot.
+                rsp_driver.release_ri()
 
         results = {"scf_all": scf_all}
         if do_rsp:
