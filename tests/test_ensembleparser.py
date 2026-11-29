@@ -328,12 +328,14 @@ class TestEnsembleParser:
         changed["pe_atom_names"] = np.array(
             ["OH2", "H1", "H2"] * 2 + ["OH2", "H2", "H1"], dtype=object)
         with pytest.raises(ValueError,
-                           match=(r"Residue index 1 \(source resid 2\) has "
-                                  r"pattern .*, while residue index 3 "
+                           match=(r"Residue index 2 \(source resid 2\) has "
+                                  r"pattern .*, while residue index 4 "
                                   r"\(source resid 2\) has pattern")):
             writer.validate_snapshot(changed)
 
         shared = {
+            "pe_coords": np.zeros((3, 3)),
+            "npe_coords": np.zeros((1, 3)),
             "pe_resids": np.array([2, 2, 2]),
             "pe_resindices": np.array([3, 3, 3]),
             "npe_resids": np.array([2]),
@@ -341,8 +343,32 @@ class TestEnsembleParser:
         }
         with pytest.raises(ValueError,
                            match=(r"shared residue indices: "
-                                  r"3 \(source resid 2\)")):
+                                  r"4 \(source resid 2\)")):
             writer.validate_partition(shared)
+
+    def test_potfile_writer_needs_resindices(self, tmp_path):
+
+        ens_parser = EnsembleParser()
+        ens_parser.ostream.mute()
+        snapshot = ens_parser.structures(
+            pdb_file=make_reused_resid_pdb(tmp_path),
+            qm_region="resname LIG",
+            pe_cutoff=5.0,
+        )[0]
+
+        writer = EmbeddingPotfileWriter()
+        writer.ostream.mute()
+        writer.set_env_models(pe_model="SEP")
+
+        # the source resids do not stand in for missing residue indices
+        missing = dict(snapshot)
+        del missing["pe_resindices"]
+        for check in (writer.validate_snapshot, writer.validate_partition):
+            with pytest.raises(ValueError,
+                               match=(r"pe_resindices is missing or wrong "
+                                      r"length in snapshots \(0 for 9 "
+                                      r"atoms\)")):
+                check(missing)
 
     def test_potfile_reader_rejects_duplicate_resid(self):
 

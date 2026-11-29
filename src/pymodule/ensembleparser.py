@@ -145,8 +145,8 @@ class EnsembleParser(TrajectoryParserBase):
                 MDAnalysis residue index for each PE atom, shape (N_pe,).
                 This is unique per residue in the Universe, also when
                 `resid` values are reused across chains. It keeps the PE/NPE
-                partitioning residue-exclusive and is the residue index of
-                the potfiles written by EmbeddingPotfileWriter.
+                partitioning residue-exclusive; plus one, it is the residue
+                index of the potfiles written by EmbeddingPotfileWriter.
             - pe_resnames (numpy.ndarray):
                 Residue name for each PE atom, shape (N_pe,).
             - number_residues_pe (int):
@@ -163,8 +163,8 @@ class EnsembleParser(TrajectoryParserBase):
                 MDAnalysis residue index for each NPE atom, shape (N_npe,).
                 This is unique per residue in the Universe, also when
                 `resid` values are reused across chains. It keeps the PE/NPE
-                partitioning residue-exclusive and is the residue index of
-                the potfiles written by EmbeddingPotfileWriter.
+                partitioning residue-exclusive; plus one, it is the residue
+                index of the potfiles written by EmbeddingPotfileWriter.
             - npe_resnames (numpy.ndarray):
                 Residue name for each NPE atom, shape (N_npe,).
             - number_residues_npe (int):
