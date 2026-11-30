@@ -431,9 +431,6 @@ class ScfDriver:
         self.xc_screening_threshold = None
         self.trim_mos = True
 
-        # may be used in rare cases when user wants to skip the writing of h5
-        self._skip_writing_h5 = False
-
         # input keywords
         self._input_keywords = {
             'scf': {
@@ -1810,9 +1807,6 @@ class ScfDriver:
         :param basis:
             The AO basis set.
         """
-
-        if self._skip_writing_h5:
-            return
 
         checkpoint_file = self.get_checkpoint_file()
         if checkpoint_file is None:
@@ -5229,9 +5223,6 @@ class ScfDriver:
         :param ao_basis:
             The AO basis set.
         """
-
-        if self._skip_writing_h5:
-            return
 
         if self.filename is None:
             return
