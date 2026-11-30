@@ -248,7 +248,7 @@ class ThgReducedDriver(NonlinearSolver):
             'memory_profiling', 'batch_size', 'restart', 'xcfun', 'grid_level',
             'potfile', 'electric_field', 'program_end_time', '_debug',
             '_block_size_factor',
-            'ri_auxiliary_basis'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
@@ -1014,7 +1014,7 @@ class ThgReducedDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_auxiliary_basis'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
