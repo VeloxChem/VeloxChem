@@ -489,10 +489,11 @@ class TpaDriverBase(NonlinearSolver):
             tpa_spectrum = self.get_spectrum(ret_dict, 'au')
             assert_msg_critical(
                 list(tpa_spectrum['x_data']) == [w for w in self.frequencies if w != 0.0],
-                'TpaDriverBase: spectrum x_data must match nonzero frequencies')
+                f'{type(self).__name__}: spectrum x_data must match nonzero ' +
+                'frequencies')
             assert_msg_critical(
                 '[GM]' in tpa_spectrum['y_label'],
-                'TpaDriverBase: Invalid unit in TPA spectrum y_label')
+                f'{type(self).__name__}: Invalid unit in TPA spectrum y_label')
             ret_dict.update({
                 'cross_sections': np.array(tpa_spectrum['y_data'])
             })
@@ -527,17 +528,22 @@ class TpaDriverBase(NonlinearSolver):
 
         return None
 
-    def get_fock_dict(self, wi, density_list, F0, mo, molecule, ao_basis,
-                      eri_dict, dft_dict, profiler):
+    def get_fock_dict(self, wi, density_list1, density_list2, density_list3,
+                      F0_a, mo, molecule, ao_basis, eri_dict, dft_dict,
+                      profiler):
         """
         Computes the compounded Fock matrices F^{σ},F^{λ+τ},F^{σλτ} used for the
         isotropic cubic response function
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of transformed compounded densities
-        :param F0:
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
+        :param density_list3:
+            The three-time transformed compounded densities
+        :param F0_a:
             The Fock matrix in MO basis
         :param mo:
             A matrix containing the MO coefficients
@@ -558,7 +564,7 @@ class TpaDriverBase(NonlinearSolver):
 
         return None
 
-    def get_e4(self, wi, kX, fo, nocc, norb):
+    def get_e4(self, wi, Nx, fo, nocc, norb):
         """
         Contracts E[4]NxNyNz for the isotropic cubic response function. Takes
         the Fock matrices from fock_dict and contracts them with the response
@@ -566,8 +572,8 @@ class TpaDriverBase(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matrices
+        :param Nx:
+            A dict of the single index response vectors in distributed form
         :param fo:
             A dictionary of transformed Fock matrices from fock_dict
         :param nocc:
@@ -582,7 +588,7 @@ class TpaDriverBase(NonlinearSolver):
 
         return None
 
-    def get_Nxy(self, w, d_a_mo, X, fock_dict, kX, nocc, norb, molecule,
+    def get_Nxy(self, w, d_a_mo, X, fock_dict, Nx, nocc, norb, molecule,
                 ao_basis, scf_results):
         """
         Computes all the second-order response vectors needed for the isotropic
@@ -596,8 +602,9 @@ class TpaDriverBase(NonlinearSolver):
             Dipole integrals
         :param fock_dict:
             A dictionary containing all the Fock matrices
-        :param kX:
-            A dictionary containing all the response matrices
+        :param Nx:
+            A dictionary of the first-order response vectors in distributed
+            form
         :param nocc:
             The number of occupied orbitals
         :param norb:
@@ -643,16 +650,18 @@ class TpaDriverBase(NonlinearSolver):
 
         return None
 
-    def get_fock_dict_II(self, wi, density_list, mo, molecule, ao_basis,
-                         eri_dict, dft_dict, profiler):
+    def get_fock_dict_II(self, wi, density_list1, density_list2, mo, molecule,
+                         ao_basis, eri_dict, dft_dict, profiler):
         """
         Computes the compounded second-order Fock matrices used for the
         isotropic cubic response function
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of transformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param mo:
             A matrix containing the MO coefficients
         :param molecule:
@@ -892,16 +901,6 @@ class TpaDriverBase(NonlinearSolver):
         else:
             return {}
 
-    def _get_gamma_title(self):
-        """
-        Gets the gamma-table title for the current TPA driver.
-
-        :return:
-            The title for gamma output.
-        """
-
-        return 'Isotropic Average of gamma Tensor at Given Frequencies'
-
     def _write_final_hdf5(self, fname, results):
         """
         Writes gamma-based TPA results to the specified HDF5 file.
@@ -999,7 +998,8 @@ class TpaDriverBase(NonlinearSolver):
         nonzero_freqs = [w for w in freqs if w != 0.0]
         assert_msg_critical(
             len(nonzero_freqs) == len(cross_sections),
-            'TpaDriverBase._print_summary: Inconsistent size in nonzero frequencies and cross sections')
+            f'{type(self).__name__}._print_summary: Inconsistent size in ' +
+            'nonzero frequencies and cross sections')
 
         # nonzero frequency: only print gamma and spectrum
         for w, cross_sec in zip(nonzero_freqs, cross_sections):
@@ -1019,15 +1019,14 @@ class TpaDriverBase(NonlinearSolver):
         :param rsp_results:
             A dictionary containing the results of response calculation.
         :param section:
-            Section label.
+            Section label: 'summary', 'note', 'reference' or 'all'.
         """
 
         section = section.lower()
-        valid_sections = ('summary', 'note', 'gamma', 'reference', 'spectrum',
-                          'all')
+        valid_sections = ('summary', 'note', 'reference', 'all')
         assert_msg_critical(
             section in valid_sections,
-            'TpaDriverBase.print_results: Invalid section label.')
+            f'{type(self).__name__}.print_results: Invalid section label.')
 
         if section in ['summary', 'all']:
             self._print_summary(rsp_results)
@@ -1123,24 +1122,6 @@ class TpaDriverBase(NonlinearSolver):
 
         return self.commut(kA, self.commut(kB, F0) + 3 * Fb)
 
-    def _print_component(self, label, freq, value, width):
-        """
-        Prints TPA component.
-
-        :param label:
-            The label
-        :param freq:
-            The frequency
-        :param value:
-            The complex value
-        :param width:
-            The width for the output
-        """
-
-        w_str = '{:<9s} {:12.4f} {:20.8f} {:20.8f}j'.format(
-            label, freq, value.real, value.imag)
-        self.ostream.print_header(w_str.ljust(width))
-
     @staticmethod
     def get_spectrum(rsp_results, x_unit):
         """
@@ -1202,47 +1183,3 @@ class TpaDriverBase(NonlinearSolver):
             spectrum['y_data'].append(cross_section_in_GM)
 
         return spectrum
-
-    def _print_spectrum(self, spectrum, width):
-        """
-        Prints two-photon absorption spectrum.
-
-        :param spectrum:
-            The spectrum.
-        :param width:
-            The width of the output.
-        """
-
-        self.ostream.print_blank()
-
-        title = 'Two-Photon Absorption Spectrum'
-        self.ostream.print_header(title)
-        self.ostream.print_header('=' * (len(title) + 2))
-        self.ostream.print_blank()
-
-        if len(self.frequencies) == 1 and self.frequencies[0] == 0.0:
-            text = '*** No two-photon absorption spectrum at zero frequency.'
-            self.ostream.print_header(text.ljust(width))
-            self.ostream.print_blank()
-            return
-
-        assert_msg_critical(
-            '[a.u.]' in spectrum['x_label'],
-            'TpaDriverBase._print_spectrum: Invalid unit in x_label')
-        assert_msg_critical(
-            '[GM]' in spectrum['y_label'],
-            'TpaDriverBase._print_spectrum: Invalid unit in y_label')
-
-        title = '{:<22s}{:<22s}{:>18s}'.format('Photon Energy[a.u.]',
-                                               'Photon Energy[eV]',
-                                               'TPA cross-section[GM]')
-        self.ostream.print_header(title.ljust(width))
-        self.ostream.print_header(('-' * len(title)).ljust(width))
-
-        for w, cross_section in zip(spectrum['x_data'], spectrum['y_data']):
-            output = '{:<22.4f}{:<22.5f}{:>13.8f}'.format(
-                w, w * hartree_in_ev(), cross_section)
-            self.ostream.print_header(output.ljust(width))
-
-        self.ostream.print_blank()
-        self.ostream.flush()
