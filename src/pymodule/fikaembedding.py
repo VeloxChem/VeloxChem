@@ -46,8 +46,20 @@ from .fikapotfilesource import (normalize_potfile_source,
                                 potfile_source_description,
                                 potfile_source_path)
 
-# Default inner switching function of the fika embedding (angstrom).
-default_fika_switching = {'r_on': 1.0, 'r_off': 1.9}
+# Default inner switching function of the fika embedding (angstrom): r_on and
+# r_off for every pair of atoms of different residues, and element-pair radii
+# for two bonds between residues that r_on/r_off leave nearly unswitched: the
+# phosphodiester P-O3' bond of nucleic acids (1.52-1.67 A; S 0.65-0.89 with
+# 1.0/1.9, 0.25-0.54 with 1.2/2.1) and the disulfide S-S bond (2.04 A; S 1
+# with 1.0/1.9, 0.38 with 1.65/2.55).
+default_fika_switching = {
+    'r_on': 1.0,
+    'r_off': 1.9,
+    'pairs': {
+        'P-O': [1.2, 2.1],
+        'S-S': [1.65, 2.55],
+    },
+}
 
 
 def fika_switching_pairs(switching):
@@ -87,6 +99,46 @@ def fika_switching_pairs(switching):
             f"fika embedding: switching pair '{key}' given twice")
         result[elements] = (r_on, r_off)
     return result
+
+
+def fika_switching_radii(switching):
+    """
+    Gets the radii of a switching dictionary in bohr, each entry given
+    replacing its default in default_fika_switching: r_on, r_off and each
+    element pair of 'pairs' (an unordered pair). Entries not given keep their
+    defaults; the unit of the dictionary applies to the given entries.
+
+    :param switching:
+        The switching dictionary (see fika_embedding_sanity_check).
+
+    :return:
+        r_on, r_off and {(atomic number, atomic number): (r_on, r_off)}, in
+        bohr.
+    """
+
+    unit = str(switching.get('unit', 'angstrom')).lower()
+    assert_msg_critical(
+        (len(unit) >= 3 and 'angstrom'.startswith(unit)) or
+        unit in ('au', 'bohr'),
+        'fika embedding: switching unit must be angstrom or bohr')
+    angstrom = 1.0 / bohr_in_angstroms()
+    scale = angstrom if 'angstrom'.startswith(unit) else 1.0
+
+    r_on = (float(switching['r_on']) * scale if 'r_on' in switching else
+            default_fika_switching['r_on'] * angstrom)
+    r_off = (float(switching['r_off']) * scale if 'r_off' in switching else
+             default_fika_switching['r_off'] * angstrom)
+    assert_msg_critical(0.0 <= r_on < r_off,
+                        'fika embedding: switching needs 0 <= r_on < r_off')
+
+    pairs = {
+        tuple(sorted(elements)): (a * angstrom, b * angstrom)
+        for elements, (a, b) in fika_switching_pairs(
+            default_fika_switching).items()
+    }
+    for elements, (a, b) in fika_switching_pairs(switching).items():
+        pairs[tuple(sorted(elements))] = (a * scale, b * scale)
+    return r_on, r_off, pairs
 
 
 def is_fika_embedding(embedding):
@@ -143,12 +195,14 @@ def fika_embedding_sanity_check(embedding):
             - damping: 'thole' or None (default: None, no damping). Damping
               and switching are mutually exclusive.
             - thole_a: the Thole parameter (default 2.1304)
-            - switching: dictionary with r_on and r_off (default units:
-              angstrom) and optionally unit ('angstrom' or 'bohr'), the inner
-              switching function of the MM permanent-charge field and the MM
-              dipole coupling of pairs of different residues. The default is
-              r_on = 1.0 and r_off = 1.9 angstrom; set switching to None to
-              disable it.
+            - switching: dictionary with r_on, r_off, pairs (element pairs
+              such as 'P-O' with [r_on, r_off]) and unit ('angstrom', the
+              default, or 'bohr'), the inner switching function of the MM
+              permanent-charge field and the MM dipole coupling of pairs of
+              different residues. Each entry given replaces its default in
+              default_fika_switching (r_on 1.0, r_off 1.9 angstrom, pairs
+              P-O and S-S); entries not given keep their defaults. Set
+              switching to None to disable it.
             - induced_dipoles: tolerance, field_accuracy, max_iterations,
               summation ('automatic', 'direct' or 'multipole')
             - fock_threshold, fock_summation
@@ -200,22 +254,9 @@ def fika_embedding_sanity_check(embedding):
             not unknown,
             f'fika embedding: unknown switching entries {sorted(unknown)}')
         assert_msg_critical(
-            'r_on' in switching and 'r_off' in switching,
-            'fika embedding: switching needs r_on and r_off')
-        unit = str(switching.get('unit', 'angstrom')).lower()
-        assert_msg_critical(
-            (len(unit) >= 3 and 'angstrom'.startswith(unit)) or
-            unit in ('au', 'bohr'),
-            'fika embedding: switching unit must be angstrom or bohr')
-        r_on = float(switching['r_on'])
-        r_off = float(switching['r_off'])
-        assert_msg_critical(
-            0.0 <= r_on < r_off,
-            'fika embedding: switching needs 0 <= r_on < r_off')
-        assert_msg_critical(
             isinstance(switching.get('pairs', {}), dict),
             'fika embedding: switching pairs must be a dictionary')
-        fika_switching_pairs(switching)
+        fika_switching_radii(switching)
     dipoles = settings.get('induced_dipoles', {})
     assert_msg_critical(
         isinstance(dipoles, dict) and not (set(dipoles) - {
@@ -267,8 +308,7 @@ fika_pe_input_keys = {
     'damping': 'str_lower',
     'thole_a': 'float',
     'switching': 'str_lower',
-    'switching_r_on': 'float',
-    'switching_r_off': 'float',
+    'switching_parameters': 'switching_list',
     'switching_unit': 'str_lower',
     'induced_tolerance': 'float',
     'induced_field_accuracy': 'float',
@@ -277,6 +317,53 @@ fika_pe_input_keys = {
     'fock_threshold': 'float',
     'fock_summation': 'str_lower',
 }
+
+
+def _switching_parameters(text):
+    """
+    Converts the value of the @pe option switching_parameters, triples of
+    label, r_on and r_off separated by spaces or commas (label 'default' for
+    the radii of every other pair, or an element pair such as P-O), into the
+    entries of a switching dictionary.
+
+    :param text:
+        The option value.
+
+    :return:
+        A dictionary with r_on and r_off (from 'default') and pairs.
+    """
+
+    tokens = text.replace(',', ' ').split()
+    assert_msg_critical(
+        tokens and len(tokens) % 3 == 0,
+        'fika embedding: @pe option switching_parameters needs triples of ' +
+        'label, r_on and r_off')
+    entries = {}
+    pairs = {}
+    for k in range(0, len(tokens), 3):
+        label = tokens[k]
+        try:
+            r_on, r_off = float(tokens[k + 1]), float(tokens[k + 2])
+        except ValueError:
+            assert_msg_critical(
+                False, 'fika embedding: @pe option switching_parameters: ' +
+                f'{label} needs two numbers, not {tokens[k + 1]} ' +
+                f'{tokens[k + 2]}')
+        if label.lower() == 'default':
+            assert_msg_critical(
+                'r_on' not in entries,
+                'fika embedding: @pe option switching_parameters: default ' +
+                'given twice')
+            entries['r_on'], entries['r_off'] = r_on, r_off
+        else:
+            assert_msg_critical(
+                label not in pairs,
+                'fika embedding: @pe option switching_parameters: ' +
+                f'{label} given twice')
+            pairs[label] = [r_on, r_off]
+    if pairs:
+        entries['pairs'] = pairs
+    return entries
 
 
 def fika_settings_from_input(pe_options):
@@ -308,6 +395,8 @@ def fika_settings_from_input(pe_options):
                 values[key] = float(text)
             elif value_type == 'int':
                 values[key] = int(text)
+            elif value_type == 'switching_list':
+                values[key] = _switching_parameters(text)
             else:
                 values[key] = text.lower()
         except ValueError:
@@ -323,20 +412,18 @@ def fika_settings_from_input(pe_options):
     if 'thole_a' in values:
         settings['thole_a'] = values['thole_a']
 
-    radii = {
-        key[len('switching_'):]: values[key]
-        for key in ('switching_r_on', 'switching_r_off', 'switching_unit')
-        if key in values
-    }
+    radii = dict(values.get('switching_parameters', {}))
+    if 'switching_unit' in values:
+        radii['unit'] = values['switching_unit']
     if 'switching' in values:
         assert_msg_critical(
             values['switching'] == 'none',
             'fika embedding: @pe option switching takes only none; give ' +
-            'the radii as switching_r_on and switching_r_off')
+            'the radii as switching_parameters')
         assert_msg_critical(
             not radii,
             'fika embedding: @pe option switching: none excludes ' +
-            'switching_r_on, switching_r_off and switching_unit')
+            'switching_parameters and switching_unit')
         settings['switching'] = None
     elif radii:
         settings['switching'] = radii
@@ -435,18 +522,8 @@ class FikaEmbedding:
         if switching is None:
             self.switching = None
         else:
-            unit = str(switching.get('unit', 'angstrom')).lower()
-            if len(unit) >= 3 and 'angstrom'.startswith(unit):
-                scale = 1.0 / bohr_in_angstroms()
-            else:
-                scale = 1.0
-            self.switching = FikaInnerSwitch(
-                float(switching['r_on']) * scale,
-                float(switching['r_off']) * scale, {
-                    elements: (r_on * scale, r_off * scale)
-                    for elements, (r_on, r_off) in fika_switching_pairs(
-                        switching).items()
-                })
+            r_on, r_off, pairs = fika_switching_radii(switching)
+            self.switching = FikaInnerSwitch(r_on, r_off, pairs)
 
         dipoles = settings.get('induced_dipoles', {})
         self.driver_options = FikaQmmmEmbeddingOptions()
@@ -537,13 +614,16 @@ class FikaEmbedding:
         if self.switching is None:
             return False
 
-        scale = 1.0 / bohr_in_angstroms()
+        r_on, r_off, pairs = fika_switching_radii({})
+        current = {
+            tuple(sorted(elements)): radii
+            for elements, radii in self.switching.pairs.items()
+        }
         return bool(
-            not self.switching.pairs and
-            np.isclose(self.switching.r_on,
-                       default_fika_switching['r_on'] * scale) and
-            np.isclose(self.switching.r_off,
-                       default_fika_switching['r_off'] * scale))
+            np.isclose(self.switching.r_on, r_on) and
+            np.isclose(self.switching.r_off, r_off) and
+            set(current) == set(pairs) and
+            all(np.allclose(current[key], pairs[key]) for key in pairs))
 
     def get_info(self):
         """

@@ -361,9 +361,13 @@ class TestEnsembleDriver:
         from veloxchem.fikaembedding import default_fika_switching
 
         # without fika_r_on/fika_r_off the radii are those of the fika
-        # embedding; one given radius keeps the default of the other
+        # embedding; one given radius keeps the default of the other (the
+        # element pairs, not given, keep their defaults in the embedding)
         settings = EnsembleDriver._get_fika_settings()
-        assert settings['switching'] == default_fika_switching
+        assert settings['switching'] == {
+            'r_on': default_fika_switching['r_on'],
+            'r_off': default_fika_switching['r_off'],
+        }
         settings = EnsembleDriver._get_fika_settings(fika_r_off=2.5)
         assert settings['switching'] == {
             'r_on': default_fika_switching['r_on'],

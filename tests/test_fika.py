@@ -760,15 +760,19 @@ class TestFikaSwitching:
         molecule = get_acrolein()
         basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
 
-        # The inner switching function defaults to 1.0/1.9 angstrom and
-        # damping defaults to None.
+        # The inner switching function defaults to 1.0/1.9 angstrom with the
+        # pairs P-O 1.2/2.1 and S-S 1.65/2.55 angstrom, and damping defaults
+        # to None.
         fika_embedding_sanity_check(options)
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.damping is None
-        assert embedding.switching.r_on == pytest.approx(
-            1.0 / bohr_in_angstroms())
-        assert embedding.switching.r_off == pytest.approx(
-            1.9 / bohr_in_angstroms())
+        a = 1.0 / bohr_in_angstroms()
+        assert embedding.switching.r_on == pytest.approx(1.0 * a)
+        assert embedding.switching.r_off == pytest.approx(1.9 * a)
+        assert embedding.switching.pairs == {
+            (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
+            (16, 16): pytest.approx((1.65 * a, 2.55 * a)),
+        }
 
         # An explicit None disables the switching function.
         options['settings']['switching'] = None
@@ -798,10 +802,17 @@ class TestFikaSwitching:
         assert embedding.switching.r_on == pytest.approx(2.5)
         assert embedding.switching.r_off == pytest.approx(3.2)
 
+        # an entry not given keeps its default (here r_off and the pairs)
+        options['settings']['switching'] = {'r_on': 1.2}
+        fika_embedding_sanity_check(options)
+        embedding = FikaEmbedding(molecule, basis, options)
+        assert embedding.switching.r_on == pytest.approx(1.2 * a)
+        assert embedding.switching.r_off == pytest.approx(1.9 * a)
+        assert len(embedding.switching.pairs) == 2
+
         for switching in [
                 {'r_on': 1.8, 'r_off': 1.0},
-                {'r_on': 1.0},
-                {'r_off': 1.8},
+                {'r_off': 0.9},
                 {'r_on': 1.0, 'r_off': 1.8, 'unit': 'nm'},
                 {'r_on': 1.0, 'r_off': 1.8, 'unknown': 1},
         ]:
@@ -835,11 +846,9 @@ class TestFikaSwitching:
             'settings': {
                 'embedding_method': 'fika',
                 'switching': {
-                    'r_on': 1.0,
-                    'r_off': 1.9,
                     'pairs': {
-                        'P-O': [1.2, 2.1],
-                        's-s': [1.65, 2.55],
+                        'C-N': [1.3, 2.2],
+                        's-s': [1.7, 2.6],
                     },
                 },
             },
@@ -852,25 +861,43 @@ class TestFikaSwitching:
         molecule = get_acrolein()
         basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
 
-        # element symbols in either case, radii in the unit of the switching
+        # element symbols in either case; a given pair (S-S) replaces its
+        # default, a new one (C-N) is added, P-O keeps its default
         fika_embedding_sanity_check(options)
         embedding = FikaEmbedding(molecule, basis, options)
         a = 1.0 / bohr_in_angstroms()
         assert embedding.switching.pairs == {
-            (15, 8): pytest.approx((1.2 * a, 2.1 * a)),
-            (16, 16): pytest.approx((1.65 * a, 2.55 * a)),
+            (6, 7): pytest.approx((1.3 * a, 2.2 * a)),
+            (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
+            (16, 16): pytest.approx((1.7 * a, 2.6 * a)),
         }
+
+        # the unit applies to the given entries; defaults stay in angstrom
         options['settings']['switching']['unit'] = 'bohr'
         embedding = FikaEmbedding(molecule, basis, options)
-        assert embedding.switching.pairs[(15, 8)] == pytest.approx((1.2, 2.1))
+        assert embedding.switching.pairs[(6, 7)] == pytest.approx((1.3, 2.2))
+        assert embedding.switching.pairs[(8, 15)] == pytest.approx(
+            (1.2 * a, 2.1 * a))
+        assert embedding.switching.r_on == pytest.approx(1.0 * a)
 
-        # pairs make the switching non-default; each pair gets a header line
+        # pairs other than the defaults make the switching non-default; each
+        # pair gets a header line
         lines = embedding.get_info()
         assert any(line.startswith('- switching') and 'non-default' in line
                    for line in lines)
-        assert '  O-P' not in ' '.join(lines)
-        assert any(line.startswith('  P-O') for line in lines)
+        assert any(line.startswith('  C-N') for line in lines)
+        assert any(line.startswith('  O-P') for line in lines)
         assert any(line.startswith('  S-S') for line in lines)
+
+        # the default pairs given explicitly are the default switching
+        options['settings']['switching'] = {
+            'pairs': {
+                'P-O': [1.2, 2.1],
+                'S-S': [1.65, 2.55]
+            }
+        }
+        lines = FikaEmbedding(molecule, basis, options).get_info()
+        assert not any(line.startswith('- switching') for line in lines)
 
         for pairs, message in [
             ('C-N', 'pairs must be a dictionary'),
@@ -968,9 +995,14 @@ class TestFikaSwitching:
          {'damping': 'thole', 'thole_a': 2.0}),
         ({'damping': 'none'}, {'damping': None}),
         ({'switching': 'None'}, {'switching': None}),
-        ({'switching_r_on': '2.5', 'switching_r_off': '3.2',
+        ({'switching_parameters': 'Default 2.5 3.2',
           'switching_unit': 'Bohr'},
          {'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}),
+        ({'switching_parameters': 'P-O 1.3 2.2, S-S 1.7 2.6'},
+         {'switching': {'pairs': {'P-O': [1.3, 2.2], 'S-S': [1.7, 2.6]}}}),
+        ({'switching_parameters': 'default 1.0 1.9 C-N 1.3 2.2'},
+         {'switching': {'r_on': 1.0, 'r_off': 1.9,
+                        'pairs': {'C-N': [1.3, 2.2]}}}),
         ({'induced_tolerance': '1.0e-9', 'induced_field_accuracy': '1.0e-10',
           'induced_max_iterations': '50', 'induced_summation': 'Direct'},
          {'induced_dipoles': {'tolerance': 1.0e-9, 'field_accuracy': 1.0e-10,
@@ -1033,7 +1065,14 @@ class TestFikaSwitching:
         ({'thole_a': 'large'}, 'needs a value of type float'),
         ({'induced_max_iterations': '1.5'}, 'needs a value of type int'),
         ({'switching': 'yes'}, 'switching takes only none'),
-        ({'switching': 'none', 'switching_r_on': '1.0'}, 'excludes'),
+        ({'switching': 'none', 'switching_parameters': 'default 1.0 1.9'},
+         'excludes'),
+        ({'switching_r_on': '1.0'}, 'unknown @pe options'),
+        ({'switching_parameters': 'default 1.0'}, 'needs triples'),
+        ({'switching_parameters': 'P-O 1.2 x'}, 'needs two numbers'),
+        ({'switching_parameters': 'default 1.0 1.9 default 1.1 2.0'},
+         'default given twice'),
+        ({'switching_parameters': 'P-O 1.2 2.1 P-O 1.3 2.2'}, 'given twice'),
     ])
     def test_settings_from_pe_input_errors(self, pe_options, message):
 
