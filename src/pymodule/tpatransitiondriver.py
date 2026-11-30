@@ -698,13 +698,7 @@ class TpaTransitionDriver(NonlinearSolver):
 
                 M_tensors.update({w_ind: m.real.copy()})
 
-        # diagonalized_tensors = {}
-
         if self.rank == mpi_master():
-            # for key, tensor in M_tensors.items():
-            #     eigvals, eigvecs = np.linalg.eigh(tensor)
-            #     diagonalized_tensors[key] = np.diag(eigvals)
-
             tpa_strengths_np = {'linear': [], 'circular': []}
 
             for state_ind in M_tensors.keys():

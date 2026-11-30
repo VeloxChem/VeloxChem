@@ -313,8 +313,6 @@ class ThreePATransitionDriver(NonlinearSolver):
         freqs = [-1/3 * a for a in rpa_results['eigenvalues']]
         freqs_for_response_vectors = freqs + [0.0]
 
-        # print("freqs_for_response_vectors", freqs_for_response_vectors)
-
         # Storing the dipole integral matrices used for the X[2] and
         # A[2] contractions in MO basis
 
@@ -590,13 +588,6 @@ class ThreePATransitionDriver(NonlinearSolver):
                             # State indices remain unique for nearly degenerate roots.
                             T_tensors[(f"{a_comp}{b_comp}{c_comp}", w_ind)] = T_abc
 
-        # diagonalized_tensors = {}
-
-        # if self.rank == mpi_master():
-        #     for key, tensor in M_tensors.items():
-        #         eigvals, eigvecs = np.linalg.eigh(tensor)
-        #         diagonalized_tensors[key] = np.diag(eigvals)
-
         if self.rank == mpi_master():
             T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
             for (abc, w_ind), T_abc in T_tensors.items():
@@ -645,14 +636,6 @@ class ThreePATransitionDriver(NonlinearSolver):
             tpa_strengths_np['circular'] = np.array(tpa_strengths_np['circular'])
 
             profiler.check_memory_usage('End of 3PA')
-
-            # a_target, b_target, c_target = 'z', 'z', 'y'
-
-            # for key, value in debugg_dict.items():
-            #    if isinstance(key, tuple) and len(key) == 3:
-            #        abc, w, T = key
-            #        if abc == f"{a_target}{b_target}{c_target}":
-            #            print(f"{key}: {value}")
 
             ret_dict = {
                 'photon_energies': np.array([float(-w) for w in freqs]),
