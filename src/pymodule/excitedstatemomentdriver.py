@@ -60,7 +60,8 @@ from .firstorderprop import FirstOrderProperties
 
 class ExcitedStateMomentDriver(NonlinearSolver):
     """
-    Implements a general quadratic response driver.
+    Implements the excited-state dipole moment as the double residue of the
+    quadratic response function.
 
     :param comm:
         The MPI communicator.
@@ -73,14 +74,16 @@ class ExcitedStateMomentDriver(NonlinearSolver):
           trial vectors.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
-        - a_components: Cartesian components of the A operator.
-        - b_components: Cartesian components of the B operator.
-        - c_components: Cartesian components of the C operator.
+        - state: The excited state (1 is S1).
+        - nstates: The number of states the linear response eigensolver
+          computes; compute sets it to max(state, min(3, the number of
+          single excitations)).
+        - property: The property ('electric dipole moment').
     """
 
     def __init__(self, comm=None, ostream=None):
         """
-        Initializes the quadratic response driver.
+        Initializes the excited-state moment driver.
         """
 
         if comm is None:
@@ -112,7 +115,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings
+        Updates response and method settings.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -137,17 +140,21 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
     def compute(self, molecule, ao_basis, scf_results):
         """
-        Computes a quadratic response function.
+        Computes the dipole moment of an excited state (state) from the
+        double residue of the quadratic response function.
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary of the ground-state dipole moment and the
+            excited-state dipole moment (or, where the initial and the final
+            state differ, the transition dipole moment) on the master rank; an
+            empty dictionary on the other ranks.
         """
 
         assert_msg_critical(
@@ -215,7 +222,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
@@ -236,14 +243,14 @@ class ExcitedStateMomentDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
@@ -258,16 +265,19 @@ class ExcitedStateMomentDriver(NonlinearSolver):
         self.nstates = max(self.state, min(3, max_nstates))
 
         # run RPA
-        # NOTE: the B vectors are formed before the solvers this driver drives
-        # are made and lent to each of them (riresponse.lend_ri), rather than
-        # formed by each. The integral setup in compute_quad_components
-        # uses them again. Not gated on _uses_ri_jk(), for the reason given
-        # in _init_eri.
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
 
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_quad_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
         if self.ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, ao_basis)
 
@@ -379,8 +389,8 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
@@ -390,27 +400,39 @@ class ExcitedStateMomentDriver(NonlinearSolver):
     def compute_quad_components(self, Focks, freqs, X, d_a_mo, Nx, scf_results,
                                 molecule, ao_basis, profiler, Xf):
         """
-        Computes all the relevent terms to compute a general quadratic response function
+        Computes the excited-state (or transition) dipole moment from the
+        double residue of the quadratic response function.
 
-        :param freqparis:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            complex response solver.
+        :param freqs:
+            The frequency of the transition, the final less the initial
+            excitation energy (zero for an excited-state moment).
         :param X:
-            A dictonary of matricies containing all the property integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
-        :param kX:
-            A dictonary containing all the response matricies
+        :param Nx:
+            A dictionary containing all the first-order response vectors in
+            distributed form
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictionary containing all the relevent terms for quadratic response
+            A dictionary of the ground-state dipole moment and the
+            excited-state dipole moment (or, where the initial and the final
+            state differ, the transition dipole moment) on the master rank; an
+            empty dictionary on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -650,24 +672,29 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
         :param freqs:
             A list of the frequencies
-        :param kX:
-            A dictonary with all the first-order response matrices
+        :param Nx:
+            A dictionary with all the first-order response vectors in
+            distributed form
         :param mo:
             A matrix containing the MO coefficients
         :param nocc:
             Number of occupied orbitals
+        :param norb:
+            Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            first_order_dens:
-             A list of first-order one-time tranformed compounded densities
-            second_order_dens:
-             A list of first-order two-time tranformed compounded densities
+            The first-order one-time and two-time transformed compounded
+            densities as distributed arrays. The RI-JK factors of the
+            two-time ones are kept in _ri_jk_factors for get_fock_dict.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities which reach the Fock build. Only the
+        # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed one is built from here, and it is carried as a real
         # and an imaginary column, so the factors go the same way.
         self._ri_jk_factors = None
@@ -685,16 +712,16 @@ class ExcitedStateMomentDriver(NonlinearSolver):
             kf = LinearSolver.lrvec2mat(Nf, nocc, norb).real
             kg_ = LinearSolver.lrvec2mat(self.flip_yz(Ng), nocc, norb).real
 
-            # create the first order single indexed densiteies #
+            # create the first-order single-indexed densities
 
             Df = self.commut_mo_density(kf, nocc).real
             Dg_ = self.commut_mo_density(kg_, nocc).real
 
-            # create the first order two indexed densities #
+            # create the first-order two-indexed densities
 
             Dfg_ = self.commut(kg_, Df) + self.commut(kf, Dg_)
 
-            # NOTE: the factors, taken before the transformation to the atomic
+            # The factors, taken before the transformation to the atomic
             # orbitals and in the order the columns are laid out below. The
             # first-order densities beside them are there for the quadrature
             # alone and no Fock matrix is asked of them.
@@ -762,8 +789,10 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -780,7 +809,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -846,20 +875,24 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
+        :param Nx:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of response solver
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for QRF
+            A dictionary of the E[3] contractions for the excited-state
+            moment, on the master rank
         """
 
         e3vec = {}
