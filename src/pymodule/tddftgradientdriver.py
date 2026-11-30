@@ -83,6 +83,10 @@ class TddftGradientDriver(GradientDriver):
         - do_four_point: Flag for four-point finite difference.
         - xc_screening_threshold: The value a basis function must reach over a
           grid box to be kept for it.
+        - ri_gradient_memory_budget: The memory the RI term of the
+          excited-state gradient may hold per rank, in GB, or None.
+        - dipole_moment_origin: The origin of the dipole moments in bohr, or
+          None for the center of nuclear charge.
     """
 
     # TODO: add response driver here? Save scf_drv as an instance variable?
@@ -98,7 +102,7 @@ class TddftGradientDriver(GradientDriver):
         self._debug = scf_drv._debug
         self._scf_drv = scf_drv
 
-        # NOTE: only implemented for closed-shell.
+        # Only implemented for closed-shell.
         assert_msg_critical(
             scf_drv.scf_type == 'restricted',
             f'{type(self).__name__}: excited-state gradient not implemented for open-shell')
@@ -114,7 +118,7 @@ class TddftGradientDriver(GradientDriver):
         self.timing = scf_drv.timing
         self.memory_profiling = scf_drv.memory_profiling
 
-        # NOTE: the memory the RI-J or RI-JK term of the excited-state gradient
+        # The memory the RI-J or RI-JK term of the excited-state gradient
         # may hold beside what the SCF's RI driver already holds, per rank, in
         # GB. None works it out from what is free when the term starts, less a
         # reserve for the node and one for each rank. A value is taken as it
@@ -123,7 +127,7 @@ class TddftGradientDriver(GradientDriver):
         # own, which takes its own budget and does not read this one.
         self.ri_gradient_memory_budget = None
 
-        # NOTE: what was predicted for the RI term where it was formed, for
+        # What was predicted for the RI term where it was formed, for
         # memory profiling to hold the peak against.
         self._ri_memory_check = None
         self._peak_was_reset = False
@@ -167,11 +171,11 @@ class TddftGradientDriver(GradientDriver):
         :param grad_dict:
             The input dictionary of gradient settings group.
         :param rsp_dict:
-            The input dictionary of response settings  group.
+            The input dictionary of response settings group.
         :param orbrsp_dict:
             The input dictionary of orbital response settings group.
         :param method_dict:
-            The input dicitonary of method settings group.
+            The input dictionary of method settings group.
         """
 
         if rsp_dict is None:
@@ -215,6 +219,9 @@ class TddftGradientDriver(GradientDriver):
             The molecule.
         :param basis:
             The AO basis set.
+        :param scf_drv:
+            The SCF driver (used by the numerical gradient, which runs the SCF
+            again at each displacement).
         :param rsp_drv:
             The RPA or TDA driver.
         :param rsp_results:
@@ -242,7 +249,7 @@ class TddftGradientDriver(GradientDriver):
                 if isinstance(self.state_deriv_index, int):
                     self.state_deriv_index = (self.state_deriv_index,)
 
-                error_message = 'TdscfGradientDriver: some of the '
+                error_message = 'TddftGradientDriver: some of the '
                 error_message += 'selected states have not been calculated.'
                 assert_msg_critical(
                     set(self.state_deriv_index).issubset(all_states),
@@ -260,12 +267,12 @@ class TddftGradientDriver(GradientDriver):
 
         start_time = time.time()
 
-        # NOTE: the numerical gradient is calculated for the first state only.
+        # The numerical gradient is calculated for the first state only.
         if self.numerical:
             self.compute_numerical(molecule, basis, scf_drv, rsp_drv,
                                    rsp_results)
         else:
-            # NOTE: the RI gradient reads the RI driver the SCF formed. A deep
+            # The RI gradient reads the RI driver the SCF formed. A deep
             # copy of an SCF driver holds none until it runs the SCF itself
             # (__deepcopy__ of the SCF drivers), and an SCF driver holds none
             # after release_ri until it runs the SCF again.
@@ -440,7 +447,7 @@ class TddftGradientDriver(GradientDriver):
 
         orbrsp_results = orbrsp_drv.cphf_results
 
-        # NOTE: the orbital response and its omega are done and the rest of
+        # The orbital response and its omega are done and the rest of
         # the gradient reads only orbrsp_results and omega_ao; its RI set is
         # let go before the ground-state and excited-state gradient terms,
         # which choose RI or four-center from the free memory.
@@ -517,7 +524,7 @@ class TddftGradientDriver(GradientDriver):
         gs_grad_drv.compute(molecule, basis, scf_tensors)
         gs_grad_drv.ostream.unmute()
 
-        # NOTE: the ground-state gradient runs muted, so the warning
+        # The ground-state gradient runs muted, so the warning
         # ScfGradientDriver._choose_ri_gradient prints when its RI term does
         # not fit in memory is not shown. It is printed here instead.
         if gs_grad_drv._ri_fallback:
@@ -672,7 +679,7 @@ class TddftGradientDriver(GradientDriver):
         den_mat_for_fock_gs = make_matrix(basis, mat_t.symmetric)
         den_mat_for_fock_gs.set_values(gs_dm)
 
-        # NOTE: the panel budget of the RI-JK term, which sets its batches and
+        # The panel budget of the RI-JK term, which sets its batches and
         # panels and which its prediction is sized from.
         if (fock_type != 'j') and self._scf_drv._uses_ri_jk():
             ri_panel_budget = gs_grad_drv._get_ri_gradient_budget()
@@ -804,11 +811,11 @@ class TddftGradientDriver(GradientDriver):
                     True, exchange_scaling_factor, need_omega, erf_k_coef,
                     omega, aux_atoms, budget, all_atoms)
 
-                # NOTE: the four centre 2jk exchange of a skew density is the
-                # negative of the natural RI exchange contraction. The x - y
-                # term is the only skew density here, so its sign is restored
-                # here rather than in the general driver, which also serves the
-                # symmetric densities.
+                # NOTE: the four-center 2jk exchange of a skew density is the
+                # negative of the natural RI exchange contraction. The
+                # antisymmetric part of X + Y (x_anti) is the only skew density
+                # here, so its sign is restored here rather than in the general
+                # driver, which also serves the symmetric densities.
                 grad_xpy = -self._compute_rijk_self_gradient(
                     molecule, basis, basis_ri_jk, ri_jk_grad_drv, x_anti,
                     False, exchange_scaling_factor, need_omega, erf_k_coef,
@@ -899,7 +906,7 @@ class TddftGradientDriver(GradientDriver):
         self._mark_ri_memory_peak()
         self._print_ri_memory_check()
 
-        # NOTE: the two-electron term frees its per-thread buffers, and with RI
+        # The two-electron term frees its per-thread buffers, and with RI
         # the derivative blocks of each auxiliary atom, the panels and the
         # fitted densities, in pieces the allocator keeps rather than returns.
         # Kept, they stay resident after the gradient, and in an optimization
@@ -1032,9 +1039,9 @@ class TddftGradientDriver(GradientDriver):
         if self.ri_gradient_memory_budget is not None:
             return 0
 
-        # NOTE: what the RI-JK term holds beside the RI driver goes as the
+        # What the RI-JK term holds beside the RI driver goes as the
         # square of the basis. For each state it forms four densities, and the
-        # master rank factorises each of them (_factorize_rijk_density): for a
+        # master rank factorizes each of them (_factorize_rijk_density): for a
         # density of 3000 basis functions and full rank, the peak grew by 7.5
         # squares of the basis over the singular value decomposition of a skew
         # one and by 5 over the eigenvalue decomposition of a symmetric one.
@@ -1087,7 +1094,7 @@ class TddftGradientDriver(GradientDriver):
             asked = self._scf_drv.ri_jk
             used = self._scf_drv._uses_ri_jk()
 
-        # NOTE: the gradient follows the ground state, as the SCF gradient
+        # The gradient follows the ground state, as the SCF gradient
         # does (ScfGradientDriver._choose_ri_gradient). An SCF which fell back
         # to the four-center integrals holds no RI driver to differentiate,
         # and the RI gradient of its energy would be the gradient of a
@@ -1112,12 +1119,12 @@ class TddftGradientDriver(GradientDriver):
         budget = min(
             self.comm.allgather(self._get_ri_gradient_memory_budget(basis)))
 
-        # NOTE: the peak of each rank, as the term will take it. A rank of RI-J
+        # The peak of each rank, as the term will take it. A rank of RI-J
         # sweeps the atoms of local_atoms, and a rank of RI-JK those whose B
         # vectors it holds; only the master rank forms the two-center term.
         #
-        # NOTE: the RI-JK term factorises each density as D = L R transposed
-        # and holds a full fitted density of the rank of the factorisation for
+        # The RI-JK term factorizes each density as D = L R transposed
+        # and holds a full fitted density of the rank of the factorization for
         # every auxiliary function a rank owns. What is predicted for is an
         # upper bound of that rank, from how the densities are built: the
         # columns of each lie in the occupied orbitals and in the virtual
@@ -1143,13 +1150,13 @@ class TddftGradientDriver(GradientDriver):
                     panel_budget, self.rank == mpi_master())
 
         # NOTE: the decision has to be the same on every rank, as the ranks add
-        # shares of one gradient, so it is taken from the largest peak against
+        # shares of one gradient; it is taken from the largest peak against
         # the smallest budget.
         peaks = self.comm.allgather(peak)
 
         where = ('available' if self.nodes == 1 else 'on the largest rank')
 
-        # NOTE: an SCF asked for force_ri covers this gradient as well.
+        # An SCF asked for force_ri covers this gradient as well.
         force_ri = self._scf_drv.force_ri
 
         if (max(peaks) > budget) and force_ri:
@@ -1192,7 +1199,7 @@ class TddftGradientDriver(GradientDriver):
         self.ostream.print_blank()
         self.ostream.flush()
 
-        # NOTE: the peak is reset here, so that the profile reads the peak of
+        # The peak is reset here, so that the profile reads the peak of
         # the RI term rather than that of the response or the ground-state
         # gradient before it. What this rank holds before the RI term is what
         # its peak is held against after it.
@@ -1216,7 +1223,7 @@ class TddftGradientDriver(GradientDriver):
 
         if self._ri_memory_check is not None:
             check = self._ri_memory_check
-            # NOTE: at least zero. The start is the resident memory read
+            # At least zero. The start is the resident memory read
             # before the RI term and the end the kernel's high-water mark, and
             # the two counters can differ by a few hundred kB, which turns a
             # growth near zero negative.
@@ -1232,14 +1239,14 @@ class TddftGradientDriver(GradientDriver):
         if (not self.memory_profiling) or (self._ri_memory_check is None):
             return
 
-        # NOTE: a peak which could not be reset is that of everything before
+        # A peak which could not be reset is that of everything before
         # the RI term as well, and what it grew by says nothing of the term.
         if not self._peak_was_reset:
             return
 
         label, predicted, reserve, rss_before, grown = self._ri_memory_check
 
-        # NOTE: the growth over the RI term and not the peak itself. What a rank
+        # The growth over the RI term and not the peak itself. What a rank
         # held before it was not free when the budget was taken, so it is not
         # what the prediction and the reserve were held against.
         grown_all = self.comm.allgather(grown)
@@ -1397,6 +1404,34 @@ class TddftGradientDriver(GradientDriver):
         """
         Forms this rank's general RI-JK fitted densities and Omega.
 
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param basis_ri_jk:
+            The RI-JK auxiliary basis set.
+        :param ri_jk_grad_drv:
+            The SIMD RI-JK gradient driver.
+        :param bq_vectors:
+            The B vectors of the SCF's RI-JK driver (plain or attenuated).
+        :param metric:
+            The RI metric of those B vectors.
+        :param density_for_coulomb:
+            The symmetric part of the density, packed, for the Coulomb fitting.
+        :param left:
+            The packed left factor of the density (D = left right^T).
+        :param right:
+            The packed right factor of the density.
+        :param aux_atoms:
+            The auxiliary atoms whose B vectors this rank holds.
+        :param budget:
+            The panel budget in bytes.
+        :param with_coulomb:
+            Whether the Coulomb fitting is formed (False clears it).
+        :param exchange_scaling_factor:
+            The factor Omega is formed with: the fraction of exact exchange,
+            or the coefficient of the attenuated exchange.
+
         :return:
             The distributed fit and Omega, the latter on the master rank only.
         """
@@ -1420,7 +1455,7 @@ class TddftGradientDriver(GradientDriver):
             self.comm.Allreduce(MPI.IN_PLACE, panel, op=MPI.SUM)
             ri_jk_grad_drv.mpi_panel_absorb_general(fit, ipanel, panel)
 
-            # NOTE: released before the next panel is formed, for the reason the
+            # Released before the next panel is formed, for the reason the
             # SCF gradient gives.
             del panel
 
@@ -1430,7 +1465,7 @@ class TddftGradientDriver(GradientDriver):
             self.comm.Allreduce(MPI.IN_PLACE, panel, op=MPI.SUM)
             ri_jk_grad_drv.mpi_gram_panel_absorb_general(fit, ipanel, panel)
 
-            # NOTE: released before the next panel is formed.
+            # Released before the next panel is formed.
             del panel
 
         gram = np.zeros((fit.naux, fit.naux))
@@ -1461,6 +1496,36 @@ class TddftGradientDriver(GradientDriver):
         The density is factored as D = L R transposed on the master rank and
         the factors are broadcast. The returned gradient is a rank share; the
         caller's final reduction adds the shares.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param basis_ri_jk:
+            The RI-JK auxiliary basis set.
+        :param ri_jk_grad_drv:
+            The SIMD RI-JK gradient driver.
+        :param density:
+            The density in the AO basis (on the master rank).
+        :param with_coulomb:
+            Whether the Coulomb term is included (False for a skew density).
+        :param exchange_scaling_factor:
+            The fraction of exact exchange.
+        :param need_omega:
+            Whether the functional is range separated.
+        :param erf_k_coef:
+            The coefficient of the attenuated exchange.
+        :param omega:
+            The range-separation parameter.
+        :param aux_atoms:
+            The auxiliary atoms whose B vectors this rank holds.
+        :param budget:
+            The panel budget in bytes.
+        :param all_atoms:
+            All atoms of the molecule.
+
+        :return:
+            This rank's share of the gradient, natoms by 3.
         """
 
         if self.rank == mpi_master():
@@ -1521,7 +1586,7 @@ class TddftGradientDriver(GradientDriver):
 
         share = gradient.to_numpy()
 
-        # NOTE: the fitted densities of this density are freed here, and the
+        # The fitted densities of this density are freed here, and the
         # allocator keeps what they held rather than returning it. The next
         # density's fitted densities did not reuse all of it: for the TDA
         # gradient of noradrenaline (C8H11NO3) in def2-SVP with
@@ -1643,7 +1708,7 @@ class TddftGradientDriver(GradientDriver):
                             'TddftGradientDriver: response did not converge')
         self._rsp_results = rsp_results
 
-        # NOTE: the analytical gradient that follows (an optimization step)
+        # The analytical gradient that follows (an optimization step)
         # reads the response's results and the type of its solver, and a
         # numerical gradient computes the response again, which sets up the
         # RI anew. The response's RI set is released so that the orbital
@@ -1751,5 +1816,14 @@ class TddftGradientDriver(GradientDriver):
 
     @staticmethod
     def get_sym_mat(array):
+        """
+        Gets the symmetric part of a matrix.
+
+        :param array:
+            The matrix.
+
+        :return:
+            (array + array^T) / 2.
+        """
 
         return 0.5 * (array + array.T)
