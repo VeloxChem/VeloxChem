@@ -63,6 +63,20 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
     def _get_precond(self, orb_ene, nocc, norb, w, d):
         """
         Constructs the preconditioners.
+
+        :param orb_ene:
+            The orbital energies.
+        :param nocc:
+            The number of doubly occupied orbitals.
+        :param norb:
+            The number of orbitals.
+        :param w:
+            The frequency.
+        :param d:
+            The damping parameter.
+
+        :return:
+            The distributed preconditioners, four columns.
         """
 
         # spawning needed components
@@ -99,6 +113,23 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
         """
         Solves for the response vector iteratively while checking the residuals
         for convergence.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param v_grad:
+            The right-hand sides, keyed by (operator component, frequency),
+            as given by nonlinear response (which sets nonlinear); None to
+            compute them for the B operator.
+
+        :return:
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions, solutions and molecular mass; on
+            the other ranks, the solutions only. With v_grad given, the Fock
+            matrices and solutions. An empty dictionary if not converged.
         """
 
         # take care of quadrupole components
@@ -287,8 +318,8 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive
+            # A restart with additional frequencies is handled only without
+            # nonlinear.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not self.nonlinear:
@@ -588,7 +619,7 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
                         for aop in self.a_components:
                             rsp_funcs[(aop, bop, w)] = -np.dot(va[aop], x)
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
@@ -665,6 +696,31 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
         """
         Solves one reduced CPP linear system and forms the corresponding
         solution, residual, and projected property.
+
+        :param op:
+            The operator component.
+        :param w:
+            The frequency.
+        :param n_ger:
+            The number of gerade trial vectors.
+        :param n_ung:
+            The number of ungerade trial vectors.
+        :param e2gg:
+            The projected E[2] of the gerade trial vectors.
+        :param e2uu:
+            The projected E[2] of the ungerade trial vectors.
+        :param s2ug:
+            The projected S[2] between ungerade and gerade trial vectors.
+        :param dist_grad:
+            The distributed right-hand sides, keyed by (operator component,
+            frequency).
+        :param v_grad:
+            The full right-hand sides on the master rank, for the property.
+
+        :return:
+            A dictionary of the reduced-space coefficients, the solution, the
+            residual, the property (master rank) and the Fock matrix (with
+            nonlinear).
         """
 
         grad_rg = dist_grad[(op, w)].get_column(0)
@@ -790,8 +846,32 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
                                    molecule, basis, scf_results, eri_dict,
                                    dft_dict, pe_dict, profiler):
         """
-        Collapses the reduced space to a basis built from the largest
-        unconverged solution vectors and rebuilds associated sigma data.
+        Collapses the reduced space to a basis built from the unconverged
+        solution vectors with the largest residual norms and rebuilds
+        associated sigma data.
+
+        :param active_keys:
+            The (operator component, frequency) keys of the unconverged
+            solutions.
+        :param solutions:
+            The current solutions, keyed by (operator component, frequency).
+        :param residual_norms:
+            The relative residual norms, keyed by (operator component,
+            frequency).
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         ranked_keys = sorted(active_keys,
@@ -845,7 +925,26 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
                                    w,
                                    normalize_densities=True):
         """
-        Gets CPP property densities.
+        Gets CPP property densities (detachment and attachment parts of the
+        absorption or ECD at one frequency).
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param cpp_results:
+            The CPP results, from compute or read from an h5 file.
+        :param w:
+            The frequency.
+        :param normalize_densities:
+            The flag for dividing both densities by |Tr(D S)| of the
+            detachment density D.
+
+        :return:
+            The detachment and attachment property densities on the master
+            rank, None on the other ranks.
         """
 
         assert_msg_critical(self.property in ['absorption', 'ecd'],

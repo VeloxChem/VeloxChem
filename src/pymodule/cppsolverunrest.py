@@ -52,7 +52,8 @@ from .resultsio import (clear_group_in_hdf5, write_rsp_full_solution_to_hdf5,
 
 class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
     """
-    Implements the complex linear response solver.
+    Implements the complex linear response solver for an unrestricted
+    reference.
 
     # vlxtag: UHF, Absorption, CPP
     # vlxtag: UKS, Absorption, CPP
@@ -63,6 +64,20 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
     def _get_precond(self, orb_ene, nocc, norb, w, d):
         """
         Constructs the preconditioners.
+
+        :param orb_ene:
+            The alpha and beta orbital energies.
+        :param nocc:
+            The numbers of alpha and beta occupied orbitals.
+        :param norb:
+            The number of orbitals.
+        :param w:
+            The frequency.
+        :param d:
+            The damping parameter.
+
+        :return:
+            The distributed preconditioners, four columns.
         """
 
         orb_ene_a, orb_ene_b = orb_ene
@@ -133,6 +148,22 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         """
         Solves for the response vector iteratively while checking the residuals
         for convergence.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param v_grad:
+            Not supported for an unrestricted reference; None computes the
+            right-hand sides for the B operator.
+
+        :return:
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions, solutions and molecular mass; on
+            the other ranks, the solutions only. An empty dictionary if not
+            converged.
         """
 
         # take care of quadrupole components
@@ -250,7 +281,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
             self.nonlinear = (v_grad is not None)
         self.nonlinear = self.comm.bcast(self.nonlinear, root=mpi_master())
 
-        # For now, 'nonlinear' is not supported for unrestricted case.
+        # nonlinear response (an external right-hand side) is not supported
+        # here
         assert_msg_critical(
             not self.nonlinear,
             f'{type(self).__name__}: ' + 'not implemented for nonlinear')
@@ -271,7 +303,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                      scf_results,
                                                      spin='beta')
 
-            # for unrestricted
+            # get_complex_prop_grad includes the factor sqrt(2) of a
+            # restricted reference; one spin has none
             b_grad_alpha /= sqrt_2
             b_grad_beta /= sqrt_2
 
@@ -374,8 +407,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive
+            # A restart with additional frequencies is handled only without
+            # nonlinear.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not self.nonlinear:
@@ -705,7 +738,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                      scf_results,
                                                      spin='beta')
 
-            # for unrestricted
+            # get_complex_prop_grad includes the factor sqrt(2) of a
+            # restricted reference; one spin has none
             a_grad_alpha /= sqrt_2
             a_grad_beta /= sqrt_2
 
@@ -748,7 +782,7 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                        w)] = -(np.dot(va[aop][0], x_alpha) +
                                                np.dot(va[aop][1], x_beta))
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
@@ -825,6 +859,36 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         """
         Solves one reduced unrestricted CPP linear system and forms the
         corresponding solution, residual, and projected property.
+
+        :param op:
+            The operator component.
+        :param w:
+            The frequency.
+        :param n_ger:
+            The number of gerade trial vectors.
+        :param n_ung:
+            The number of ungerade trial vectors.
+        :param e2gg:
+            The projected E[2] of the gerade trial vectors.
+        :param e2uu:
+            The projected E[2] of the ungerade trial vectors.
+        :param s2ug:
+            The projected S[2] between ungerade and gerade trial vectors.
+        :param dist_grad:
+            The distributed right-hand sides, keyed by (operator component,
+            frequency).
+        :param v_grad:
+            The full right-hand sides on the master rank, for the property.
+        :param nocc_a:
+            The number of alpha occupied orbitals.
+        :param nocc_b:
+            The number of beta occupied orbitals.
+        :param norb:
+            The number of orbitals.
+
+        :return:
+            A dictionary of the solution, the residual, the property (master
+            rank) and the Fock matrix (with nonlinear).
         """
 
         grad_rg = dist_grad[(op, w)].get_column(0)
@@ -962,8 +1026,32 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                    molecule, basis, scf_results, eri_dict,
                                    dft_dict, pe_dict, profiler):
         """
-        Collapses the reduced space to a basis built from the largest
-        unconverged solution vectors and rebuilds associated sigma data.
+        Collapses the reduced space to a basis built from the unconverged
+        solution vectors with the largest residual norms and rebuilds
+        associated sigma data.
+
+        :param active_keys:
+            The (operator component, frequency) keys of the unconverged
+            solutions.
+        :param solutions:
+            The current solutions, keyed by (operator component, frequency).
+        :param residual_norms:
+            The relative residual norms, keyed by (operator component,
+            frequency).
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         ranked_keys = sorted(active_keys,
@@ -1025,7 +1113,26 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                    w,
                                    normalize_densities=True):
         """
-        Gets CPP property densities.
+        Gets CPP property densities (detachment and attachment parts of the
+        absorption or ECD at one frequency).
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param cpp_results:
+            The CPP results, from compute or read from an h5 file.
+        :param w:
+            The frequency.
+        :param normalize_densities:
+            The flag for dividing both densities by |Tr(D S)| of the
+            detachment density D.
+
+        :return:
+            The detachment and attachment property densities on the master
+            rank, None on the other ranks.
         """
 
         assert_msg_critical(self.property in ['absorption', 'ecd'],
@@ -1079,7 +1186,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                  scf_results,
                                                  spin='beta')
 
-        # for unrestricted
+        # get_complex_prop_grad includes the factor sqrt(2) of a restricted
+        # reference; one spin has none
         sqrt_2 = np.sqrt(2.0)
         a_grad_alpha /= sqrt_2
         a_grad_beta /= sqrt_2

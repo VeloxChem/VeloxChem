@@ -56,7 +56,7 @@ from .resultsio import (write_rsp_results_to_hdf5,
 
 class TdaEigenSolver(TdaEigenSolverBase):
     """
-    Implements TDA excited states computation schheme for Hartree-Fock/Kohn-Sham
+    Implements TDA excited states computation scheme for Hartree-Fock/Kohn-Sham
     level of theory.
 
     # vlxtag: RHF, Absorption, ECD, CIS
@@ -68,23 +68,19 @@ class TdaEigenSolver(TdaEigenSolverBase):
         The output stream.
 
     Instance variables
-        - nstates: The number of excited states to be determined.
-        - core_excitation: The flag for computing core-excited states.
-        - num_core_orbitals: The number of core-orbitals involved in
-          the core-excited states.
-        - solver: The eigenvalues solver.
-        - nto: The flag for natural transition orbital analysis.
-        - nto_pairs: The number of NTO pairs in NTO analysis.
-        - detach_attach: The flag for detachment/attachment density analysis.
-        - cube_origin: The origin of cubic grid points.
-        - cube_stepsize: The step size of cubic grid points in X, Y and Z
-          directions.
-        - cube_points: The number of cubic grid points in X, Y and Z directions.
+        - restricted_subspace: The flag for the restricted subspace
+          approximation.
+        - num_valence_orbitals: The number of valence orbitals involved in
+          the restricted subspace.
+        - num_virtual_orbitals: The number of virtual orbitals involved in
+          the restricted subspace.
+
+        The other instance variables are those of TdaEigenSolverBase.
     """
 
     def __init__(self, comm=None, ostream=None):
         """
-        Initializes TDA excited states computation drived to default setup.
+        Initializes TDA excited states computation driver to default setup.
         """
 
         super().__init__(comm, ostream)
@@ -115,8 +111,10 @@ class TdaEigenSolver(TdaEigenSolverBase):
             The dictionary of results from converged SCF wavefunction.
 
         :return:
-            A dictionary containing eigenvalues, eigenvectors, transition
-            dipole moments, oscillator strengths and rotatory strengths.
+            On the master rank, a dictionary containing eigenvalues,
+            eigenvectors, transition dipole moments, oscillator strengths and
+            rotatory strengths; on the other ranks, the eigenvalues and
+            eigenvectors as None. An empty dictionary if not converged.
         """
 
         if self.lindep_thresh is None:
@@ -552,10 +550,10 @@ class TdaEigenSolver(TdaEigenSolverBase):
                 'num_virtual': orbital_details['num_virtual'],
             }
 
-            # NOTE: the C-PCM settings of this response, which
-            # TddftOrbitalResponse takes from these results
-            # (rsp_results_solvation_sanity_check); cpcm_optical_epsilon and
-            # non_equilibrium_solv are not in the SCF results.
+            # NOTE: TddftOrbitalResponse takes the C-PCM settings of this
+            # response from these results (rsp_results_solvation_sanity_check);
+            # cpcm_optical_epsilon and non_equilibrium_solv are not in the SCF
+            # results.
             if self._cpcm:
                 ret_dict['solvation_model'] = self.solvation_model
                 ret_dict['cpcm_optical_epsilon'] = self.cpcm_optical_epsilon
@@ -645,7 +643,7 @@ class TdaEigenSolver(TdaEigenSolverBase):
     def _gen_trial_vectors(self, molecule, orb_ene, nocc, n_excl_states=0):
         """
         Generates set of TDA trial vectors for given number of excited states
-        by selecting primitive excitations wirh lowest approximate energies
+        by selecting primitive excitations with lowest approximate energies
         E_ai = e_a-e_i.
 
         :param molecule:
@@ -659,7 +657,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
             for a restarting calculation that requests more states.
 
         :return:
-            tuple (approximate diagonal of symmetric A, set of trial vectors).
+            The approximate diagonal of A and the trial vectors as columns on
+            the master rank; None and None on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -729,7 +728,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
             The AO basis set.
 
         :return:
-            The transition density matrix.
+            The transition densities in the AO basis on the master rank, None
+            on the other ranks.
         """
 
         # form transition densities
@@ -765,13 +765,11 @@ class TdaEigenSolver(TdaEigenSolverBase):
         """
         Computes the transition densities as the factors they are made from.
 
-        The density of a trial vector is the occupied orbitals times the vector
-        times the virtual orbitals transposed, and the resolution of the identity
-        wants those factors rather than their product: its exchange of a density
-        of rank k costs the basis squared times k where its exchange of the same
-        density as a matrix costs the basis cubed. The occupied orbitals are the
-        left factor of every density of the batch, which is what lets them be
-        transformed once for all of it.
+        The density of a trial vector is C(occ) Z C(vir)^T. RI-JK takes it as
+        factors: the exchange of a factorized density of rank k scales with the
+        square of the basis times k, that of a density matrix with the cube of
+        the basis. The occupied orbitals are the left factor of every density
+        of the batch and are transformed once for all of it.
 
         :param trial_mat:
             The matrix containing the Z vectors as columns.
@@ -783,16 +781,15 @@ class TdaEigenSolver(TdaEigenSolverBase):
             The AO basis set.
 
         :return:
-            The left factor and one right factor for each trial vector, or None
-            away from the master rank or where the resolution of the identity
-            will not use them.
+            The left factor mo_occ and one right factor for each trial vector,
+            so that the density is mo_occ rights[k]^T; None away from the
+            master rank or without RI-JK.
         """
 
         if self.rank != mpi_master():
             return None
 
-        # NOTE: the dense path does not take the factors, so they are formed only
-        # where the resolution of the identity will contract them.
+        # only RI-JK takes the factors
         if not self._uses_ri_jk():
             return None
 
@@ -815,14 +812,14 @@ class TdaEigenSolver(TdaEigenSolverBase):
                 mat = trial_mat[:, k].reshape(nocc, nvir)
             rights.append(np.matmul(mo_vir, mat.T))
 
-        return (mo_occ, rights)  # one term: the density is mo_occ times rights transposed
+        return (mo_occ, rights)
 
     def _get_sigmas(self, fock, scf_results, molecule, basis, trial_mat):
         """
         Computes the sigma vectors.
 
         :param fock:
-            The Fock matrix.
+            The Fock matrices of the trial vectors.
         :param scf_results:
             The dictionary of results from converged SCF wavefunction.
         :param molecule:

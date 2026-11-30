@@ -54,7 +54,30 @@ except ImportError:
 
 class ComplexResponseSolverBase(LinearSolver):
     """
-    Shared functionality for complex linear response solvers.
+    Implements the parts of the complex linear response (CPP) solver shared by
+    the restricted and unrestricted references.
+
+    :param comm:
+        The MPI communicator, None for MPI.COMM_WORLD.
+    :param ostream:
+        The output stream, None for stdout on the master rank.
+
+    Instance variables
+        - a_operator: The A operator.
+        - a_components: Cartesian components of the A operator.
+        - b_operator: The B operator.
+        - b_components: Cartesian components of the B operator.
+        - property: The CPP property (absorption, ecd or ord), None for none;
+          set_cpp_property sets the operators from it.
+        - frequencies: The frequencies.
+        - damping: The damping parameter (in Hartree).
+        - max_subspace_dim: The reduced-space dimension above which the
+          reduced space is collapsed, None for 20 times the number of
+          B components and frequencies.
+        - collapse_nvec: The number of solutions kept in a collapse, at least
+          one per B component and frequency; None for twice that.
+        - collapsed_subspace: Whether the reduced space was collapsed in the
+          current iteration, with collapsed_from_dim and collapsed_to_dim.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -104,7 +127,7 @@ class ComplexResponseSolverBase(LinearSolver):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings in complex liner response solver.
+        Updates response and method settings in complex linear response solver.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -150,15 +173,16 @@ class ComplexResponseSolverBase(LinearSolver):
 
     def _preconditioning(self, precond, v_in):
         """
-        Applies preconditioner to a tuple of distributed trial vectors.
+        Applies the preconditioner to a distributed vector with real gerade,
+        real ungerade, imaginary ungerade and imaginary gerade columns.
 
         :param precond:
             The preconditioner.
         :param v_in:
-            The input trial vectors.
+            The input vector, with the four columns.
 
         :return:
-            A tuple of distributed trial vectors after preconditioning.
+            The preconditioned vector, with the four columns.
         """
 
         pa = precond.data[:, 0]
@@ -190,9 +214,9 @@ class ComplexResponseSolverBase(LinearSolver):
         Applies preconditioner to distributed trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by (operator component, frequency).
         :param precond:
-            The preconditioner.
+            The preconditioners, keyed by frequency.
 
         :return:
             The preconditioned gerade and ungerade trial vectors.
@@ -231,10 +255,14 @@ class ComplexResponseSolverBase(LinearSolver):
         Gets a full solution vector from the distributed solution.
 
         :param solution:
-            The distributed solution as a tuple.
+            The distributed solution, with real gerade, real ungerade,
+            imaginary ungerade and imaginary gerade columns.
+        :param root:
+            The rank that receives the vector.
 
         :return:
-            The full solution vector.
+            The full complex solution vector on root, None on the other
+            ranks.
         """
 
         x_realger = solution.get_full_vector(0, root=root)
@@ -356,10 +384,10 @@ class ComplexResponseSolverBase(LinearSolver):
         :param rsp_results:
             The dictionary containing response results.
         :param x_unit:
-            The unit of x-axis.
+            The unit of x-axis ('au', 'ev' or 'nm').
 
         :return:
-            A dictionary containing the spectrum.
+            A dictionary containing the spectrum, None for no property.
         """
 
         if self.property == 'absorption':
@@ -376,6 +404,14 @@ class ComplexResponseSolverBase(LinearSolver):
     def _get_absorption_spectrum(self, rsp_results, x_unit):
         """
         Gets absorption spectrum.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param x_unit:
+            The unit of x-axis ('au', 'ev' or 'nm').
+
+        :return:
+            A dictionary containing the spectrum.
         """
 
         assert_msg_critical(
@@ -425,6 +461,14 @@ class ComplexResponseSolverBase(LinearSolver):
     def _get_ecd_spectrum(self, rsp_results, x_unit):
         """
         Gets circular dichroism spectrum.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param x_unit:
+            The unit of x-axis ('au', 'ev' or 'nm').
+
+        :return:
+            A dictionary containing the spectrum.
         """
 
         assert_msg_critical(
@@ -479,7 +523,7 @@ class ComplexResponseSolverBase(LinearSolver):
         :param rsp_results:
             The dictionary containing response results.
         :param x_unit:
-            The unit of x-axis.
+            The unit of x-axis ('au', 'ev' or 'nm').
 
         :return:
             A dictionary containing the optical rotatory dispersion spectrum.
@@ -504,7 +548,7 @@ class ComplexResponseSolverBase(LinearSolver):
 
         assert_msg_critical(
             'molecular_mass_amu' in rsp_results,
-            f'{type(self).__name__}.plot: Cannot find molecular_mass_amu in rsp_results')
+            f'{type(self).__name__}.get_spectrum: Cannot find molecular_mass_amu in rsp_results')
         molecular_mass_amu = rsp_results['molecular_mass_amu']
 
         spectrum['y_label'] = r'Optical rotatory dispersion [10$^3$ deg dm$^{-1}$ (g cm$^{-3}$)$^{-1}$]'
@@ -546,7 +590,14 @@ class ComplexResponseSolverBase(LinearSolver):
 
     def plot(self, cpp_results, x_unit='nm', plot_scatter=True):
         """
-        Plot absorption or ECD spectrum from the CPP calculation.
+        Plots the absorption, ECD or ORD spectrum from the CPP calculation.
+
+        :param cpp_results:
+            The dictionary containing response results.
+        :param x_unit:
+            The unit of x-axis ('au', 'ev' or 'nm').
+        :param plot_scatter:
+            The flag for marking the computed frequencies.
         """
 
         assert_msg_critical(
@@ -573,7 +624,7 @@ class ComplexResponseSolverBase(LinearSolver):
         if self.property == 'absorption':
             assert_msg_critical(
                 '[a.u.]' in cpp_spec['y_label'],
-                f'{type(self).__name__}.plot: In valid unit in y_label')
+                f'{type(self).__name__}.plot: Invalid unit in y_label')
             na = avogadro_constant()
             a_0 = bohr_in_angstrom() * 1.0e-10
             sigma_to_epsilon = a_0**2 * 10**4 * na / (np.log(10) * 10**3)
@@ -627,6 +678,11 @@ class ComplexResponseSolverBase(LinearSolver):
     def _print_results(self, rsp_results, ostream=None):
         """
         Prints response results to output stream.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param ostream:
+            The output stream, None for the solver's.
         """
 
         if self.print_level > 1:
@@ -642,6 +698,11 @@ class ComplexResponseSolverBase(LinearSolver):
     def _print_response_functions(self, rsp_results, ostream=None):
         """
         Prints response functions to output stream.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param ostream:
+            The output stream, None for the solver's.
         """
 
         if ostream is None:
@@ -694,6 +755,11 @@ class ComplexResponseSolverBase(LinearSolver):
     def _print_absorption_results(self, rsp_results, ostream=None):
         """
         Prints absorption results to output stream.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param ostream:
+            The output stream, None for the solver's.
         """
 
         if ostream is None:
@@ -724,11 +790,11 @@ class ComplexResponseSolverBase(LinearSolver):
 
         assert_msg_critical(
             '[a.u.]' in spectrum['x_label'],
-            f'{type(self).__name__}._print_absorption_results: In valid unit in x_label'
+            f'{type(self).__name__}._print_absorption_results: Invalid unit in x_label'
         )
         assert_msg_critical(
             '[a.u.]' in spectrum['y_label'],
-            f'{type(self).__name__}._print_absorption_results: In valid unit in y_label'
+            f'{type(self).__name__}._print_absorption_results: Invalid unit in y_label'
         )
 
         title = '{:<20s}{:<20s}{:>15s}'.format('Frequency[a.u.]',
@@ -748,6 +814,11 @@ class ComplexResponseSolverBase(LinearSolver):
     def _print_ecd_results(self, rsp_results, ostream=None):
         """
         Prints ECD results to output stream.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param ostream:
+            The output stream, None for the solver's.
         """
 
         if ostream is None:
@@ -778,11 +849,11 @@ class ComplexResponseSolverBase(LinearSolver):
 
         assert_msg_critical(
             '[a.u.]' in spectrum['x_label'],
-            f'{type(self).__name__}._print_ecd_results: In valid unit in x_label'
+            f'{type(self).__name__}._print_ecd_results: Invalid unit in x_label'
         )
         assert_msg_critical(
             r'[L mol$^{-1}$ cm$^{-1}$]' in spectrum['y_label'],
-            f'{type(self).__name__}._print_ecd_results: In valid unit in y_label'
+            f'{type(self).__name__}._print_ecd_results: Invalid unit in y_label'
         )
 
         title = '{:<20s}{:<20s}{:>28s}'.format('Frequency[a.u.]',
@@ -802,6 +873,11 @@ class ComplexResponseSolverBase(LinearSolver):
     def _print_ord_results(self, rsp_results, ostream=None):
         """
         Prints ORD results to output stream.
+
+        :param rsp_results:
+            The dictionary containing response results.
+        :param ostream:
+            The output stream, None for the solver's.
         """
 
         if ostream is None:
@@ -826,11 +902,11 @@ class ComplexResponseSolverBase(LinearSolver):
 
         assert_msg_critical(
             '[a.u.]' in spectrum['x_label'],
-            f'{type(self).__name__}._print_ord_results: In valid unit in x_label'
+            f'{type(self).__name__}._print_ord_results: Invalid unit in x_label'
         )
         assert_msg_critical(
             r'[10$^3$ deg dm$^{-1}$ (g cm$^{-3}$)$^{-1}$]' in spectrum['y_label'],
-            f'{type(self).__name__}._print_ord_results: In valid unit in y_label'
+            f'{type(self).__name__}._print_ord_results: Invalid unit in y_label'
         )
 
         title = '{:<20s}{:<20s}{:>28s}'.format('Frequency[a.u.]',
@@ -849,7 +925,13 @@ class ComplexResponseSolverBase(LinearSolver):
 
     def write_cpp_rsp_results_to_hdf5(self, fname, rsp_results):
         """
-        Writes the results of a linear response calculation to HDF5 file.
+        Writes the results of a linear response calculation, with the
+        spectrum of the property, to HDF5 file.
+
+        :param fname:
+            The name of the HDF5 file.
+        :param rsp_results:
+            The dictionary containing response results.
         """
 
         h5_rsp_results = dict(rsp_results)
@@ -863,7 +945,7 @@ class ComplexResponseSolverBase(LinearSolver):
                 assert_msg_critical(
                     '[a.u.]' in spectrum['y_label'],
                     f'{type(self).__name__}.write_cpp_rsp_results_to_hdf5: '
-                    + 'In valid unit in y_label')
+                    + 'Invalid unit in y_label')
                 h5_rsp_results['sigma'] = y_data
             elif self.property == 'ecd':
                 h5_rsp_results['delta-epsilon'] = y_data

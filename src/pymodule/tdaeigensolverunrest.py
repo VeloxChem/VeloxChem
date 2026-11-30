@@ -55,8 +55,8 @@ from .resultsio import (write_rsp_results_to_hdf5,
 
 class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
     """
-    Implements TDA excited states computation schheme for Hartree-Fock/Kohn-Sham
-    level of theory.
+    Implements TDA excited states computation scheme for an unrestricted
+    Hartree-Fock/Kohn-Sham reference.
 
     # vlxtag: UHF, Absorption, ECD, CIS
     # vlxtag: UKS, Absorption, ECD, TDA
@@ -66,24 +66,12 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
     :param ostream:
         The output stream.
 
-    Instance variables
-        - nstates: The number of excited states to be determined.
-        - core_excitation: The flag for computing core-excited states.
-        - num_core_orbitals: The number of core-orbitals involved in
-          the core-excited states.
-        - solver: The eigenvalues solver.
-        - nto: The flag for natural transition orbital analysis.
-        - nto_pairs: The number of NTO pairs in NTO analysis.
-        - detach_attach: The flag for detachment/attachment density analysis.
-        - cube_origin: The origin of cubic grid points.
-        - cube_stepsize: The step size of cubic grid points in X, Y and Z
-          directions.
-        - cube_points: The number of cubic grid points in X, Y and Z directions.
+    Instance variables are those of TdaEigenSolverBase.
     """
 
     def __init__(self, comm=None, ostream=None):
         """
-        Initializes TDA excited states computation drived to default setup.
+        Initializes TDA excited states computation driver to default setup.
         """
 
         super().__init__(comm, ostream)
@@ -100,8 +88,10 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-            A dictionary containing eigenvalues, eigenvectors, transition
-            dipole moments, oscillator strengths and rotatory strengths.
+            On the master rank, a dictionary containing eigenvalues,
+            eigenvectors, transition dipole moments, oscillator strengths and
+            rotatory strengths; on the other ranks, the eigenvalues and
+            eigenvectors as None. An empty dictionary if not converged.
         """
 
         if self.lindep_thresh is None:
@@ -690,7 +680,7 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
     def _gen_trial_vectors(self, molecule, orb_ene, nocc, n_excl_states=0):
         """
         Generates set of TDA trial vectors for given number of excited states
-        by selecting primitive excitations wirh lowest approximate energies
+        by selecting primitive excitations with lowest approximate energies
         E_ai = e_a-e_i.
 
         :param molecule:
@@ -704,7 +694,8 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
             for a restarting calculation that requests more states.
 
         :return:
-            tuple (approximate diagonal of symmetric A, set of trial vectors).
+            The approximate diagonal of A and the trial vectors as columns on
+            the master rank; None and None on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -784,21 +775,16 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
             The AO basis set.
 
         :return:
-            A pair of factor sets, one for each spin, or None away from the master
-            rank or where the resolution of the identity will not use them.
-
-        .. note::
-            The left factor of a spin is that spin's occupied orbitals, so the two
-            spins carry a set each and share nothing. Each density has one term, as
-            in the restricted Tamm-Dancoff case: it is C(occupied) times the right
-            factor transposed.
+            A pair of factor sets, one for each spin, or None away from the
+            master rank or without RI-JK. The left factor of a spin is that
+            spin's occupied orbitals; each density is C(occ) rights[k]^T, as in
+            the restricted case.
         """
 
         if self.rank != mpi_master():
             return None
 
-        # NOTE: the dense path does not take the factors, so they are formed only
-        # where the resolution of the identity will contract them.
+        # only RI-JK takes the factors
         if not self._uses_ri_jk():
             return None
 
@@ -842,10 +828,11 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
         :param basis:
             The AO basis set.
         :param spin:
-            The spin.
+            The spin ('alpha' or 'beta').
 
         :return:
-            The transition density matrix.
+            The transition densities of that spin in the AO basis on the
+            master rank, None on the other ranks.
         """
 
         # form transition densities
@@ -877,7 +864,8 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
         Computes the sigma vectors.
 
         :param fock:
-            The Fock matrix.
+            The alpha and beta Fock matrices of the trial vectors,
+            alternating.
         :param scf_results:
             The dictionary of results from converged SCF wavefunction.
         :param molecule:
@@ -961,14 +949,14 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
         :param eigvals:
             The eigenvalues.
         :param eigvecs:
-            The CI vectors.
+            The CI vectors of one spin.
         :param mo_occ:
-            The occupied MO coefficients.
+            The occupied MO coefficients of that spin.
         :param mo_vir:
-            The virtual MO coefficients.
+            The virtual MO coefficients of that spin.
 
         :return:
-            The transition dipole moments.
+            The contribution of that spin to the transition dipole moments.
         """
 
         transition_dipoles = {
@@ -981,7 +969,7 @@ class TdaUnrestrictedEigenSolver(TdaEigenSolverBase):
             exc_vec = eigvecs[:, s].reshape(mo_occ.shape[1],
                                             mo_vir.shape[1]).copy()
 
-            # for unrestricted
+            # one spin: no factor sqrt(2), unlike the restricted solver
             trans_dens = np.linalg.multi_dot([mo_occ, exc_vec, mo_vir.T])
 
             transition_dipoles['electric'][s, :] = np.array([
