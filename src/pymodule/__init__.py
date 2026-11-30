@@ -164,6 +164,8 @@ from .threepatransitiondriver import ThreePATransitionDriver
 from .tpafulldriver import TpaFullDriver
 from .tpareddriver import TpaReducedDriver
 from .tpareddriver import TpaReducedDriver as TpaDriver
+from .thgdriver import ThgDriver
+from .thgreddriver import ThgReducedDriver
 from .espchargesdriver import EspChargesDriver
 from .respchargesdriver import RespChargesDriver
 from .rspproperty import ResponseProperty
