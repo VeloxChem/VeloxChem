@@ -49,6 +49,7 @@ from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
                            solvation_model_sanity_check, gostshyp_sanity_check,
                            environment_compatibility_sanity_check)
 from .errorhandler import assert_msg_critical
+from .mathutils import safe_solve
 from .checkpoint import check_rsp_hdf5, write_rsp_hdf5
 from .inputparser import parse_seq_fixed
 from .resultsio import (clear_group_in_hdf5, write_rsp_full_solution_to_hdf5,
@@ -466,7 +467,7 @@ class ComplexResponseTdaSolver(LinearSolver):
 
         # generate initial guess from scratch
         else:
-            bger = self.setup_trials(dist_rhs, precond)
+            bger = self._setup_trials_full_size(dist_rhs, precond)
 
             profiler.set_timing_key('Preparation')
 
@@ -557,7 +558,7 @@ class ComplexResponseTdaSolver(LinearSolver):
 
                         # solving matrix equation
 
-                        c = np.linalg.solve(mat, g)
+                        c = safe_solve(mat, g)
 
                     else:
                         c = None
@@ -643,7 +644,7 @@ class ComplexResponseTdaSolver(LinearSolver):
             if self.rank == mpi_master():
 
                 self.ostream.print_info(
-                    '{:d} gerade trial vectors in reduced space'.format(n_ger))
+                    '{:d} trial vectors in reduced space'.format(n_ger))
                 self.ostream.print_blank()
 
                 if self.print_level > 1:
@@ -678,8 +679,8 @@ class ComplexResponseTdaSolver(LinearSolver):
 
             # spawning new trial vectors from residuals
 
-            new_trials_ger = self.setup_trials(residuals, precond,
-                                               self._dist_bger)
+            new_trials_ger = self._setup_trials_full_size(
+                residuals, precond, self._dist_bger)
 
             residuals.clear()
 
@@ -1316,9 +1317,15 @@ class ComplexResponseTdaSolver(LinearSolver):
 
         plt.show()
 
-    def setup_trials(self, vectors, precond, dist_b=None, renormalize=True):
+    def _setup_trials_full_size(self,
+                                vectors,
+                                precond,
+                                dist_b=None,
+                                renormalize=True):
         """
-        Computes orthonormalized trial vectors.
+        Computes orthonormalized trial vectors. The full-size counterpart of
+        LinearSolver._setup_trials, for one subspace without a
+        gerade/ungerade split.
 
         :param vectors:
             The vectors, keyed by (operator component, frequency).
@@ -1333,6 +1340,20 @@ class ComplexResponseTdaSolver(LinearSolver):
             The orthonormalized trial vectors.
         """
         dist_new_b = self._precond_trials(vectors, precond)
+
+        if self.rank == mpi_master():
+            no_trials = (dist_new_b.data.size == 0)
+            # At the initial guess (no reduced space yet) the vectors are the
+            # right-hand sides, and an empty set means that all of them were
+            # below norm_thresh after preconditioning.
+            if no_trials and dist_b is None:
+                self.ostream.print_warning(
+                    'All right-hand sides are zero; the response functions '
+                    'vanish.')
+                self.ostream.flush()
+            assert_msg_critical(
+                not no_trials,
+                f'{type(self).__name__}: trial vectors are empty')
 
         if dist_new_b.data.size == 0:
             dist_new_b.data = np.zeros((dist_new_b.shape(0), 0))
@@ -1356,9 +1377,16 @@ class ComplexResponseTdaSolver(LinearSolver):
 
                 dist_new_b = self._normalize_full_size(dist_new_b)
 
+        # The preconditioned vectors can all be removed above when what is
+        # left of them after the projection is too small, for example when the
+        # residuals lie inside the reduced space. The iteration could not make
+        # progress without new vectors.
         if self.rank == mpi_master():
-            assert_msg_critical(dist_new_b.data.size > 0,
-                                'ComplexResponseTdaSolver: trial vectors are empty')
+            assert_msg_critical(
+                dist_new_b.data.size > 0,
+                f'{type(self).__name__}: No new trial vectors can be added to '
+                'the reduced space. The remaining equations cannot be '
+                'converged.')
 
         return dist_new_b
 
@@ -1607,7 +1635,7 @@ class ComplexResponseTdaSolver(LinearSolver):
             return
 
         if self.checkpoint_file is None and self.filename is not None:
-            self.checkpoint_file = f'{self.filename}.rsp.h5'
+            self.checkpoint_file = f'{self.filename}_rsp.h5'
 
         t0 = tm.time()
 
