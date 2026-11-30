@@ -130,25 +130,23 @@ class TpaReducedDriver(TpaDriverBase):
 
         :return:
             The one-time and two-time transformed compounded densities, as
-            distributed arrays, and None for the three-time ones. The RI-JK
-            factors of the two-time ones are kept in _ri_jk_factors for
-            get_fock_dict.
+            distributed arrays, None for the three-time ones, and the RI-JK
+            factors of the two-time ones (None where they are not used, or
+            away from the master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # The factors of the sigma densities, collected beside them and
-        # carried on the driver rather than returned: what this returns is three
-        # densities and the base class unpacks exactly that.
+        # The factors of the sigma densities, collected beside them.
         #
         # A sigma density is block diagonal in the orbitals, the occupied block
         # carrying the occupied orbitals on both sides and the virtual block the
         # virtual ones, which is the shape the driver takes as four factors.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w in wi:
 
@@ -189,14 +187,14 @@ class TpaReducedDriver(TpaDriverBase):
                 # part of each sigma density is sent to the Fock build below, so
                 # only the real part of each block is taken and the count of the
                 # factors is the count of the densities.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     mo_occ = mo[:, :nocc]
                     mo_vir = mo[:, nocc:]
                     for sigma in (D_sig_xx, D_sig_yy, D_sig_zz, D_sig_xy,
                                   D_sig_xz, D_sig_yz):
-                        self._ri_jk_factors[1].append(
+                        ri_jk_factors[1].append(
                             np.matmul(mo_occ, np.real(sigma[:nocc, :nocc]).T))
-                        self._ri_jk_factors[3].append(
+                        ri_jk_factors[3].append(
                             np.matmul(mo_vir, np.real(sigma[nocc:, nocc:]).T))
 
                 # density transformation from MO to AO basis
@@ -253,11 +251,12 @@ class TpaReducedDriver(TpaDriverBase):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2, None
+        return (distributed_density_1, distributed_density_2, None,
+                ri_jk_factors)
 
     def get_fock_dict(self, wi, density_list1, density_list2, density_list3,
                       F0_a, mo, molecule, ao_basis, eri_dict, dft_dict,
-                      profiler):
+                      ri_jk_factors, profiler):
         """
         Computes the compounded Fock matrices F^{σ} used for the reduced
         isotropic cubic response function
@@ -282,6 +281,8 @@ class TpaReducedDriver(TpaDriverBase):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
         :param profiler:
             The profiler.
 
@@ -331,13 +332,13 @@ class TpaReducedDriver(TpaDriverBase):
                                                  eri_dict, dft_dict,
                                                  density_list1, density_list2,
                                                  None, 'redtpa_i', profiler,
-                                                 self._ri_jk_factors)
+                                                 ri_jk_factors)
             else:
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis, 'real',
                                                  eri_dict, None, None,
                                                  density_list2, None,
                                                  'redtpa_i', profiler,
-                                                 self._ri_jk_factors)
+                                                 ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -575,8 +576,8 @@ class TpaReducedDriver(TpaDriverBase):
 
         :return:
             The one-time and two-time transformed compounded densities, as
-            distributed arrays. The RI-JK factors of the two-time ones are
-            kept in _ri_jk_factors for get_fock_dict_II.
+            distributed arrays, and the RI-JK factors of the two-time ones
+            (None where they are not used, or away from the master rank).
         """
 
         distributed_density_1 = None
@@ -584,12 +585,11 @@ class TpaReducedDriver(TpaDriverBase):
 
         # The factors of the densities of the second pass, which are block
         # diagonal in the orbitals as the sigma densities of the first pass are,
-        # and are taken the same way. The first pass has had its Fock matrices
-        # built by the time this runs, so the two passes share the attribute.
-        self._ri_jk_factors = None
+        # and are taken the same way.
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w in wi:
 
@@ -674,16 +674,16 @@ class TpaReducedDriver(TpaDriverBase):
                 # part of each of the three densities, six columns for three
                 # matrices, so both parts of each block are taken and in that
                 # order: the factors line up with the densities one for one.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     mo_occ = mo[:, :nocc]
                     mo_vir = mo[:, nocc:]
                     for dmat in (Dx, Dy, Dz):
                         block_oo = dmat[:nocc, :nocc]
                         block_vv = dmat[nocc:, nocc:]
                         for part in (np.real, np.imag):
-                            self._ri_jk_factors[1].append(
+                            ri_jk_factors[1].append(
                                 np.matmul(mo_occ, part(block_oo).T))
-                            self._ri_jk_factors[3].append(
+                            ri_jk_factors[3].append(
                                 np.matmul(mo_vir, part(block_vv).T))
 
                 # density transformation from MO to AO basis
@@ -740,10 +740,11 @@ class TpaReducedDriver(TpaDriverBase):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_fock_dict_II(self, wi, density_list1, density_list2, mo, molecule,
-                         ao_basis, eri_dict, dft_dict, profiler):
+                         ao_basis, eri_dict, dft_dict, ri_jk_factors,
+                         profiler):
         """
         Computes the compounded second-order Fock matrices used for the
         isotropic cubic response function
@@ -764,6 +765,8 @@ class TpaReducedDriver(TpaDriverBase):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
         :param profiler:
             The profiler.
 
@@ -811,13 +814,13 @@ class TpaReducedDriver(TpaDriverBase):
                                                  dft_dict, density_list1,
                                                  density_list2, None,
                                                  'redtpa_ii', profiler,
-                                                 self._ri_jk_factors)
+                                                 ri_jk_factors)
             else:
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real_and_imag', eri_dict,
                                                  None, None, density_list2,
                                                  None, 'redtpa_ii', profiler,
-                                                 self._ri_jk_factors)
+                                                 ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 

@@ -369,8 +369,9 @@ class TpaDriverBase(NonlinearSolver):
         nocc = molecule.number_of_alpha_occupied_orbitals(ao_basis)
 
         # computing all compounded first-order densities
-        density_list1, density_list2, density_list3 = self.get_densities(
-            self.frequencies, Nx, mo, nocc, norb)
+        (density_list1, density_list2, density_list3,
+         ri_jk_factors) = self.get_densities(self.frequencies, Nx, mo, nocc,
+                                             norb)
 
         profiler.check_memory_usage('1st densities')
 
@@ -385,7 +386,11 @@ class TpaDriverBase(NonlinearSolver):
         fock_dict = self.get_fock_dict(self.frequencies, density_list1, density_list2,
                                        density_list3, F0, mo, molecule,
                                        ao_basis, eri_dict, dft_dict,
-                                       fock_profiler)
+                                       ri_jk_factors, fock_profiler)
+
+        # The first-pass factors are not used again; let go of them before
+        # the second complex response solve (get_Nxy).
+        del ri_jk_factors
 
         fock_profiler.end(self.ostream)
 
@@ -406,8 +411,9 @@ class TpaDriverBase(NonlinearSolver):
 
         # computing all second-order compounded densities based on the
         # second-order response vectors
-        density_list_two1, density_list_two2 = self.get_densities_II(
-            self.frequencies, Nx, Nxy_dict, mo, nocc, norb)
+        (density_list_two1, density_list_two2,
+         ri_jk_factors_two) = self.get_densities_II(self.frequencies, Nx,
+                                                    Nxy_dict, mo, nocc, norb)
 
         profiler.check_memory_usage('2nd densities')
 
@@ -423,6 +429,7 @@ class TpaDriverBase(NonlinearSolver):
         fock_dict_two = self.get_fock_dict_II(self.frequencies, density_list_two1,
                                               density_list_two2, mo, molecule,
                                               ao_basis, eri_dict, dft_dict,
+                                              ri_jk_factors_two,
                                               fock_profiler_two)
 
         fock_profiler_two.end(self.ostream)
@@ -523,14 +530,15 @@ class TpaDriverBase(NonlinearSolver):
 
         :return:
             The one-, two- and three-time transformed compounded densities,
-            as distributed arrays (compute_tpa_components unpacks three).
+            as distributed arrays, and the RI-JK factors for get_fock_dict
+            (None where they are not used, or away from the master rank).
         """
 
         return None
 
     def get_fock_dict(self, wi, density_list1, density_list2, density_list3,
                       F0_a, mo, molecule, ao_basis, eri_dict, dft_dict,
-                      profiler):
+                      ri_jk_factors, profiler):
         """
         Computes the compounded Fock matrices F^{σ},F^{λ+τ},F^{σλτ} used for the
         isotropic cubic response function
@@ -555,6 +563,8 @@ class TpaDriverBase(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
         :param profiler:
             The profiler.
 
@@ -645,13 +655,15 @@ class TpaDriverBase(NonlinearSolver):
 
         :return:
             The one-time and two-time transformed compounded densities, as
-            distributed arrays (compute_tpa_components unpacks two).
+            distributed arrays, and the RI-JK factors for get_fock_dict_II
+            (None where they are not used, or away from the master rank).
         """
 
         return None
 
     def get_fock_dict_II(self, wi, density_list1, density_list2, mo, molecule,
-                         ao_basis, eri_dict, dft_dict, profiler):
+                         ao_basis, eri_dict, dft_dict, ri_jk_factors,
+                         profiler):
         """
         Computes the compounded second-order Fock matrices used for the
         isotropic cubic response function
@@ -672,6 +684,8 @@ class TpaDriverBase(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
         :param profiler:
             The profiler.
 
