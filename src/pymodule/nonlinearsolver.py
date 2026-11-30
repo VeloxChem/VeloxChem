@@ -73,9 +73,13 @@ from .batchsize import get_number_of_batches
 _RI_BATCH_MATRICES = 3
 _RI_BATCH_MATRICES_CUBIC_DFT = 4
 
-# The modes of _comp_two_el_int whose Fock matrices are three-time
-# transformed; the other modes are two-time transformed.
+# The modes of _comp_two_el_int: those whose Fock matrices are three-time
+# transformed (cubic) and those whose Fock matrices are two-time transformed
+# (quadratic). A mode is valid when it is in one of the two; with a functional
+# it also needs its group sizes in NonlinearSolver._get_dft_group_sizes.
 _CUBIC_MODES = ('crf', 'tpa', '3pa', 'thg', 'thgred')
+_QUADRATIC_MODES = ('crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf', 'shg',
+                    'shg_red', 'tpa_quad', '3pa_ii', 'thg_ii', 'thgred_ii')
 
 
 def _factor_sizes(dens_factors):
@@ -1124,19 +1128,12 @@ class NonlinearSolver:
 
         # sanity check
 
-        mode_is_valid = mode.lower() in [
-            'crf', 'tpa', 'crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf',
-            'shg', 'shg_red', 'tpa_quad', '3pa', '3pa_ii', 'thg', 'thg_ii', 'thgred', 'thgred_ii'
-        ]
-        assert_msg_critical(mode_is_valid,
+        mode_is_cubic = mode.lower() in _CUBIC_MODES
+        mode_is_quadratic = mode.lower() in _QUADRATIC_MODES
+
+        assert_msg_critical(mode_is_cubic or mode_is_quadratic,
                             f'{type(self).__name__}: Invalid mode ' +
                             mode.lower())
-
-        mode_is_cubic = mode.lower() in _CUBIC_MODES
-        mode_is_quadratic = mode.lower() in [
-            'crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf', 'shg',
-            'shg_red', 'tpa_quad', '3pa_ii', 'thg_ii', 'thgred_ii'
-        ]
 
         # determine number of batches
 
