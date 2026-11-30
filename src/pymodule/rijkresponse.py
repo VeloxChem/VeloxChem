@@ -496,13 +496,15 @@ def _note_peak(solver, nao, nvec, nterms, ncalls, nspins, ndens):
         getattr(solver, '_ri_jk_predicted_peak', 0), peak)
 
 
-def _spin_factors(dens_factors, spin):
+def _spin_factors(solver, dens_factors, spin):
     """The left factor and the one or two right factors of one spin.
 
     Two shapes are taken, as in the restricted case: a trial vector of the
     Tamm-Dancoff approximation carries one right factor, and one of linear response
     carries two, the second standing to the left of the shared factor transposed.
 
+    :param solver:
+        The solver, named in the error message.
     :param dens_factors:
         The factors of one spin, as (left, rights) or
         (left, rights, transposed_rights).
@@ -520,8 +522,8 @@ def _spin_factors(dens_factors, spin):
         left, rights, transposed_rights = dens_factors
     else:
         assert_msg_critical(
-            False, 'rijkresponse: the factors of the ' + spin + ' spin are of a ' +
-            'shape an unrestricted build does not take')
+            False, f'{type(solver).__name__}: the factors of the {spin} spin ' +
+            'are of a shape an unrestricted build does not take')
 
     return left, rights, transposed_rights
 
@@ -569,12 +571,13 @@ def ri_jk_fock_matrices_unrestricted(solver,
     bq = solver._ri_jk_drv.get_bq_vectors()
     aux = solver._ri_jk_aux_basis
 
-    left_a, rights_a, transposed_a = _spin_factors(dens_factors_alpha, 'alpha')
-    left_b, rights_b, transposed_b = _spin_factors(dens_factors_beta, 'beta')
+    left_a, rights_a, transposed_a = _spin_factors(solver, dens_factors_alpha, 'alpha')
+    left_b, rights_b, transposed_b = _spin_factors(solver, dens_factors_beta, 'beta')
 
     assert_msg_critical(
         len(rights_a) == len(rights_b),
-        'rijkresponse: the two spins do not carry the same number of densities')
+        f'{type(solver).__name__}: the two spins do not carry the same ' +
+        'number of densities')
 
     if not rights_a:
         return []

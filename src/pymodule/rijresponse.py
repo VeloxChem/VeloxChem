@@ -217,7 +217,8 @@ def _max_densities(solver, nao, nspins):
         One for a restricted reference, two for an unrestricted one.
 
     :return:
-        The number of densities, at least one, the same on every rank.
+        The number of densities, at least one, the same on every rank, or
+        None where the solver holds no RI-J driver and nothing is cut.
     """
 
     if solver._ri_j_memory is None:
