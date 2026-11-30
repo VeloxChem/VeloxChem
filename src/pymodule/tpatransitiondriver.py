@@ -183,7 +183,7 @@ class TpaTransitionDriver(NonlinearSolver):
         # The transition moments are residues of the undamped response.
         assert_msg_critical(
             self.damping == 0.0,
-            'TpaTransitionDriver: damping should be zero')
+            f'{type(self).__name__}: damping should be zero')
 
         # check molecule
         molecule_sanity_check(molecule, 'restricted', type(self).__name__)
@@ -690,7 +690,7 @@ class TpaTransitionDriver(NonlinearSolver):
                 imag_norm = np.linalg.norm(m.imag)
                 assert_msg_critical(
                     imag_norm <= abs_tol + rel_tol * real_norm,
-                    'TpaTransitionDriver: unexpected imaginary part in '
+                    f'{type(self).__name__}: unexpected imaginary part in '
                     f'TPA transition tensor for excited state {w_ind} '
                     f'(||Im||_F = {imag_norm:.3e}, '
                     f'||Re||_F = {real_norm:.3e}, '
@@ -1094,7 +1094,7 @@ class TpaTransitionDriver(NonlinearSolver):
         else:
             assert_msg_critical(
                 isinstance(max_states, int) and max_states > 0,
-                'TpaTransitionDriver.print_results: max_states should be a positive integer.'
+                f'{type(self).__name__}.print_results: max_states should be a positive integer.'
             )
             states_to_print = min(num_states, max_states)
 
@@ -1178,7 +1178,7 @@ class TpaTransitionDriver(NonlinearSolver):
         section = section.lower()
         assert_msg_critical(
             section in ['summary', 'moments', 'all'],
-            'TpaTransitionDriver.print_results: Invalid section label.')
+            f'{type(self).__name__}.print_results: Invalid section label.')
 
         if section == 'all':
             self.ostream.print_blank()
@@ -1232,11 +1232,11 @@ class TpaTransitionDriver(NonlinearSolver):
 
         assert_msg_critical(
             x_unit.lower() in ['au', 'ev', 'nm'],
-            'TpaTransitionDriver.plot_spectrum: x_unit should be au, ev or nm')
+            f'{type(self).__name__}.plot_spectrum: x_unit should be au, ev or nm')
 
         assert_msg_critical(
             broadening_unit.lower() in ['au', 'ev'],
-            'TpaTransitionDriver.plot_spectrum: broadening parameter should be au or ev'
+            f'{type(self).__name__}.plot_spectrum: broadening parameter should be au or ev'
         )
 
         if x_data is None:
@@ -1302,7 +1302,7 @@ class TpaTransitionDriver(NonlinearSolver):
 
         assert_msg_critical(
             x_unit.lower() in ['au', 'ev', 'nm'],
-            'TpaTransitionDriver.get_spectrum: x_data should be au, ev or nm')
+            'TpaTransitionDriver.get_spectrum: x_unit should be au, ev or nm')
 
         assert_msg_critical(
             b_unit.lower() in ['au', 'ev'],

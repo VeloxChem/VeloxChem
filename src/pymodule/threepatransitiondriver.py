@@ -183,7 +183,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         # The transition moments are residues of the undamped response.
         assert_msg_critical(
             self.damping == 0.0,
-            'ThreePATransitionDriver: damping should be zero')
+            f'{type(self).__name__}: damping should be zero')
 
         # check molecule
         molecule_sanity_check(molecule, 'restricted', type(self).__name__)
@@ -601,7 +601,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 imag_norm = np.linalg.norm(T_tensors_np[w_ind].imag)
                 assert_msg_critical(
                     imag_norm <= abs_tol + rel_tol * real_norm,
-                    'ThreePATransitionDriver: unexpected imaginary part in '
+                    f'{type(self).__name__}: unexpected imaginary part in '
                     f'3PA transition tensor for excited state {w_ind} '
                     f'(||Im||_F = {imag_norm:.3e}, '
                     f'||Re||_F = {real_norm:.3e}, '
@@ -1957,7 +1957,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         else:
             assert_msg_critical(
                 isinstance(max_states, int) and max_states > 0,
-                'ThreePATransitionDriver.print_results: max_states should be a positive integer.'
+                f'{type(self).__name__}.print_results: max_states should be a positive integer.'
             )
             states_to_print = min(num_states, max_states)
 
@@ -2045,7 +2045,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         section = section.lower()
         assert_msg_critical(
             section in ['summary', 'moments', 'all'],
-            'ThreePATransitionDriver.print_results: Invalid section label.')
+            f'{type(self).__name__}.print_results: Invalid section label.')
 
         if section == 'all':
             self.ostream.print_blank()
@@ -2103,10 +2103,10 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         assert_msg_critical(
             x_unit.lower() in ['au', 'ev', 'nm'],
-            'ThreePATransitionDriver.plot_spectrum: x_unit should be au, ev, or nm')
+            f'{type(self).__name__}.plot_spectrum: x_unit should be au, ev, or nm')
         assert_msg_critical(
             broadening_unit.lower() in ['au', 'ev'],
-            'ThreePATransitionDriver.plot_spectrum: broadening_unit should be au or ev')
+            f'{type(self).__name__}.plot_spectrum: broadening_unit should be au or ev')
 
         if x_data is None:
             energies = np.asarray(rsp_results['photon_energies'], dtype=float)
