@@ -505,21 +505,28 @@ class TestFikaSwitching:
         assert np.max(np.abs(direct.dipoles - multipole.dipoles)) < 1.0e-7
 
     @staticmethod
-    def _element_pair_system(r_cn):
+    def _element_pair_system(r_cn, compact=False):
         """
         Single-atom residues of different elements: polarizable N at the
-        origin, C at r_cn (bohr) on x, two far polarizable O and C, a charge
-        on N 3.2 bohr from the C site (a C-N field pair) and two far O
-        charges. The far atoms spread the sites over 20 bohr, so the root
-        cube edge exceeds twice the largest r_off used here (2.2 A, 4.16
-        bohr): the FMM switches the pairs in its near field (see
-        FmmDipoleInteraction).
+        origin, C at r_cn (bohr) on x, two more polarizable O and C, a
+        charge on N 3.2 bohr from the C site (a C-N field pair) and two O
+        charges. By default the O and C sites lie at x = +-10 bohr and the
+        O charges at z = +-8 bohr: the sites span 20 bohr, so the root cube
+        edge exceeds twice the largest r_off used here (2.2 A, 4.16 bohr)
+        and the FMM switches the pairs in its near field (see
+        FmmDipoleInteraction). With `compact` the atoms span at most 6 bohr
+        in each direction, below twice that r_off (8.3 bohr): the FMM field
+        falls back to the direct switched sum and the FMM coupling to the
+        S - 1 corrections.
         """
 
+        far = 3.0 if compact else 10.0
+        zq = 3.0 if compact else 8.0
         sites = [(7, 2.0, [0.0, 0.0, 0.0]), (6, 3.0, [r_cn, 0.0, 0.0]),
-                 (8, 1.0, [10.0, 0.0, 0.0]), (6, 1.0, [-10.0, 0.0, 0.0])]
-        charges = [(7, 0.4, [r_cn, 3.2, 0.0]), (8, -0.5, [0.0, 0.0, 8.0]),
-                   (8, 0.5, [0.0, 0.0, -8.0])]
+                 (8, 1.0, [0.0, far, 0.0] if compact else [far, 0.0, 0.0]),
+                 (6, 1.0, [0.0, -far, 0.0] if compact else [-far, 0.0, 0.0])]
+        charges = [(7, 0.4, [r_cn, 3.2 if not compact else 2.5, 0.0]),
+                   (8, -0.5, [0.0, 0.0, zq]), (8, 0.5, [0.0, 0.0, -zq])]
         system = FikaClassicalSystem()
         for k, (z, alpha, pos) in enumerate(sites):
             system.add_force_field(
@@ -607,6 +614,29 @@ class TestFikaSwitching:
         direct = direct_drv.compute(system, FikaTholeDamping(), switch)
         damped = drv.compute(system, FikaTholeDamping(), switch)
         assert np.max(np.abs(direct.dipoles - damped.dipoles)) < 1.0e-7
+
+    def test_element_pair_radii_multipole_fallback(self):
+
+        # A compact system (see _element_pair_system): the multipole solve
+        # cannot keep the switched pairs in its near field and falls back to
+        # the direct switched field and the S - 1 coupling corrections, with
+        # the pair radii; against the dense solve.
+        a = 1.0 / bohr_in_angstroms()
+        r_cn = 1.6 * a
+        system, sites, charges = self._element_pair_system(r_cn, compact=True)
+        switch = FikaInnerSwitch(1.0 * a, 1.9 * a,
+                                 {(6, 7): (1.3 * a, 2.2 * a)})
+        ref = self._element_pair_reference(
+            sites, charges, {
+                'default': (1.0 * a, 1.9 * a),
+                frozenset((6, 7)): (1.3 * a, 2.2 * a)
+            })
+        drv = FikaInducedDipolesDriver()
+        drv.options.tolerance = 1.0e-12
+        drv.options.summation = FikaChargeSummation.multipole
+        result = drv.compute(system, None, switch)
+        assert result.converged
+        assert np.max(np.abs(result.dipoles - ref)) < 1.0e-8
 
     def test_element_pair_radii_no_effect(self):
 
