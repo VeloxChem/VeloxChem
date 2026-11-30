@@ -46,7 +46,7 @@ A density is given as the factors it was made from, and three shapes are taken:
     (left_a, rights_a, left_b, rights_b)
                                        D = left_a rights_a[k]^T + left_b rights_b[k]^T
 
-The last of them carries **any** density and not only a block diagonal one. Split the
+The last of them carries any density and not only a block diagonal one. Split the
 left index of the molecular orbital density into its occupied and virtual halves and
 
     r_a = C(occ) M(oo)^T + C(vir) M(ov)^T
@@ -142,7 +142,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
 
     check_ri_jk_not_lent(solver)
 
-    # NOTE: a solver which borrows the B vectors of the driver that drives it
+    # A solver which borrows the B vectors of the driver that drives it
     # (see riresponse.lend_ri) uses them for the call they were lent for and
     # forms none of its own. The driver formed them for its own functional;
     # every driver copies its xcfun to a solver among the keywords it sets
@@ -162,7 +162,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
             'earlier in this calculation')
         return
 
-    # NOTE: B vectors held from an earlier calculation are let go before new
+    # B vectors held from an earlier calculation are let go before new
     # ones are formed. They belong to the molecule and basis of that
     # calculation, which may not be this one (a solver computed again at
     # another geometry), and let go here they are freed before the new ones
@@ -187,24 +187,24 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
 
     solver._ri_jk_drv = SimdRIJKFockDriver()
 
-    # NOTE: a hybrid range-separated functional needs the B vectors of the
-    # attenuated operator beside the plain ones, each fitted in its own metric, so
-    # it holds twice this and the check below is made against twice this.
+    # A hybrid range-separated functional needs the B vectors of the attenuated
+    # operator beside the plain ones, each fitted in its own metric;
+    # fixed_memory below counts both where omega is positive.
     omega = range_separation(solver)
 
-    # NOTE: the atoms of the auxiliary basis this rank holds. Every term of the
+    # The atoms of the auxiliary basis this rank holds. Every term of the
     # Coulomb and of the exchange is a sum over the auxiliary basis, so a rank given
     # a share of its atoms forms a share of each Fock matrix and the reduction the
     # solver already makes adds the shares. One rank is given the whole of it.
     #
-    # NOTE: divided by the work the atoms carry and not by their number, as the Fock
-    # build divides them: dealing them round robin gave the ranks equal counts of
-    # auxiliary functions and unequal counts of values, and a build ends when its
-    # last rank ends.
+    # The atoms are divided by the work they carry and not by their number, as the
+    # Fock build divides them: dealt round robin, the ranks get equal counts of
+    # auxiliary functions but unequal counts of the B-vector values kept after
+    # screening, and a build ends when its last rank ends.
     #
-    # NOTE: a list of atoms is those atoms. One rank is given every atom by name,
-    # and a rank dealt none of them has an empty list, which holds nothing and needs
-    # no memory for it.
+    # A list of atoms is those atoms. One rank is given every atom by name, and a
+    # rank dealt none of them has an empty list, which holds nothing and needs no
+    # memory for it.
     if solver.nodes == 1:
         aux_atoms = list(range(molecule.number_of_atoms()))
     else:
@@ -213,36 +213,34 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
                                                      solver.eri_thresh)
         aux_atoms = molecule.partition_atoms_by_weight(solver.comm, weights)
 
-    # NOTE: the response driver contracts the B vectors and cannot form them
-    # again, so the mode which holds them is the only one it can use.
-    #
-    # NOTE: the budget is the smallest of the ranks', so that every rank takes
-    # the same decision against the largest of their peaks.
-    # NOTE: a nonlinear driver sets the floor of its rank reserve before this;
-    # the linear solvers have none.
+    # A nonlinear driver sets the floor of its rank reserve before this; the
+    # linear solvers have none.
     reserve_floor = getattr(solver, '_ri_reserve_floor', 0)
 
-    # NOTE: the free memory and the reserve of the rank whose budget is the
-    # smallest go with it into the fallback warning.
+    # NOTE: the budget is the smallest of the ranks', so that every rank takes
+    # the same decision (fall back or form the B vectors) against the largest
+    # of their peaks; the ranks that form them then meet in collectives. The
+    # free memory and the reserve of the rank whose budget is the smallest go
+    # with it into the fallback warning.
     budget = get_ri_memory_budget(solver, molecule, basis, reserve_floor)
     budget, budget_free, budget_reserve = min(
         solver.comm.allgather(
             (budget, solver._ri_memory_free, solver._ri_memory_reserve)),
         key=lambda entry: entry[0])
 
-    # NOTE: the exchange work arrays are a transient on top of the B vectors and
-    # the rest of the live set, so they take a fraction of the rank's share and
-    # not all of it. This keeps the peak from growing with the size of the node
-    # and avoids the driver's fixed 4 GiB default, which is neither derived from
-    # the machine nor from the rank's share. The bounds keep the batches sane on
-    # very small and very large nodes.
+    # The exchange work arrays are a transient on top of the B vectors and the
+    # rest of the live set, so they take a fraction of the rank's share and not
+    # all of it. This keeps the peak from growing with the size of the node and
+    # replaces the driver's fixed 4 GiB default, which is derived neither from
+    # the machine nor from the rank's share. The fraction is an eighth of the
+    # budget, at least 1 GiB and at most 8 GiB, and never more than the budget.
     exchange_budget = min(
         budget, max(1 * 1024**3, min(8 * 1024**3, budget // 8)))
 
     response_drv = SimdRIJKResponseDriver(solver.eri_thresh, 0,
                                           exchange_budget)
 
-    # NOTE: the peak is not the B vectors alone. Forming them holds the
+    # The peak is not the B vectors alone. Forming them holds the
     # integrals of a batch beside them, and a build holds the transformed
     # factors, the Coulomb buffers and its densities. The densities of a build
     # are taken in chunks small enough to fit (see _max_densities), so the
@@ -261,7 +259,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
 
     where = ('available' if solver.nodes == 1 else 'on the largest rank')
 
-    # NOTE: an SCF asked for force_ri hands it on through its results.
+    # An SCF asked for force_ri hands it on through its results.
     if (max(peaks) > budget) and getattr(solver, '_force_ri', False):
         solver.ostream.print_warning(
             'RI-JK would need roughly ' +
@@ -272,7 +270,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
         solver.ostream.flush()
 
     elif max(peaks) > budget:
-        # NOTE: the solver falls back to the four-center integrals, and so does
+        # The solver falls back to the four-center integrals, and so does
         # every solver this one lends its B vectors to (see
         # riresponse.lend_ri). ri, ri_jk and ri_coulomb are left as they were
         # set.
@@ -282,7 +280,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
         solver._ri_jk_aux_basis = None
         solver._ri_jk_memory = None
 
-        # NOTE: where the floor of a nonlinear driver set the reserve of the
+        # Where the floor of a nonlinear driver set the reserve of the
         # rank with the smallest budget, the warning gives that rank's free
         # memory and the floor.
         floor_text = get_ri_reserve_floor_text(reserve_floor, budget_free,
@@ -300,7 +298,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
 
     b_vectors_t0 = tm.time()
 
-    # NOTE: the metric is inverted through its Cholesky factor (the False passed
+    # The metric is inverted through its Cholesky factor (the False passed
     # as use_inverse_square_root here and to prepare) with the solver's own
     # ri_metric_threshold. The SCF's ri_metric_route and ri_metric_threshold are
     # not handed to response, so a response after an SCF which inverted its
@@ -309,31 +307,33 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
     metric_erf = PackedMatrix()
 
     if omega > 0.0:
-        # NOTE: the two come out of one call, which forms both operators over one
-        # set of primitive pairs. There is no way to answer here as make_metric
-        # answers one: the way which holds the B vectors is the only way a range
-        # separated build has, and the response path has no other way either.
+        # The two come out of one call, which forms both operators over one set
+        # of primitive pairs. make_metric_rs returns no mode, as make_metric
+        # does: a range-separated build has only the mode which holds the B
+        # vectors.
         metric, metric_erf = solver._ri_jk_drv.make_metric_rs(
             molecule, solver._ri_jk_aux_basis, solver.ri_metric_threshold, False,
             rimode.in_memory, omega)
         mode = rimode.in_memory
     else:
+        # The response driver contracts the B vectors and cannot form them
+        # again, so the mode which holds them (rimode.in_memory) is the only
+        # one it can use.
         metric, mode = solver._ri_jk_drv.make_metric(molecule,
                                                      solver._ri_jk_aux_basis,
                                                      solver.ri_metric_threshold,
                                                      False, rimode.in_memory)
 
-    # NOTE: an empty share means this rank was dealt no auxiliary atoms, and not
-    # that it should take all of them, as in the Fock build's own call.
+    # An empty share means this rank was dealt no auxiliary atoms, and not, as
+    # in the Fock build's own call, that it takes all of them.
     solver._ri_jk_drv.prepare(molecule, basis, solver._ri_jk_aux_basis,
                               solver.eri_thresh, budget,
                               solver.ri_metric_threshold, False, mode,
                               aux_atoms, metric, solver.nodes, omega,
                               metric_erf)
 
-    # NOTE: the ranks' shares have to cover the auxiliary basis once between them,
-    # as in the SCF, or the exchange the ranks add up is not the whole one and
-    # nothing says so.
+    # The ranks' shares have to cover the auxiliary basis once between them, as
+    # in the SCF; otherwise the exchange the ranks add up is not the whole one.
     naux = solver._ri_jk_aux_basis.get_dimensions_of_basis()
 
     held = solver.comm.allgather(solver._ri_jk_drv.number_of_aux_functions())
@@ -348,20 +348,20 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
 
     solver._ri_jk_response_drv = response_drv
 
-    # NOTE: what a build may take, which _max_densities cuts its densities by.
+    # What a build may take, which _max_densities cuts its densities by.
     solver._ri_jk_memory = (budget, forming, build, nheld)
 
-    # NOTE: the most this rank was predicted to reach so far, which the builds
+    # The most this rank was predicted to reach so far, which the builds
     # raise as they take more densities (see _note_peak).
     solver._ri_jk_predicted_peak = peak
 
-    # NOTE: the B vectors are a share of the auxiliary basis on more than one rank,
-    # and the response driver is told which functions that share carries. Left to
+    # The B vectors are a share of the auxiliary basis on more than one rank, and
+    # the response driver is told which functions that share carries. Left to
     # sweep the whole basis it would form, zero and multiply a matrix for every
-    # function another rank holds, which is that rank's work done again as zeros and
-    # is why the response build did not fall with the ranks while the SCF build did.
-    # A rank dealt no atoms is told an empty share, which is not the same as the
-    # whole basis and is why the functions are named rather than counted.
+    # function another rank holds, which repeats that rank's work as zeros and
+    # keeps the build time from falling with the ranks. A rank dealt no atoms is
+    # told an empty share, which is not the same as the whole basis; the
+    # functions are named rather than counted for that reason.
     solver._ri_jk_response_drv.set_aux_functions(
         solver._ri_jk_drv.get_aux_functions())
 
@@ -384,7 +384,7 @@ def initialize_ri_jk(solver, molecule, basis, reuse=False):
         'density; larger batches are cut to fit.')
     print_ri_reserve_floor(solver, reserve_floor)
 
-    # NOTE: the RI setup is the time from the choice of the auxiliary basis to
+    # The RI setup is the time from the choice of the auxiliary basis to
     # the end of the B vectors, the memory estimate and the metric included.
     ri_setup_time = tm.time() - ri_setup_t0
     solver.ostream.print_info(
@@ -461,8 +461,8 @@ def _max_densities(solver, nao, nvec, nterms, ncalls, nspins):
 
     drv = solver._ri_jk_response_drv
 
-    # NOTE: at least one. The setup checked that one density of every shape a
-    # solver hands over fits, so this is a bound that holds and not a guess.
+    # At least one: the setup checked that a build of one density of every
+    # shape a solver hands over fits in the budget.
     count = max(
         drv.max_densities(budget, forming, build, nao, nvec, nterms, ncalls,
                           nspins, nheld), 1)
@@ -502,6 +502,16 @@ def _spin_factors(dens_factors, spin):
     Two shapes are taken, as in the restricted case: a trial vector of the
     Tamm-Dancoff approximation carries one right factor, and one of linear response
     carries two, the second standing to the left of the shared factor transposed.
+
+    :param dens_factors:
+        The factors of one spin, as (left, rights) or
+        (left, rights, transposed_rights).
+    :param spin:
+        'alpha' or 'beta', for the error message.
+
+    :return:
+        The left factor, the right factors and the transposed right factors
+        (an empty list for the first shape).
     """
     if len(dens_factors) == 2:
         left, rights = dens_factors
@@ -523,7 +533,7 @@ def ri_jk_fock_matrices_unrestricted(solver,
                                      exchange_scaling_factor,
                                      erf_exchange_scaling_factor=0.0):
     """
-    Computes the two-electron part for a batch of factorised densities of an
+    Computes the two-electron part for a batch of factorized densities of an
     unrestricted reference.
 
     :param solver:
@@ -531,8 +541,10 @@ def ri_jk_fock_matrices_unrestricted(solver,
     :param basis:
         The AO basis set.
     :param dens_factors_alpha:
-        The factors of the alpha densities: the left factor the batch shares, which
-        is that spin's occupied orbitals, and the right factor of each density.
+        The factors of the alpha densities, as (left, rights) or
+        (left, rights, transposed_rights): the left factor the batch shares
+        (the occupied orbitals of that spin, as the callers pass it) and the
+        right factors of each density.
     :param dens_factors_beta:
         The same for the beta spin, whose left factor has a number of columns of its
         own.
@@ -543,11 +555,11 @@ def ri_jk_fock_matrices_unrestricted(solver,
         functional which is not range separated.
 
     :return:
-        The Fock matrices as numpy arrays, **interleaved alpha and beta**, which is
+        The Fock matrices as numpy arrays, interleaved alpha and beta, which is
         the order the dense path appends them in and the order the callers unpack.
 
     .. note::
-        The driver has one routine for a range separated functional and another for
+        The driver has one routine for a range-separated functional and another for
         the rest, and this picks between them. They are separate there so that a
         plain calculation cannot reach the attenuated code at all.
     """
@@ -570,9 +582,9 @@ def ri_jk_fock_matrices_unrestricted(solver,
     bq_erf = (solver._ri_jk_drv.get_bq_vectors_erf()
               if erf_exchange_scaling_factor != 0.0 else None)
 
-    # NOTE: the densities are taken in chunks small enough that a call stays
-    # within the budget the B vectors were checked with. The Fock matrix is
-    # linear in the density, so the chunks are independent.
+    # The densities are taken in chunks small enough that a call stays within
+    # the budget the B vectors were checked with. The Fock matrix is linear in
+    # the density, so the chunks are independent.
     nao = basis.get_dimensions_of_basis()
     nvec = max(left_a.shape[1], left_b.shape[1])
     nterms = 2 if (transposed_a or transposed_b) else 1
@@ -580,8 +592,8 @@ def ri_jk_fock_matrices_unrestricted(solver,
 
     count = _max_densities(solver, nao, nvec, nterms, 1, 2)
 
-    # NOTE: alpha and beta of one density side by side, which is what the four
-    # centre path appends and what every caller of it unpacks.
+    # Alpha and beta of one density side by side, which is what the
+    # four-center path appends and what every caller of it unpacks.
     fock_arrays = []
 
     for start, end in get_ri_chunks(ndens, count):
@@ -605,7 +617,7 @@ def ri_jk_fock_matrices_unrestricted(solver,
             fock_arrays.append(fock_a.to_numpy())
             fock_arrays.append(fock_b.to_numpy())
 
-        # NOTE: freed before the next chunk is formed, which the count was
+        # Freed before the next chunk is formed, which the count was
         # taken for, rather than when the names are bound again after it.
         del shared, focks_a, focks_b
 
@@ -694,7 +706,7 @@ def _packed(array):
 def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
                         erf_exchange_scaling_factor=0.0):
     """
-    Computes the two-electron part for a batch of factorised densities.
+    Computes the two-electron part for a batch of factorized densities.
 
     :param solver:
         The solver holding the B vectors and the response driver.
@@ -708,7 +720,7 @@ def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
         The coefficient of the exchange of the attenuated operator, which is the
         erf coefficient of a hybrid range-separated functional and zero for every
         other calculation. It is subtracted as the plain exchange is, so this is
-        the same number the four-centre way is passed.
+        the same number the four-center build is passed.
 
     :return:
         The Fock matrices as numpy arrays, one for each density.
@@ -720,27 +732,27 @@ def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
     bq = solver._ri_jk_drv.get_bq_vectors()
     aux = solver._ri_jk_aux_basis
 
-    # NOTE: the attenuated B vectors, or nothing where the functional does not ask
+    # The attenuated B vectors, or nothing where the functional does not ask
     # for them. The driver refuses a coefficient without them rather than leaving
     # the long-range term out in silence.
     bq_erf = (solver._ri_jk_drv.get_bq_vectors_erf()
               if erf_exchange_scaling_factor != 0.0 else None)
 
-    # NOTE: what comes back is twice the Coulomb less the scaled exchange
+    # What comes back is twice the Coulomb less the scaled exchange
     # already, which is what the builders are asked for, so nothing is scaled
     # here. A pure functional asks for a scaling of zero and is given twice the
     # Coulomb, where the dense path forms the Coulomb and doubles it.
 
-    # NOTE: the densities are taken in chunks small enough that a call stays
-    # within the budget the B vectors were checked with. The Fock matrix is
-    # linear in the density, so the chunks are independent; each one transforms
+    # The densities are taken in chunks small enough that a call stays within
+    # the budget the B vectors were checked with. The Fock matrix is linear in
+    # the density, so the chunks are independent; each one transforms
     # the shared left factor again, which is the price of the bound.
     nao = basis.get_dimensions_of_basis()
 
     fock_arrays = []
 
     if len(dens_factors) == 4:
-        # NOTE: a block diagonal density, taken as the sum of its blocks. The
+        # A block diagonal density, taken as the sum of its blocks. The
         # Fock matrix is linear in the density, so two batches added is the Fock
         # matrix of the sum, and neither block needs a factor the driver does not
         # already take.
@@ -767,7 +779,7 @@ def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
                 a.to_numpy() + b.to_numpy() for a, b in zip(first, second)
             ]
 
-            # NOTE: freed before the next chunk is formed.
+            # Freed before the next chunk is formed.
             del first, second
 
         return fock_arrays
@@ -800,7 +812,7 @@ def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
 
         fock_arrays += [fock.to_numpy() for fock in focks]
 
-        # NOTE: freed before the next chunk is formed.
+        # Freed before the next chunk is formed.
         del args, focks
 
     return fock_arrays

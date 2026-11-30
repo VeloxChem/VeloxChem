@@ -38,7 +38,7 @@ The integrals are held in memory, cut into parts which the ranks divide. The
 setup predicts the most a rank reaches and falls back to the four-center
 integrals where that is more than the budget. A build takes its densities in
 chunks, so that what it holds for them beside the integrals stays within the
-room the prediction left.
+budget less the predicted peak.
 """
 
 from mpi4py import MPI
@@ -63,7 +63,7 @@ from .riresponse import get_ri_chunks
 
 def initialize_ri_j(solver, molecule, basis, reuse=False):
     """
-    Prepares the simd Coulomb only driver the solver builds with, or falls back
+    Prepares the SIMD Coulomb-only driver the solver builds with, or falls back
     to the four-center integrals where it does not fit. Every rank must call
     this.
 
@@ -105,7 +105,7 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
 
     ri_drv = SimdRIJFockDriver()
 
-    # NOTE: a nonlinear driver sets the floor of its rank reserve before this;
+    # A nonlinear driver sets the floor of its rank reserve before this;
     # the linear solvers have none.
     reserve_floor = getattr(solver, '_ri_reserve_floor', 0)
 
@@ -120,7 +120,7 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
             (budget, solver._ri_memory_free, solver._ri_memory_reserve)),
         key=lambda entry: entry[0])
 
-    # NOTE: the integrals are held in memory, the way a response build wants:
+    # The integrals are held in memory, the way a response build wants:
     # it sweeps them for many densities a call. A calculation whose peak in
     # that way exceeds the budget falls back to the four-center integrals, as
     # the SCF does, rather than taking the direct way the automatic choice
@@ -132,7 +132,7 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
 
     where = ('available' if solver.nodes == 1 else 'on the largest rank')
 
-    # NOTE: an SCF asked for force_ri hands it on through its results.
+    # An SCF asked for force_ri hands it on through its results.
     if (max(peaks) > budget) and getattr(solver, '_force_ri', False):
         solver.ostream.print_warning(
             'RI-J would need roughly ' +
@@ -145,7 +145,7 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
     elif max(peaks) > budget:
         solver._ri_j_fallback = True
 
-        # NOTE: where the floor of a nonlinear driver set the reserve of the
+        # Where the floor of a nonlinear driver set the reserve of the
         # rank with the smallest budget, the warning gives that rank's free
         # memory and the floor.
         floor_text = get_ri_reserve_floor_text(reserve_floor, budget_free,
@@ -173,8 +173,8 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
 
     metric = metric.broadcast(solver.comm, root=mpi_master())
 
-    # NOTE: the parts are what the ranks divide, so there have to be at least
-    # as many of them as there are ranks.
+    # The ranks divide the parts; prepare is given the number of ranks and
+    # cuts at least as many parts.
     ri_drv.prepare(molecule, basis, basis_ri, solver.eri_thresh, budget,
                    solver.ri_metric_threshold, rimode.in_memory, metric,
                    solver.rank, solver.nodes)
@@ -196,7 +196,7 @@ def initialize_ri_j(solver, molecule, basis, reuse=False):
         f'integrals are held in memory, in {ri_drv.number_of_parts()} parts.')
     print_ri_reserve_floor(solver, reserve_floor)
 
-    # NOTE: the RI setup is the time from the choice of the auxiliary basis to
+    # The RI setup is the time from the choice of the auxiliary basis to
     # the end of the three-center integrals, the memory estimate and the
     # metric included.
     ri_setup_time = tm.time() - ri_setup_t0
@@ -225,7 +225,7 @@ def _max_densities(solver, nao, nspins):
 
     budget, peak, naux = solver._ri_j_memory
 
-    # NOTE: what a chunk holds for each density beside what the driver's peak
+    # What a chunk holds for each density beside what the driver's peak
     # counts for one: the density packed for the fitting and its fitting
     # coefficients, local and reduced, and for an open shell the two spins'
     # densities added. The Fock matrices returned are the build's output, which
@@ -263,7 +263,7 @@ def ri_j_coulomb_matrices(solver, dens, comm):
     fock_arrays = []
 
     for start, end in get_ri_chunks(len(dens), count):
-        # NOTE: twice, as every other way of building a matrix of the `j`
+        # Twice, as every other way of building a matrix of the `j`
         # kind is doubled by its caller; this path does not go through the
         # loop which doubles what the conventional driver answers.
         fock_arrays += [
@@ -276,7 +276,7 @@ def ri_j_coulomb_matrices(solver, dens, comm):
 
 def ri_j_coulomb_matrices_unrestricted(solver, dens_a, dens_b, comm):
     """
-    Computes this rank's share of the Coulomb matrices of an open shell batch.
+    Computes this rank's share of the Coulomb matrices of an open-shell batch.
 
     :param solver:
         The solver holding the driver.
@@ -302,7 +302,7 @@ def ri_j_coulomb_matrices_unrestricted(solver, dens_a, dens_b, comm):
     fock_arrays = []
 
     for start, end in get_ri_chunks(len(dens_a), count):
-        # NOTE: the Coulomb of an open shell is of the two densities added and
+        # The Coulomb of an open shell is of the two densities added and
         # is the same matrix for both spins, so one is formed and handed to
         # each. There is no factor of two here, where the closed shell carries
         # one: the total density already counts both spins.
@@ -342,7 +342,7 @@ def _coulomb_of_chunk(solver, dens, comm):
 
     mine = ri_drv.owned_parts()
 
-    # NOTE: the density is symmetrized, as it is for the conventional driver of
+    # The density is symmetrized, as it is for the conventional driver of
     # this approximation: a response density is not symmetric and the fitting
     # sees only the symmetric part of it.
     packed = []
@@ -352,7 +352,7 @@ def _coulomb_of_chunk(solver, dens, comm):
         matrix.from_numpy(np.ascontiguousarray(0.5 * (density + density.T)))
         packed.append(matrix)
 
-    # NOTE: the right hand side of every fitting of the chunk is gathered into
+    # The right-hand side of every fitting of the chunk is gathered into
     # one array and reduced once, a single collective for the chunk where a
     # density at a time would be one each.
     local = np.array([ri_drv.compute_gamma(matrix, mine) for matrix in packed],

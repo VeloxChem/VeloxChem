@@ -31,7 +31,7 @@
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """What the resolution of the identity in a response calculation shares between
-RI-J (rijresponse) and RI-JK (rijkresponse): the budget of the simd RI driver
+RI-J (rijresponse) and RI-JK (rijkresponse): the budget of the SIMD RI driver
 of a solver and the reserve it keeps back, the memory check printed with memory
 profiling, the chunks a build cuts its densities into, and the lending of a
 driver's B vectors to the solvers it drives (lend_ri).
@@ -49,7 +49,7 @@ from .profiler import Profiler
 
 def get_ri_memory_budget(solver, molecule, basis, reserve_floor=0):
     """
-    Gets the memory the simd RI driver of a response solver may hold, per rank,
+    Gets the memory the SIMD RI driver of a response solver may hold, per rank,
     in bytes. Every rank must call this. RI-J and RI-JK both take it.
 
     :param solver:
@@ -78,12 +78,12 @@ def get_ri_memory_budget(solver, molecule, basis, reserve_floor=0):
         solver._ri_memory_free = None
         return int(ri_memory_budget * 1.0e9)
 
-    # NOTE: the rank's reserve is taken from what is free to the rank after the
+    # The rank's reserve is taken from what is free to the rank after the
     # node's reserve, so it is worked out here and not in get_ri_free_memory,
     # which the SCF and its gradient share with a fixed reserve.
     free = get_ri_free_memory(solver.comm, 0)
 
-    # NOTE: the larger of the two and not their sum. The share rank_reserve
+    # The larger of the two and not their sum: the share rank_reserve
     # keeps is for the reduced space of a solver, and a nonlinear driver's Fock
     # build runs after its solvers have returned.
     reserve = max(rank_reserve(molecule, basis, free), reserve_floor)
@@ -96,7 +96,7 @@ def get_ri_memory_budget(solver, molecule, basis, reserve_floor=0):
 
 def rank_reserve(molecule, basis, free):
     """
-    Gets the memory a rank keeps back from the simd RI driver of a response
+    Gets the memory a rank keeps back from the SIMD RI driver of a response
     solver, for what the response allocates after the budget is taken, in bytes.
 
     :param molecule:
@@ -110,7 +110,7 @@ def rank_reserve(molecule, basis, free):
         The reserve in bytes.
     """
 
-    # NOTE: part of what the response allocates after the budget is taken goes
+    # Part of what the response allocates after the budget is taken goes
     # as the square of the basis: the quadrature of the functional and its
     # ground state density, the densities of a build broadcast to every rank
     # and the Fock matrices formed from them, and their reduction. Each spin of
@@ -121,7 +121,7 @@ def rank_reserve(molecule, basis, free):
 
     matrices = _RANK_RESERVE_MATRICES * nspins * nao * nao * 8
 
-    # NOTE: the larger part does not go as the square of the basis: the
+    # The larger part does not go as the square of the basis: the
     # solver's reduced space (trial and sigma vectors, each of the size of the
     # occupied times the virtual orbitals, growing with the states or
     # frequencies and with the iterations) and a nonlinear driver's batch of
@@ -136,12 +136,12 @@ def rank_reserve(molecule, basis, free):
     return max(matrices, share, 512 * 1024**2)
 
 
-# NOTE: the matrices of the basis squared the rank reserve keeps for each spin;
-# see rank_reserve.
+# The number of matrices of the size of the basis squared that the rank
+# reserve keeps for each spin; see rank_reserve.
 _RANK_RESERVE_MATRICES = 12
 
-# NOTE: the rank reserve keeps at least this fraction (its inverse) of what is
-# free to the rank; see rank_reserve.
+# The rank reserve keeps at least the memory free to the rank divided by this;
+# see rank_reserve.
 _RANK_RESERVE_SHARE_DIVISOR = 4
 
 
@@ -163,8 +163,9 @@ def get_ri_reserve_floor_text(reserve_floor, budget_free, budget_reserve):
         did not set that reserve.
     """
 
-    # NOTE: the budget is the difference of the free memory and the floor, or
-    # zero where the floor exceeds the free memory.
+    # The floor set the reserve where the two are equal. The budget is then the
+    # free memory less the floor, or zero where the floor exceeds the free
+    # memory.
     if (reserve_floor > 0 and budget_free is not None and
             budget_reserve == reserve_floor):
         return (f' ({Profiler.memory_to_string(budget_free)} free less ' +
@@ -186,7 +187,7 @@ def print_ri_reserve_floor(solver, reserve_floor):
         The floor of the rank reserve, in bytes.
     """
 
-    # NOTE: a budget the solver sets (ri_memory_budget) is taken as it is,
+    # A budget the solver sets (ri_memory_budget) is taken as it is,
     # with no reserve.
     if (reserve_floor > 0 and
             getattr(solver, 'ri_memory_budget', None) is None and
@@ -198,7 +199,7 @@ def print_ri_reserve_floor(solver, reserve_floor):
 
 def mark_ri_setup(solver):
     """
-    Records what a rank holds before the simd RI driver of a response solver is
+    Records what a rank holds before the SIMD RI driver of a response solver is
     set up, against which memory profiling holds its peak after the response.
     With memory profiling, the peak is reset here, so that what follows is not
     read against the SCF's peak.
@@ -207,8 +208,9 @@ def mark_ri_setup(solver):
         The solver.
     """
 
-    # NOTE: what the solver holds for the densities of a batch, recorded by
-    # the builds after this setup (LinearSolver._note_ri_batch_memory).
+    # What the solver holds for the densities of a batch, recorded by the
+    # builds after this setup (_note_ri_batch_memory of the linear and the
+    # nonlinear solvers).
     solver._ri_batch_memory = 0
 
     if not getattr(solver, 'memory_profiling', False):
@@ -218,14 +220,14 @@ def mark_ri_setup(solver):
 
     solver._ri_rss_at_setup = psutil.Process().memory_info().rss
 
-    # NOTE: the largest growth of the peak reached before a solver this one
+    # The largest growth of the peak reached before a solver this one
     # drives reset the peak (see lend_ri).
     solver._ri_peak_grown = 0
 
 
 def print_ri_memory_check(solver):
     """
-    Prints, with memory profiling, the most the simd RI driver of a response
+    Prints, with memory profiling, the most the SIMD RI driver of a response
     solver was predicted to reach against what each rank's peak grew by after
     it was set up. Every rank must call this.
 
@@ -248,15 +250,15 @@ def print_ri_memory_check(solver):
 
     predicted = max(solver.comm.allgather(predicted))
 
-    # NOTE: recorded on the master rank only, which holds the most for each
+    # Recorded on the master rank only, which holds the most for each
     # density of a batch.
     batch_memory = max(
         solver.comm.allgather(getattr(solver, '_ri_batch_memory', 0)))
 
-    # NOTE: the growth of the peak and not the peak itself, as in the SCF: what
-    # a rank held before the setup was not free when the budget was taken.
+    # The growth of the peak and not the peak itself, as in the SCF: what a
+    # rank held before the setup was not free when the budget was taken.
     #
-    # NOTE: at least zero. The start is the resident memory read at the setup
+    # At least zero. The start is the resident memory read at the setup
     # and the end the kernel's high-water mark, and the two counters can differ
     # by a few hundred kB, which turns a growth near zero negative.
     grown = max(Profiler.get_peak_memory() - solver._ri_rss_at_setup, 0,
@@ -317,7 +319,7 @@ def release_ri_jk(solver):
 
 
 def release_ri_j(solver):
-    """Lets go of the simd RI-J driver the solver set up for itself
+    """Lets go of the SIMD RI-J driver the solver set up for itself
     (rijresponse.initialize_ri_j), of the memory it was checked with and of
     its fallback.
 
@@ -331,7 +333,7 @@ def release_ri_j(solver):
     solver._ri_j_memory = None
     solver._ri_j_fallback = False
 
-    # NOTE: the three-center integrals are freed in blocks the allocator may
+    # The three-center integrals are freed in blocks the allocator may
     # keep resident; they are returned here, where the solver held them.
     if held:
         release_free_memory()
@@ -353,7 +355,7 @@ def check_ri_jk_not_lent(solver):
 def _measures_own_window(driver):
     """
     Checks whether a driver which lends no B vectors holds the memory check of
-    a simd RI-J driver it set up, which is what memory profiling prints at the
+    a SIMD RI-J driver it set up, which is what memory profiling prints at the
     end of its calculation (print_ri_memory_check).
 
     :param driver:
@@ -402,9 +404,9 @@ def lend_ri(driver, solver):
     A driver which fell back to the four-center integrals lends that, so its
     solvers do not form the B vectors it could not hold or warn again. A
     driver which holds neither lends nothing, and the solver sets itself up.
-    Where that driver set up the simd RI-J driver and profiles its memory, its
+    Where that driver set up the SIMD RI-J driver and profiles its memory, its
     memory check leaves out the solver, which checks its own builds. On
-    leaving the block, also on an error, the solver lets go of the simd RI-J
+    leaving the block, also on an error, the solver lets go of the SIMD RI-J
     driver it set up.
 
     :param driver:
@@ -432,14 +434,14 @@ def lend_ri(driver, solver):
         try:
             yield
         finally:
-            # NOTE: the callers keep the solver until their own calculation
+            # The callers keep the solver until their own calculation
             # returns and read only is_converged from it after the block. The
             # solver's own RI-J integrals are not used after its compute, and
             # kept, they stay resident: the driver's RI-J budget and batches,
             # fixed at its setup, do not count them, and the next solver the
             # driver computes finds them taken from its free memory.
             release_ri_j(solver)
-        # NOTE: a solver which sets itself up resets the peak (mark_ri_setup)
+        # A solver which sets itself up resets the peak (mark_ri_setup)
         # and checks its own builds. The driver's check then reads, beside the
         # growth it kept before the solver, the peak of what follows the
         # solver, and not the solver's peak against the driver's setup and
@@ -463,7 +465,7 @@ def lend_ri(driver, solver):
     try:
         yield
     finally:
-        # NOTE: the driver's memory check measures from its own setup, which
+        # The driver's memory check measures from its own setup, which
         # comes before the solver's builds, so it takes the largest RI build
         # the solver was predicted to reach and the largest batch it held.
         driver._ri_jk_predicted_peak = max(
