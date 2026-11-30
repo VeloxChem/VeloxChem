@@ -378,7 +378,8 @@ class ThgReducedDriver(NonlinearSolver):
         nocc = molecule.number_of_alpha_occupied_orbitals(ao_basis)
 
         # computing all compounded first-order densities
-        density_list1, density_list2, density_list3 = self.get_densities(w, Nx, mo, nocc, norb)
+        (density_list1, density_list2, density_list3,
+         ri_jk_factors) = self.get_densities(w, Nx, mo, nocc, norb)
 
         profiler.check_memory_usage('1st densities')
 
@@ -393,7 +394,11 @@ class ThgReducedDriver(NonlinearSolver):
         fock_dict = self.get_fock_dict(w, density_list1, density_list2,
                                        density_list3, F0, mo, molecule,
                                        ao_basis, eri_dict, dft_dict,
-                                       fock_profiler)
+                                       ri_jk_factors, fock_profiler)
+
+        # The first-pass factors are not used again; let go of them before
+        # the second complex response solve (get_Nxy).
+        del ri_jk_factors
 
         fock_profiler.end(self.ostream)
 
@@ -414,7 +419,9 @@ class ThgReducedDriver(NonlinearSolver):
 
         # computing all second-order compounded densities based on the
         # second-order response vectors
-        density_list_two1, density_list_two2 = self.get_densities_II(w, Nx, Nxy_dict, mo, nocc, norb)
+        (density_list_two1, density_list_two2,
+         ri_jk_factors_two) = self.get_densities_II(w, Nx, Nxy_dict, mo, nocc,
+                                                    norb)
 
         profiler.check_memory_usage('2nd densities')
 
@@ -430,6 +437,7 @@ class ThgReducedDriver(NonlinearSolver):
         fock_dict_two = self.get_fock_dict_II(w, density_list_two1,
                                               density_list_two2, mo, molecule,
                                               ao_basis, eri_dict, dft_dict,
+                                              ri_jk_factors_two,
                                               fock_profiler_two)
 
         fock_profiler_two.end(self.ostream)
@@ -510,9 +518,9 @@ class ThgReducedDriver(NonlinearSolver):
 
         :return:
             The one-, two- and three-time transformed compounded densities,
-            as distributed arrays. The RI-JK factors of the two- and
-            three-time ones are kept in _ri_jk_factors for get_fock_dict
-            (on the master rank).
+            as distributed arrays, and the RI-JK factors of the two- and
+            three-time ones (None where they are not used, or away from the
+            master rank).
         """
 
         distributed_density_1 = None
@@ -523,10 +531,10 @@ class ThgReducedDriver(NonlinearSolver):
         # apart as lists of the occupied and the virtual right factor. The
         # densities of this driver are real, so each of them is one factor and
         # not the two a complex one is carried by.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = {
+            ri_jk_factors = {
                 'left_occ': mo[:, :nocc],
                 'left_vir': mo[:, nocc:],
                 'second': ([], []),
@@ -613,7 +621,7 @@ class ThgReducedDriver(NonlinearSolver):
                 # each is cut with a stride of its own where there is a
                 # functional, and laid end to end where there is not, which is
                 # the order they are joined in at the call.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for name, mat in (('second', D_sig_xx), ('second', D_sig_yy),
                                       ('second', D_sig_zz), ('second', D_sig_xy),
                                       ('second', D_sig_xz), ('second', D_sig_yz),
@@ -622,8 +630,8 @@ class ThgReducedDriver(NonlinearSolver):
                                       ('third', D_lam_sig_tau_z)):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[name][0].append(ra)
-                        self._ri_jk_factors[name][1].append(rb)
+                        ri_jk_factors[name][0].append(ra)
+                        ri_jk_factors[name][1].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -696,11 +704,12 @@ class ThgReducedDriver(NonlinearSolver):
             else:
                 distributed_density_3.append(dist_den_3_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2, distributed_density_3
+        return (distributed_density_1, distributed_density_2,
+                distributed_density_3, ri_jk_factors)
 
     def get_fock_dict(self, wi, density_list1, density_list2, density_list3,
                       F0_a, mo, molecule, ao_basis, eri_dict, dft_dict,
-                      profiler):
+                      ri_jk_factors, profiler):
         """
         Computes the compounded Fock matrices F^{σ},F^{λ+τ},F^{σλτ} used for the
         isotropic cubic response function
@@ -725,6 +734,8 @@ class ThgReducedDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
         :param profiler:
             The profiler.
 
@@ -770,19 +781,21 @@ class ThgReducedDriver(NonlinearSolver):
         else:
             time_start_fock = time.time()
 
-            factors = self._ri_jk_factors
-
             if self._dft:
                 # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
-                if factors is not None:
+                if ri_jk_factors is not None:
                     split = {
-                        'second': (factors['left_occ'], factors['second'][0],
-                                   factors['left_vir'], factors['second'][1]),
-                        'third': (factors['left_occ'], factors['third'][0],
-                                  factors['left_vir'], factors['third'][1]),
+                        'second': (ri_jk_factors['left_occ'],
+                                   ri_jk_factors['second'][0],
+                                   ri_jk_factors['left_vir'],
+                                   ri_jk_factors['second'][1]),
+                        'third': (ri_jk_factors['left_occ'],
+                                  ri_jk_factors['third'][0],
+                                  ri_jk_factors['left_vir'],
+                                  ri_jk_factors['third'][1]),
                     }
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
@@ -801,11 +814,13 @@ class ThgReducedDriver(NonlinearSolver):
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
-                if factors is not None:
-                    joined = (factors['left_occ'],
-                              factors['second'][0] + factors['third'][0],
-                              factors['left_vir'],
-                              factors['second'][1] + factors['third'][1])
+                if ri_jk_factors is not None:
+                    joined = (ri_jk_factors['left_occ'],
+                              ri_jk_factors['second'][0] +
+                              ri_jk_factors['third'][0],
+                              ri_jk_factors['left_vir'],
+                              ri_jk_factors['second'][1] +
+                              ri_jk_factors['third'][1])
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real', eri_dict,
@@ -1088,9 +1103,8 @@ class ThgReducedDriver(NonlinearSolver):
 
         :return:
             The one-time and two-time transformed compounded densities, as
-            distributed arrays. The RI-JK factors of the two-time ones are
-            kept in _ri_jk_factors for get_fock_dict_II (on the master
-            rank).
+            distributed arrays, and the RI-JK factors of the two-time ones
+            (None where they are not used, or away from the master rank).
         """
 
         distributed_density_1 = None
@@ -1099,10 +1113,10 @@ class ThgReducedDriver(NonlinearSolver):
         # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, so this is the one set of
         # the general shape and not the two of the pass before.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w in wi:
 
@@ -1170,12 +1184,12 @@ class ThgReducedDriver(NonlinearSolver):
                 # atomic orbitals and in the order the columns are laid out
                 # below. The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for mat in (Dx, Dy, Dz):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[1].append(ra)
-                        self._ri_jk_factors[3].append(rb)
+                        ri_jk_factors[1].append(ra)
+                        ri_jk_factors[3].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -1234,7 +1248,7 @@ class ThgReducedDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_xy(self, d_a_mo, X, wi, Fock, Nx, nocc, norb):
         """
@@ -1358,7 +1372,8 @@ class ThgReducedDriver(NonlinearSolver):
         return xy_dict
 
     def get_fock_dict_II(self, wi, density_list1, density_list2, mo, molecule,
-                         ao_basis, eri_dict, dft_dict, profiler):
+                         ao_basis, eri_dict, dft_dict, ri_jk_factors,
+                         profiler):
         """
         Computes the compounded second-order Fock matrices used for the
         isotropic cubic response function
@@ -1379,6 +1394,8 @@ class ThgReducedDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
         :param profiler:
             The profiler.
 
@@ -1423,12 +1440,12 @@ class ThgReducedDriver(NonlinearSolver):
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, dft_dict,
                     density_list1, density_list2, None, 'thgred_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
             else:
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, None, None,
                     density_list2, None, 'thgred_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
