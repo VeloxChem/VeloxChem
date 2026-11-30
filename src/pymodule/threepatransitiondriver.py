@@ -455,7 +455,8 @@ class ThreePATransitionDriver(NonlinearSolver):
         dft_dict = self._init_dft(molecule, scf_results)
 
         # computing all compounded first-order densities
-        first_order_dens, second_order_dens, third_order_dens = self.get_densities(freqs, Nx, mo, nocc, norb, Xf)
+        (first_order_dens, second_order_dens, third_order_dens,
+         ri_jk_factors) = self.get_densities(freqs, Nx, mo, nocc, norb, Xf)
 
         profiler.check_memory_usage('Densities')
 
@@ -468,8 +469,13 @@ class ThreePATransitionDriver(NonlinearSolver):
         })
 
         fock_dict = self.get_fock_dict(freqs, first_order_dens,
-                                       second_order_dens, third_order_dens, F0, mo, molecule,
-                                       ao_basis, eri_dict, dft_dict, fock_profiler)
+                                       second_order_dens, third_order_dens, F0,
+                                       mo, molecule, ao_basis, eri_dict,
+                                       dft_dict, ri_jk_factors, fock_profiler)
+
+        # The first-pass factors are not used again; let go of them before
+        # the second complex response solve (get_nxy).
+        del ri_jk_factors
 
         fock_profiler.end(self.ostream)
 
@@ -480,7 +486,9 @@ class ThreePATransitionDriver(NonlinearSolver):
         Nxy, f_xy = self.get_nxy(freqs, Nx, fock_dict, Focks, nocc, norb, d_a_mo, X, molecule, ao_basis, scf_results,Xf)
 
         # Needs to be fixed
-        density_list1_two, density_list2_two = self.get_densities_II(freqs, Nx, Nxy, mo, nocc, norb,Xf)
+        (density_list1_two, density_list2_two,
+         ri_jk_factors_two) = self.get_densities_II(freqs, Nx, Nxy, mo, nocc,
+                                                    norb, Xf)
 
         fock_profiler_two = Profiler({
             'timing': self.timing,
@@ -490,7 +498,11 @@ class ThreePATransitionDriver(NonlinearSolver):
         })
 
         # Needs to be fixed
-        fock_dict_two = self.get_fock_dict_II(freqs, density_list1_two,density_list2_two, F0, mo,molecule, ao_basis, eri_dict,dft_dict, fock_profiler_two)
+        fock_dict_two = self.get_fock_dict_II(freqs, density_list1_two,
+                                              density_list2_two, F0, mo,
+                                              molecule, ao_basis, eri_dict,
+                                              dft_dict, ri_jk_factors_two,
+                                              fock_profiler_two)
 
         fock_profiler_two.end(self.ostream)
 
@@ -1062,8 +1074,8 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :return:
             The one-time and two-time transformed compounded densities as
-            distributed arrays. The RI-JK factors of the two-time ones are
-            kept in _ri_jk_factors for get_fock_dict_II.
+            distributed arrays, and the RI-JK factors of the two-time ones
+            (None where they are not used, or away from the master rank).
         """
 
         distributed_density_1 = None
@@ -1072,10 +1084,10 @@ class ThreePATransitionDriver(NonlinearSolver):
         # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, so this is the one set of
         # the general shape and not the two of the pass before.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w_ind, w in enumerate(freq):
 
@@ -1215,13 +1227,13 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # The factors, in the order the columns are laid out below.
                 # The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for mat in (mo_Dfxx, mo_Dfyy, mo_Dfzz, mo_Dfxy, mo_Dfxz,
                                 mo_Dfyz):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[1].append(ra)
-                        self._ri_jk_factors[3].append(rb)
+                        ri_jk_factors[1].append(ra)
+                        ri_jk_factors[3].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -1295,7 +1307,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_densities(self, freqs, Nx, mo, nocc, norb, Xf):
         """
@@ -1318,8 +1330,9 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :return:
             The first-order one-, two- and three-time transformed compounded
-            densities as distributed arrays. The RI-JK factors of the two- and
-            three-time ones are kept in _ri_jk_factors for get_fock_dict.
+            densities as distributed arrays, and the RI-JK factors of the two-
+            and three-time ones (None where they are not used, or away from
+            the master rank).
         """
 
         distributed_density_1 = None
@@ -1330,10 +1343,10 @@ class ThreePATransitionDriver(NonlinearSolver):
         # apart as lists of the occupied and the virtual right factor. The
         # densities of this driver are real, so each of them is one factor and
         # not the two a complex one is carried by.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = {
+            ri_jk_factors = {
                 'left_occ': mo[:, :nocc],
                 'left_vir': mo[:, nocc:],
                 'second': ([], []),
@@ -1413,7 +1426,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # each is cut with a stride of its own where there is a
                 # functional, and laid end to end where there is not, which is
                 # the order they are joined in at the call.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for name, mat in (('second', Dbfx), ('second', Dbfy),
                                       ('second', Dbfz), ('second', Dbc_xx),
                                       ('second', Dbc_yy), ('second', Dbc_zz),
@@ -1424,8 +1437,8 @@ class ThreePATransitionDriver(NonlinearSolver):
                                       ('third', Dbcf_yz)):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[name][0].append(ra)
-                        self._ri_jk_factors[name][1].append(rb)
+                        ri_jk_factors[name][0].append(ra)
+                        ri_jk_factors[name][1].append(rb)
 
                 # Density transformation from MO to AO basis
 
@@ -1512,9 +1525,12 @@ class ThreePATransitionDriver(NonlinearSolver):
             else:
                 distributed_density_3.append(dist_den_3_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2, distributed_density_3
+        return (distributed_density_1, distributed_density_2,
+                distributed_density_3, ri_jk_factors)
 
-    def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,molecule, ao_basis, eri_dict, dft_dict, profiler=None):
+    def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,
+                         molecule, ao_basis, eri_dict, dft_dict,
+                         ri_jk_factors=None, profiler=None):
         """
         Computes the second nonlinear Fock matrices for the 3PA transition
         moments.
@@ -1537,6 +1553,8 @@ class ThreePATransitionDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
         :param profiler:
             The profiler.
 
@@ -1582,12 +1600,12 @@ class ThreePATransitionDriver(NonlinearSolver):
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, dft_dict,
                     density_list1, density_list2, None, '3pa_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
             else:
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, None, None,
                     density_list2, None, '3pa_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -1616,6 +1634,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                       ao_basis,
                       eri_dict,
                       dft_dict=None,
+                      ri_jk_factors=None,
                       profiler=None):
         """
         Computes the first nonlinear Fock matrices for the 3PA transition
@@ -1641,6 +1660,8 @@ class ThreePATransitionDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
         :param profiler:
             The profiler.
 
@@ -1703,19 +1724,21 @@ class ThreePATransitionDriver(NonlinearSolver):
         else:
             time_start_fock = time.time()
 
-            factors = self._ri_jk_factors
-
             if self._dft:
                 # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
-                if factors is not None:
+                if ri_jk_factors is not None:
                     split = {
-                        'second': (factors['left_occ'], factors['second'][0],
-                                   factors['left_vir'], factors['second'][1]),
-                        'third': (factors['left_occ'], factors['third'][0],
-                                  factors['left_vir'], factors['third'][1]),
+                        'second': (ri_jk_factors['left_occ'],
+                                   ri_jk_factors['second'][0],
+                                   ri_jk_factors['left_vir'],
+                                   ri_jk_factors['second'][1]),
+                        'third': (ri_jk_factors['left_occ'],
+                                  ri_jk_factors['third'][0],
+                                  ri_jk_factors['left_vir'],
+                                  ri_jk_factors['third'][1]),
                     }
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
@@ -1735,11 +1758,13 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
-                if factors is not None:
-                    joined = (factors['left_occ'],
-                              factors['second'][0] + factors['third'][0],
-                              factors['left_vir'],
-                              factors['second'][1] + factors['third'][1])
+                if ri_jk_factors is not None:
+                    joined = (ri_jk_factors['left_occ'],
+                              ri_jk_factors['second'][0] +
+                              ri_jk_factors['third'][0],
+                              ri_jk_factors['left_vir'],
+                              ri_jk_factors['second'][1] +
+                              ri_jk_factors['third'][1])
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real', eri_dict,
