@@ -70,7 +70,6 @@ class ShgDriver(NonlinearSolver):
     Instance variables
         - is_converged: The flag for convergence.
         - frequencies: The frequencies.
-        - comp: The list of all the gamma tensor components
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
@@ -96,7 +95,6 @@ class ShgDriver(NonlinearSolver):
 
         # cpp settings
         self.frequencies = (0,)
-        self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
 
         self.shg_type = 'full'
@@ -274,7 +272,6 @@ class ShgDriver(NonlinearSolver):
             }
         else:
             X = None
-            self.comp = None
 
         # Computing the first-order response vectors (3 per frequency)
 
@@ -325,8 +322,8 @@ class ShgDriver(NonlinearSolver):
         # Compute the isotropic parallel beta vector
 
         beta = self.compute_quad_components(Focks, freqpairs, X, d_a_mo, Nx,
-                                            self.comp, scf_results, molecule,
-                                            ao_basis, profiler)
+                                            scf_results, molecule, ao_basis,
+                                            profiler)
 
         profiler.end(self.ostream)
 
@@ -422,7 +419,7 @@ class ShgDriver(NonlinearSolver):
         else:
             return None
 
-    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx, track,
+    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx,
                                 scf_results, molecule, ao_basis, profiler):
         """
         Computes all the relevant terms to compute the isotropic quadratic
@@ -440,8 +437,6 @@ class ShgDriver(NonlinearSolver):
         :param Nx:
             A dictionary containing all the response vectors in distributed
             form.
-        :param track:
-            The tensor components (self.comp); not used.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:

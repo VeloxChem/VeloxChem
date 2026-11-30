@@ -69,7 +69,6 @@ class CubicResponseDriver(NonlinearSolver):
 
     Instance variables
         - is_converged: The flag for convergence.
-        - comp: The list of all the gamma tensor components
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
@@ -106,7 +105,6 @@ class CubicResponseDriver(NonlinearSolver):
         self.b_frequencies = (0,)
         self.c_frequencies = (0,)
         self.d_frequencies = (0,)
-        self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
 
         self.a_operator = 'electric dipole'
@@ -413,7 +411,6 @@ class CubicResponseDriver(NonlinearSolver):
             }
         else:
             X = None
-            self.comp = None
 
         # Set before the RI-JK B vectors or the RI-J integrals are set up:
         # their budget keeps back the smallest batch of the nonlinear Fock
@@ -461,9 +458,9 @@ class CubicResponseDriver(NonlinearSolver):
         profiler.check_memory_usage('1st CPP')
 
         cubic_dict = self.compute_cubic_components(Focks, freqtriples, X,
-                                                   d_a_mo, Nx, self.comp,
-                                                   scf_results, molecule,
-                                                   ao_basis, profiler)
+                                                   d_a_mo, Nx, scf_results,
+                                                   molecule, ao_basis,
+                                                   profiler)
 
         valstr = '*** Time spent in cubic response calculation: '
         valstr += '{:.2f} sec ***'.format(time.time() - start_time)
@@ -481,7 +478,7 @@ class CubicResponseDriver(NonlinearSolver):
 
         return cubic_dict
 
-    def compute_cubic_components(self, Focks, freqtriples, X, d_a_mo, Nx, track,
+    def compute_cubic_components(self, Focks, freqtriples, X, d_a_mo, Nx,
                                  scf_results, molecule, ao_basis, profiler):
         """
         Computes all the relevant terms to compute a general cubic response
@@ -498,8 +495,6 @@ class CubicResponseDriver(NonlinearSolver):
             The SCF density in MO basis
         :param Nx:
             A dictionary containing all the response vectors in distributed form
-        :param track:
-            The tensor components (self.comp); not used.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:

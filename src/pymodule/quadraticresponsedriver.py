@@ -68,7 +68,6 @@ class QuadraticResponseDriver(NonlinearSolver):
 
     Instance variables
         - is_converged: The flag for convergence.
-        - comp: The list of all the gamma tensor components
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
@@ -101,7 +100,6 @@ class QuadraticResponseDriver(NonlinearSolver):
         # cpp settings
         self.b_frequencies = (0,)
         self.c_frequencies = (0,)
-        self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
 
         self.a_operator = 'electric dipole'
@@ -366,7 +364,6 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         else:
             X = None
-            self.comp = None
 
         # Computing the first-order response vectors (3 per frequency)
 
@@ -414,8 +411,8 @@ class QuadraticResponseDriver(NonlinearSolver):
         profiler.check_memory_usage('CPP')
 
         quad_dict = self.compute_quad_components(Focks, freqpairs, X, d_a_mo,
-                                                 Nx, self.comp, scf_results,
-                                                 molecule, ao_basis, profiler)
+                                                 Nx, scf_results, molecule,
+                                                 ao_basis, profiler)
 
         valstr = '*** Time spent in quadratic response calculation: '
         valstr += '{:.2f} sec ***'.format(time.time() - start_time)
@@ -433,7 +430,7 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         return quad_dict
 
-    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx, track,
+    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx,
                                 scf_results, molecule, ao_basis, profiler):
         """
         Computes all the relevant terms to compute a general quadratic
@@ -450,8 +447,6 @@ class QuadraticResponseDriver(NonlinearSolver):
             The SCF density in MO basis
         :param Nx:
             A dictionary containing all the response vectors in distributed form
-        :param track:
-            The tensor components (self.comp); not used.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
