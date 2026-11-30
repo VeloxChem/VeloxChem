@@ -50,6 +50,7 @@ from .firstorderprop import FirstOrderProperties
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
                            dft_and_ri_sanity_check,
                            nonlinear_response_environment_sanity_check)
+from .errorhandler import assert_msg_critical
 from .checkpoint import (check_distributed_focks, read_distributed_focks,
                          write_distributed_focks)
 
@@ -73,11 +74,6 @@ class ShgDriver(NonlinearSolver):
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
-        - a_operator: The A operator.
-        - b_operator: The B operator.
-        - c_operator: The C operator.
-        - a_components: Cartesian components of the A operator.
-        - b_components: Cartesian components of the B operator.
         - shg_type: 'full' or 'reduced' SHG calculation.
     """
 
@@ -103,21 +99,12 @@ class ShgDriver(NonlinearSolver):
         self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
 
-        self.a_operator = 'dipole'
-        self.b_operator = 'dipole'
-        self.c_operator = 'dipole'
-        self.a_components = 'xyz'
-        self.b_components = 'xyz'
-
         self.shg_type = 'full'
 
         # input keywords
         self._input_keywords['response'].update({
             'frequencies': ('seq_range', 'frequencies'),
             'damping': ('float', 'damping parameter'),
-            'a_operator': ('str_lower', 'A operator'),
-            'b_operator': ('str_lower', 'B operator'),
-            'c_operator': ('str_lower', 'C operator'),
             'shg_type': ('str_lower', 'full or reduced SHG calculation'),
         })
 
@@ -164,6 +151,12 @@ class ShgDriver(NonlinearSolver):
             each frequency ('beta') and its projection on the dipole moment
             ('beta_bar'), on the master rank; None on the other ranks.
         """
+
+        # sanity check
+        assert_msg_critical(
+            self.shg_type in ('full', 'reduced'),
+            f'{type(self).__name__}: shg_type must be full or reduced, not ' +
+            f'{self.shg_type}')
 
         if self.norm_thresh is None:
             self.norm_thresh = self.conv_thresh * 1.0e-6
@@ -225,13 +218,16 @@ class ShgDriver(NonlinearSolver):
         else:
             dipole_mats = tuple()
 
+        # SHG is a dipole property, as THG and TPA are: the operators are
+        # fixed, and the X[2] and A[2] terms below use the dipole integrals.
+        operator = 'dipole'
+        component = 'xyz'
+
         linear_solver = LinearSolver(self.comm, self.ostream)
-        a_grad = linear_solver.get_complex_prop_grad(self.a_operator,
-                                                     self.a_components,
+        a_grad = linear_solver.get_complex_prop_grad(operator, component,
                                                      molecule, ao_basis,
                                                      scf_results)
-        b_grad = linear_solver.get_complex_prop_grad(self.b_operator,
-                                                     self.b_components,
+        b_grad = linear_solver.get_complex_prop_grad(operator, component,
                                                      molecule, ao_basis,
                                                      scf_results)
 
@@ -242,14 +238,14 @@ class ShgDriver(NonlinearSolver):
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
                 # Nonlinear response uses r instead of mu as the dipole operator
-                if self.a_operator == 'dipole':
+                if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
                 # Nonlinear response uses r instead of mu as the dipole operator
-                if self.b_operator == 'dipole':
+                if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
         # The A frequencies, 2w (plain addition instead of sum)
