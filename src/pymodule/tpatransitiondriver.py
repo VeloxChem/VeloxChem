@@ -229,7 +229,7 @@ class TpaTransitionDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
@@ -250,27 +250,29 @@ class TpaTransitionDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
-        # NOTE: the B vectors are formed before the solvers this driver drives
-        # are made and lent to each of them (riresponse.lend_ri), rather than
-        # formed by each. The integral setup in compute_quad_components
-        # uses them again. Not gated on _uses_ri_jk(), for the reason given
-        # in _init_eri.
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
 
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_quad_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
         if self.ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, ao_basis)
 
@@ -373,8 +375,8 @@ class TpaTransitionDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
@@ -400,27 +402,38 @@ class TpaTransitionDriver(NonlinearSolver):
     def compute_quad_components(self, Focks, freqs, X, d_a_mo, Nx, scf_results,
                                 molecule, ao_basis, profiler, Xf):
         """
-        Computes all the relevent terms to compute a general quadratic response function
+        Computes the TPA transition moments and strengths from the double
+        residue of the quadratic response function.
 
-        :param freqparis:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            complex response solver.
+        :param freqs:
+            The frequencies of the first-order response vectors, -w_f/2 for
+            each excited state f.
         :param X:
-            A dictonary of matricies containing all the property integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
-        :param kX:
-            A dictonary containing all the response matricies
+        :param Nx:
+            A dictionary containing all the first-order response vectors in
+            distributed form
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictionary containing all the relevent terms for quadratic response
+            A dictionary of the photon energies, transition moments, TPA
+            strengths and dipole moments on the master rank; None on the
+            other ranks.
         """
 
         if self.rank == mpi_master():
@@ -741,24 +754,29 @@ class TpaTransitionDriver(NonlinearSolver):
 
         :param freqs:
             A list of the frequencies
-        :param kX:
-            A dictonary with all the first-order response matrices
+        :param Nx:
+            A dictionary with all the first-order response vectors in
+            distributed form
         :param mo:
             A matrix containing the MO coefficients
         :param nocc:
             Number of occupied orbitals
+        :param norb:
+            Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            first_order_dens:
-             A list of first-order one-time tranformed compounded densities
-            second_order_dens:
-             A list of first-order two-time tranformed compounded densities
+            The first-order one-time and two-time transformed compounded
+            densities as distributed arrays. The RI-JK factors of the
+            two-time ones are kept in _ri_jk_factors for get_fock_dict.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities which reach the Fock build. Only the
+        # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, and they are real, so each
         # of them is one factor and not the two a complex one is carried by.
         self._ri_jk_factors = None
@@ -783,7 +801,7 @@ class TpaTransitionDriver(NonlinearSolver):
                 kc = LinearSolver.lrvec2mat(Nc, nocc, norb)
                 kc_ = LinearSolver.lrvec2mat(self.flip_yz(Nc), nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dbx = self.commut_mo_density(kbx, nocc)
                 Dby = self.commut_mo_density(kby, nocc)
@@ -792,14 +810,14 @@ class TpaTransitionDriver(NonlinearSolver):
                 Dc = self.commut_mo_density(kc, nocc)
                 Dc_ = self.commut_mo_density(kc_, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 Dbcx = self.commut(kbx, Dc) + self.commut(kc, Dbx)
                 Dbcy = self.commut(kby, Dc) + self.commut(kc, Dby)
                 Dbcz = self.commut(kbz, Dc) + self.commut(kc, Dbz)
                 Dcc_ = self.commut(kc_, Dc) + self.commut(kc, Dc_)
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals and in the order the columns are laid out
                 # below. The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
@@ -882,8 +900,10 @@ class TpaTransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -900,7 +920,7 @@ class TpaTransitionDriver(NonlinearSolver):
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -966,20 +986,24 @@ class TpaTransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
+        :param Nx:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of response solver
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for QRF
+            A dictionary of the E[3] contractions for the TPA transition
+            moments, on the master rank
         """
 
         e3vec = {}
@@ -1265,7 +1289,7 @@ class TpaTransitionDriver(NonlinearSolver):
         Gets two-photon absorption spectrum.
 
         :param rsp_results:
-            A dictonary containing the result of TPA transition calculation.
+            A dictionary containing the result of TPA transition calculation.
         :param x_data:
             The list or array of x values.
         :param x_unit:

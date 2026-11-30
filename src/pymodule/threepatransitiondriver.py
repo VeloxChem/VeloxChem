@@ -229,7 +229,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
@@ -250,27 +250,29 @@ class ThreePATransitionDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
-        # NOTE: the B vectors are formed before the solvers this driver drives
-        # are made and lent to each of them (riresponse.lend_ri), rather than
-        # formed by each. The integral setup in compute_cubic_components
-        # uses them again. Not gated on _uses_ri_jk(), for the reason given
-        # in _init_eri.
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
 
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_cubic_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
         if self.ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, ao_basis)
 
@@ -375,8 +377,8 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
@@ -402,27 +404,38 @@ class ThreePATransitionDriver(NonlinearSolver):
     def compute_cubic_components(self, Focks, freqs, X, d_a_mo, Nx, scf_results,
                                  molecule, ao_basis, profiler, Xf):
         """
-        Computes all the relevent terms to compute a general quadratic response function
+        Computes the 3PA transition moments and strengths from the residue
+        of the cubic response function.
 
-        :param freqparis:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            first complex response solver.
+        :param freqs:
+            The frequencies of the first-order response vectors, -w_f/3 for
+            each excited state f.
         :param X:
-            A dictonary of matricies containing all the property integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
-        :param kX:
-            A dictonary containing all the response matricies
+        :param Nx:
+            A dictionary containing all the first-order response vectors in
+            distributed form
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictionary containing all the relevent terms for quadratic response
+            A dictionary of the photon energies, transition moments, 3PA
+            strengths and ground-state dipole moment on the master rank; None
+            on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -468,7 +481,7 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         Nxy, f_xy = self.get_nxy(freqs, Nx, fock_dict, Focks, nocc, norb, d_a_mo, X, molecule, ao_basis, scf_results,Xf)
 
-        # Needs tgo be fixed
+        # Needs to be fixed
         density_list1_two, density_list2_two = self.get_densities_II(freqs, Nx, Nxy, mo, nocc, norb,Xf)
 
         fock_profiler_two = Profiler({
@@ -478,7 +491,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             'memory_tracing': self.memory_tracing,
         })
 
-        # Needs tgo be fixed
+        # Needs to be fixed
         fock_dict_two = self.get_fock_dict_II(freqs, density_list1_two,density_list2_two, F0, mo,molecule, ao_basis, eri_dict,dft_dict, fock_profiler_two)
 
         fock_profiler_two.end(self.ostream)
@@ -658,21 +671,26 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
-        :param kXY:
-            A dict of the two index response matrices
+        :param N:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param D0:
+            The SCF density in MO basis
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            The dictionaries of the E[4] and the S[4] contractions, on the
+            master rank.
         """
 
         e4_vec = {}
@@ -849,23 +867,39 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def get_nxy(self, freqs, Nx, fo, fo2, nocc, norb, d_a_mo, X, molecule,ao_basis, scf_results,Xf):
         """
-        Computed NXY
+        Computes the two index response vectors (Nxy) with a second complex
+        response solver.
 
-        :param wi:
+        :param freqs:
             A list of freqs
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param d_a_mo:
+            The SCF density in MO basis
+        :param X:
+            A dictionary of matrices containing all the property integrals
+        :param molecule:
+            The molecule.
+        :param ao_basis:
+            The AO basis.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            The two index response vectors and their Fock matrices, from the
+            second complex response solver.
         """
         # We need N_xf, N_yf, N_zf
 
@@ -1024,14 +1058,14 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def get_densities_II(self, freq, N, N2, mo, nocc, norb,Xf):
         """
-        Computes the  densities needed for the Fock matrices.
+        Computes the densities needed for the second nonlinear Fock matrices.
 
-        :param freqtriples:
-            A list of the frequency triples
-        :param Nx:
-            A dictonary with all the first-order response vectors in
+        :param freq:
+            A list of the frequencies
+        :param N:
+            A dictionary with all the first-order response vectors in
             distributed form
-        :param Nxy:
+        :param N2:
             A dict of the two index response vectors in distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -1039,15 +1073,20 @@ class ThreePATransitionDriver(NonlinearSolver):
             Number of occupied orbitals
         :param norb:
             Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A list of tranformed compounded densities
+            The one-time and two-time transformed compounded densities as
+            distributed arrays. The RI-JK factors of the two-time ones are
+            kept in _ri_jk_factors for get_fock_dict_II.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities which reach the Fock build. Only the
+        # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, so this is the one set of
         # the general shape and not the two of the pass before.
         self._ri_jk_factors = None
@@ -1091,14 +1130,14 @@ class ThreePATransitionDriver(NonlinearSolver):
                 kxz = self.complex_lrvec2mat(Nxz, nocc, norb)
                 kyz = self.complex_lrvec2mat(Nyz, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
                 Dz = self.commut_mo_density(kz, nocc)
                 Df = self.commut_mo_density(kf, nocc)
 
-                # create the second-order two indexed densities #
+                # create the second-order two-indexed densities
 
                 Dfx = self.commut_mo_density(kfx, nocc)
                 Dfy = self.commut_mo_density(kfy, nocc)
@@ -1111,7 +1150,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dxz = self.commut_mo_density(kxz, nocc)
                 Dyz = self.commut_mo_density(kyz, nocc)
 
-                # create the second-order three indexed densities #
+                # create the second-order three-indexed densities
 
                 Dx_fx = self.commut(kx, Dfx)
                 Dfx_x = self.commut(kfx, Dx)
@@ -1162,9 +1201,9 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Df_yz = self.commut(kf, Dyz)
                 Dyz_f = self.commut(kyz, Df)
 
-                # NOTE: named in the molecular orbitals rather than transformed
-                # where they are formed, so that the factors below and the
-                # matrices are the one expression and cannot drift apart.
+                # Named in the molecular orbitals rather than transformed where
+                # they are formed, so that the factors below and the matrices
+                # come from the one expression.
 
                 # xx
                 # 0.5 * fxfx.T + 0.5 * fxfx.T + 0.5 * ffxx.T
@@ -1190,7 +1229,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # 0.5 * fyfz.T + 0.5 * fzyf.T + 0.5 * ffyz.T
                 mo_Dfyz = (Dy_fz + Dfz_y) + (Dz_fy + Dfy_z) + (Df_yz + Dyz_f)
 
-                # NOTE: the factors, in the order the columns are laid out below.
+                # The factors, in the order the columns are laid out below.
                 # The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
                 if self._ri_jk_factors is not None:
@@ -1281,25 +1320,30 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param freqs:
             A list of the frequencies
-        :param kX:
-            A dictonary with all the first-order response matrices
+        :param Nx:
+            A dictionary with all the first-order response vectors in
+            distributed form
         :param mo:
             A matrix containing the MO coefficients
         :param nocc:
             Number of occupied orbitals
+        :param norb:
+            Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            first_order_dens:
-             A list of first-order one-time tranformed compounded densities
-            second_order_dens:
-             A list of first-order two-time tranformed compounded densities
+            The first-order one-, two- and three-time transformed compounded
+            densities as distributed arrays. The RI-JK factors of the two- and
+            three-time ones are kept in _ri_jk_factors for get_fock_dict.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
         distributed_density_3 = None
 
-        # NOTE: the factors of the two orders which reach the Fock build, kept
+        # The factors of the two orders which reach the Fock build, kept
         # apart as lists of the occupied and the virtual right factor. The
         # densities of this driver are real, so each of them is one factor and
         # not the two a complex one is carried by.
@@ -1329,14 +1373,14 @@ class ThreePATransitionDriver(NonlinearSolver):
 
                 kf = LinearSolver.lrvec2mat(Nf, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
                 Dz = self.commut_mo_density(kz, nocc)
                 Df = self.commut_mo_density(kf, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 Dbfx = self.commut(kx, Df) + self.commut(kf, Dx)
                 Dbfy = self.commut(ky, Df) + self.commut(kf, Dy)
@@ -1348,7 +1392,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dbc_xz = self.commut(kx, Dz) + self.commut(kz, Dx)
                 Dbc_yz = self.commut(ky, Dz) + self.commut(kz, Dy)
 
-                # create the first order three indexed densities #
+                # create the first-order three-indexed densities
 
                 # xx
                 Dbcf_xx = self.commut(kx, Dbfx)  # bcd + bdc
@@ -1365,22 +1409,22 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dbcf_zz += self.commut(kz, Dbfz)  # cbd + cdb
                 Dbcf_zz += self.commut(kf, Dbc_zz)  # dbc + dcb
 
-                #  xy
+                # xy
                 Dbcf_xy = self.commut(kx, Dbfy)  # bcd + bdc
                 Dbcf_xy += self.commut(ky, Dbfx)  # cbd + cdb
                 Dbcf_xy += self.commut(kf, Dbc_xy)  # dbc + dcb
 
-                #  xz
+                # xz
                 Dbcf_xz = self.commut(kx, Dbfz)  # bcd + bdc
                 Dbcf_xz += self.commut(kz, Dbfx)  # cbd + cdb
                 Dbcf_xz += self.commut(kf, Dbc_xz)  # dbc + dcb
 
-                #  yz
+                # yz
                 Dbcf_yz = self.commut(ky, Dbfz)  # bcd + bdc
                 Dbcf_yz += self.commut(kz, Dbfy)  # cbd + cdb
                 Dbcf_yz += self.commut(kf, Dbc_yz)  # dbc + dcb
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals and in the order the columns are laid out
                 # below. The two orders are collected apart because the array of
                 # each is cut with a stride of its own where there is a
@@ -1489,12 +1533,15 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,molecule, ao_basis, eri_dict, dft_dict, profiler=None):
         """
-        Computes the Fock matrices for a cubic response function
+        Computes the second nonlinear Fock matrices for the 3PA transition
+        moments.
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1511,7 +1558,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1540,7 +1587,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                                                        key_freq_pairs)
             self.restart = self.comm.bcast(self.restart, mpi_master())
 
-        # examine checkpoint file for distributed Focks
+        # read or compute distributed Focks
 
         if self.restart:
             dist_focks = read_distributed_focks(fock_file, self.comm,
@@ -1588,12 +1635,17 @@ class ThreePATransitionDriver(NonlinearSolver):
                       dft_dict=None,
                       profiler=None):
         """
-        Computes the Fock matrices for a quadratic response function
+        Computes the first nonlinear Fock matrices for the 3PA transition
+        moments.
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
+        :param third_order_dens:
+            The first-order three-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1606,9 +1658,11 @@ class ThreePATransitionDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1669,7 +1723,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             factors = self._ri_jk_factors
 
             if self._dft:
-                # NOTE: two arrays, each cut with a stride of its own, so the
+                # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
@@ -1694,7 +1748,7 @@ class ThreePATransitionDriver(NonlinearSolver):
 
                 density_list_23.append(third_order_dens, axis=1)
 
-                # NOTE: one array of the two orders laid end to end, cut with one
+                # One array of the two orders laid end to end, cut with one
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
@@ -1732,20 +1786,30 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
+        :param Nx:
+            A dict of the single index response vectors in distributed form
+        :param N_xy:
+            A dict of the two index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of response solver
+            A dictionary of transformed Fock matrices from get_fock_dict_II
+        :param fo3:
+            A dictionary of transformed Fock matrices of the two index
+            response vectors, from the second complex response solver
+            (get_nxy)
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for QRF
+            A dictionary of the E[3] contractions for the 3PA transition
+            moments, on the master rank
         """
 
         e3vec = {}
