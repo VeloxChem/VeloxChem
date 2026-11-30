@@ -281,10 +281,8 @@ class CphfSolver(LinearSolver):
                               eri_dict, dft_dict, pe_dict, profiler,
                               self._method_type)
 
-        # lists that will hold the solutions and residuals
-        # TODO: double check residuals in _setup_trials_full_size
+        # lists that will hold the solutions and residual norms
         solutions = [None for x in range(dof)]
-        residuals = list(np.zeros((dof)))
         relative_residual_norm = [None for x in range(dof)]
 
         iter_per_trial_in_hours = None
@@ -302,6 +300,11 @@ class CphfSolver(LinearSolver):
 
             self._cur_iter = iteration
             num_vecs = self.dist_trials.shape(1)
+
+            # The residuals of the equations not converged in this iteration,
+            # from which the new trial vectors are made. A converged equation
+            # is skipped in later iterations and gets no new trial vectors.
+            residuals = []
 
             for x in range(dof):
                 if (iteration > 0 and
@@ -342,7 +345,7 @@ class CphfSolver(LinearSolver):
                 if relative_residual_norm[x] < self.conv_thresh:
                     solutions[x] = u
                 else:
-                    residuals[x] = dist_residual
+                    residuals.append(dist_residual)
 
             # write to output
             if self.rank == mpi_master():
