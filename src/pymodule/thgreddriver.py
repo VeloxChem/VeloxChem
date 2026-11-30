@@ -54,7 +54,7 @@ from .checkpoint import write_distributed_focks
 class ThgReducedDriver(NonlinearSolver):
     """
     Implements the isotropic cubic response driver for third-harmonic generation
-    (thg)
+    (THG).
 
     # vlxtag: RHF, thg, CR
 
@@ -66,7 +66,8 @@ class ThgReducedDriver(NonlinearSolver):
     Instance variables
         - is_converged: The flag for convergence.
         - frequencies: The frequencies.
-        - comp: The list of all the gamma tensor components
+        - comp: The gamma tensor components and their frequencies
+          (get_comp).
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
@@ -123,15 +124,16 @@ class ThgReducedDriver(NonlinearSolver):
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_tensors:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-            A dictonary containing the isotropic T[4], T[3], X[3], A[3], X[2],
-            A[2] contractions and the isotropic cubic response functions for
-            thg.
+            A dictionary of the isotropic reduced THG response ('THG', keyed by
+            (w, w, w)), its T[4], T[3], X[3], A[3], X[2] and A[2] terms (at the
+            top level and under 'other') and the frequencies, on the master
+            rank; an empty dictionary on the other ranks.
         """
 
         if self.norm_thresh is None:
@@ -167,9 +169,9 @@ class ThgReducedDriver(NonlinearSolver):
 
         start_time = time.time()
 
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_tensors)
 
         eri_dict = self._init_eri(molecule, ao_basis)
@@ -192,7 +194,7 @@ class ThgReducedDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
@@ -213,12 +215,12 @@ class ThgReducedDriver(NonlinearSolver):
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
         # Storing the dipole integral matrices used for the X[3],X[2],A[3] and
-        # A[2] contractions in MO basis
+        # A[2] contractions in MO basis
         if self.rank == mpi_master():
             v_grad = {
                 (op, w_): v
@@ -269,7 +271,7 @@ class ThgReducedDriver(NonlinearSolver):
 
         # The first-order response vectors with negative frequency are
         # obtained from the first-order response vectors with positive
-        # frequency by using flip_zy, see article.
+        # frequency by using flip_yz (see the TPA article printed by TpaDriverBase._print_reference).
 
         for (op, w) in Focks['Fb']:
 
@@ -288,7 +290,7 @@ class ThgReducedDriver(NonlinearSolver):
         profiler.check_memory_usage('1st CPP')
 
         # Computing the third-order gradient and also the contractions of
-        # A[3] and A[2] which formally are not part of the third-order gradient
+        # A[3] and A[2] which formally are not part of the third-order gradient
         # but which are used for the cubic response function
 
         tpa_dict = self.compute_thg_components(Focks, self.frequencies, X,
@@ -304,8 +306,8 @@ class ThgReducedDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
@@ -316,16 +318,19 @@ class ThgReducedDriver(NonlinearSolver):
                                scf_tensors, molecule, ao_basis, profiler,
                                eri_dict, dft_dict):
         """
-        Computes all the relevent terms to third-order isotropic gradient
+        Computes all the relevant terms to third-order isotropic gradient
 
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            first complex response solver ('Fb').
         :param w:
             A list of all the frequencies
         :param X:
-            A dictonary of matricies containing all the dipole integrals
+            A dictionary of matrices containing all the dipole integrals
         :param d_a_mo:
             The SCF density in MO basis
         :param Nx:
-            A dictonary containing all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param track:
             A list that contains all the information about which γ components
             and at what freqs they are to be computed
@@ -333,16 +338,18 @@ class ThgReducedDriver(NonlinearSolver):
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
+        :param profiler:
+            The profiler.
         :param eri_dict:
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
 
         :return:
-            A dictionary containing all the relevent terms to third-order
-            isotropic gradient
+            The results dictionary that compute returns, on the master rank;
+            an empty dictionary on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -370,7 +377,7 @@ class ThgReducedDriver(NonlinearSolver):
             'memory_tracing': self.memory_tracing,
         })
 
-        #  computing the compounded first-order Fock matrices
+        # computing the compounded first-order Fock matrices
         fock_dict = self.get_fock_dict(w, density_list1, density_list2,
                                        density_list3, F0, mo, molecule,
                                        ao_basis, eri_dict, dft_dict,
@@ -406,7 +413,7 @@ class ThgReducedDriver(NonlinearSolver):
             'memory_tracing': self.memory_tracing,
         })
 
-        # computing the remaning second-order Fock matrices from the
+        # computing the remaining second-order Fock matrices from the
         # second-order densities
         fock_dict_two = self.get_fock_dict_II(w, density_list_two1,
                                               density_list_two2, mo, molecule,
@@ -433,8 +440,8 @@ class ThgReducedDriver(NonlinearSolver):
 
         profiler.check_memory_usage('X[3],A[3],X[2],A[2]')
 
-        # Combining all the terms to evaluate the iso-tropic cubic response
-        # function. For thg Full and reduced, see article
+        # Combining all the terms to evaluate the isotropic cubic response
+        # function (see the TPA article printed by TpaDriverBase._print_reference).
 
         t4_dict = self.get_t4(self.frequencies, e4_dict, Nx, self.comp, d_a_mo,nocc, norb)
         t3_dict = self.get_t3(self.frequencies, e3_dict, Nx, self.comp, nocc,norb)
@@ -480,7 +487,7 @@ class ThgReducedDriver(NonlinearSolver):
         :param wi:
             A list of the frequencies
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -490,14 +497,17 @@ class ThgReducedDriver(NonlinearSolver):
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-, two- and three-time transformed compounded densities,
+            as distributed arrays. The RI-JK factors of the two- and
+            three-time ones are kept in _ri_jk_factors for get_fock_dict
+            (on the master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
         distributed_density_3 = None
 
-        # NOTE: the factors of the two orders which reach the Fock build, kept
+        # The factors of the two orders which reach the Fock build, kept
         # apart as lists of the occupied and the virtual right factor. The
         # densities of this driver are real, so each of them is one factor and
         # not the two a complex one is carried by.
@@ -525,13 +535,13 @@ class ThgReducedDriver(NonlinearSolver):
                 ky = self.complex_lrvec2mat(ny, nocc, norb)
                 kz = self.complex_lrvec2mat(nz, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
                 Dz = self.commut_mo_density(kz, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 # σ terms #
 
@@ -559,7 +569,7 @@ class ThgReducedDriver(NonlinearSolver):
                 D_lamtau_xz = 2.0 * D_sig_xz
                 D_lamtau_yz = 2.0 * D_sig_yz
 
-                # Create first order three indexed Densities #
+                # create the first-order three-indexed densities
 
                 D_lam_sig_tau_x = (self.commut(kx, one_third * D_sig_xx) +
                                    self.commut(ky, one_third * D_sig_xy) +
@@ -585,7 +595,7 @@ class ThgReducedDriver(NonlinearSolver):
                                     self.commut(ky, one_third * D_lamtau_yz) +
                                     self.commut(kz, one_third * D_lamtau_zz))
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals and in the order the columns are laid out
                 # below. The two orders are collected apart because the array of
                 # each is cut with a stride of its own where there is a
@@ -685,8 +695,12 @@ class ThgReducedDriver(NonlinearSolver):
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
+        :param density_list3:
+            The three-time transformed compounded densities
         :param F0_a:
             The Fock matrix in MO basis
         :param mo:
@@ -699,9 +713,11 @@ class ThgReducedDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -745,7 +761,7 @@ class ThgReducedDriver(NonlinearSolver):
             factors = self._ri_jk_factors
 
             if self._dft:
-                # NOTE: two arrays, each cut with a stride of its own, so the
+                # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
@@ -769,7 +785,7 @@ class ThgReducedDriver(NonlinearSolver):
                                                    distribute=False)
                 density_list_23.append(density_list3, axis=1)
 
-                # NOTE: one array of the two orders laid end to end, cut with one
+                # One array of the two orders laid end to end, cut with one
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
@@ -814,14 +830,14 @@ class ThgReducedDriver(NonlinearSolver):
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from fock_dict
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[4] tensors for the isotropic cubic
+            A dictionary of compounded E[4] tensors for the isotropic cubic
             response function for TPA
         """
 
@@ -868,13 +884,13 @@ class ThgReducedDriver(NonlinearSolver):
             ky = (self.complex_lrvec2mat(ny, nocc, norb)).T
             kz = (self.complex_lrvec2mat(nz, nocc, norb)).T
 
-            # computes all the compounded Φ_αβ, see article, where small phi
+            # computes all the compounded Φ_αβ (see the TPA article printed by TpaDriverBase._print_reference), where small phi
             # here is defined as:
             #   φ(κa,κb,Fb,F0) = [κa,[κb,F0]+3Fb]
             #   Φ_αα^σ = φ(κα,κα,Fα,F0) + φ(κα,κα,Fα,F0) +
             #            Σ_{ρ}^{x,y,z}[φ(κρ,κρ,Fρ,F0)] (for α=β)
             #   Φ_αβ^σ = φ(κa,κa,Fb,F0) + φ(κb,κb,Fb,F0) (for α≠β)
-            # For the Φ_{αβ}^{λ+τ} component see article.
+            # For the Φ_{αβ}^{λ+τ} component, see the TPA article printed by TpaDriverBase._print_reference.
 
             Pxx = self.phi(kx, kx, Fx, F0)
             Pyy = self.phi(ky, ky, Fy, F0)
@@ -913,9 +929,9 @@ class ThgReducedDriver(NonlinearSolver):
                 self.phi(ky, kz, Fz, F0) + self.phi(kz, ky, Fy, F0) +
                 self.phi(ky, kz, Fz, F0) + self.phi(kz, ky, Fy, F0))
 
-            # Computess all the elements of the Fock vector formed from the
+            # Computes all the elements of the Fock vector formed from the
             # E[4] contraction as E[4]NxNyNz = [f_{is} // f_{si}], for the
-            # isotropic case, as derived in the article
+            # isotropic case (see the TPA article printed by TpaDriverBase._print_reference)
             # The elements of f_{is} for each spatial component α is given by
             # an expression of the form
             # f_α = Σ_{β}^{x,y,z} [κ_{β}^{ω},Φ_{αβ}^{λ+τ}+f_{αβ}^{λ+τ}] +
@@ -975,23 +991,23 @@ class ThgReducedDriver(NonlinearSolver):
         :param X:
             Dipole integrals
         :param fock_dict:
-            A dictonary containing all the Fock matricies
+            A dictionary containing all the Fock matrices
         :param Nx:
-            A dictonary containg all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The number of total orbitals
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_tensors:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-            A dictonary of Fock matrices from the subspace,second-order
-            response vectors and second-order response matrices
+            The second-order response vectors and their Fock matrices, from
+            the second complex response solver
         """
 
         # Get second-order gradients
@@ -999,7 +1015,7 @@ class ThgReducedDriver(NonlinearSolver):
 
         # Frequencies to compute
         if self.rank == mpi_master():
-            # note: use plain addition instead of sum
+            # plain addition instead of sum
             freq = tuple([0.0] + [x[0] + x[1] for x in zip(w, w)])
         else:
             freq = None
@@ -1025,7 +1041,7 @@ class ThgReducedDriver(NonlinearSolver):
             fpath = fpath.with_name(fpath.stem)
             N_total_drv.checkpoint_file = str(fpath) + '_thg_2_full.h5'
 
-        # commutpute second-order response vectors
+        # compute second-order response vectors
 
         with lend_ri(self, N_total_drv):
             N_total_results = N_total_drv.compute(
@@ -1047,7 +1063,7 @@ class ThgReducedDriver(NonlinearSolver):
         :param wi:
             A list of the frequencies
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param Nxy:
             A dict of the two index response vectors in distributed form
@@ -1059,13 +1075,16 @@ class ThgReducedDriver(NonlinearSolver):
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-time and two-time transformed compounded densities, as
+            distributed arrays. The RI-JK factors of the two-time ones are
+            kept in _ri_jk_factors for get_fock_dict_II (on the master
+            rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities which reach the Fock build. Only the
+        # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, so this is the one set of
         # the general shape and not the two of the pass before.
         self._ri_jk_factors = None
@@ -1099,7 +1118,7 @@ class ThgReducedDriver(NonlinearSolver):
                 ky = self.complex_lrvec2mat(ny, nocc, norb)
                 kz = self.complex_lrvec2mat(nz, nocc, norb)
 
-                # SIGMA contributiatons #
+                # SIGMA contributions #
                 Dc_x = self.commut_mo_density(kx, nocc)
                 Dc_y = self.commut_mo_density(ky, nocc)
                 Dc_z = self.commut_mo_density(kz, nocc)
@@ -1135,7 +1154,7 @@ class ThgReducedDriver(NonlinearSolver):
                 Dz += 3.0 * self.commut(kz, D_sig_zz)
                 Dz += 3.0 * self.commut(k_sig_zz, Dc_z)
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals and in the order the columns are laid out
                 # below. The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
@@ -1217,9 +1236,9 @@ class ThgReducedDriver(NonlinearSolver):
         :param wi:
             A list of the frequencies
         :param Fock:
-            A dictonary containing all the Fock matricies
+            A dictionary containing all the Fock matrices
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param nocc:
             The number of occupied orbitals
@@ -1227,7 +1246,7 @@ class ThgReducedDriver(NonlinearSolver):
             The number of total orbitals
 
         :return:
-            A dictonary of compounded gradient vectors
+            A dictionary of compounded gradient vectors
         """
 
         xy_dict = {}
@@ -1334,8 +1353,10 @@ class ThgReducedDriver(NonlinearSolver):
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param mo:
             A matrix containing the MO coefficients
         :param molecule:
@@ -1346,15 +1367,17 @@ class ThgReducedDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded second-order Fock-matrices
+            A dictionary of compounded second-order Fock matrices
         """
 
         if self.rank == mpi_master():
             self._print_fock_header()
 
-        # generate key-frequency paris
+        # generate key-frequency pairs
 
         key_freq_pairs = []
         for w in wi:
@@ -1424,16 +1447,16 @@ class ThgReducedDriver(NonlinearSolver):
         :param Nxy:
             A dict of the two index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices from fock_dict_two
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
+            A dictionary of compounded E[3] tensors for the isotropic cubic
             response function for TPA
         """
 
@@ -1549,11 +1572,11 @@ class ThgReducedDriver(NonlinearSolver):
             A list that contains information about what γ components that are
             to be computed and which freqs
         :param X:
-            A dictonray with all the property integral matricies
+            A dictionary with all the property integral matrices
         :param Nx:
-            A dictonary with all the respone vectors in distributed form
+            A dictionary with all the response vectors in distributed form
         :param Nxy:
-            A dictonary containing all the two-index response vectors in
+            A dictionary containing all the two-index response vectors in
             distributed form
         :param da:
             The SCF density matrix in MO basis
@@ -1563,7 +1586,7 @@ class ThgReducedDriver(NonlinearSolver):
             The total number of orbitals
 
         :return:
-            A dictonary of final X[2],A[2] contraction values
+            A dictionary of final X[2],A[2] contraction values
         """
 
         na_a3_nx_ny_dict = {}
@@ -1701,7 +1724,7 @@ class ThgReducedDriver(NonlinearSolver):
             The number of total orbitals
 
         :return:
-            A dictonary of final S[4] contraction values
+            A dictionary of final S[4] contraction values
         """
 
         S4 = {}
@@ -1858,17 +1881,17 @@ class ThgReducedDriver(NonlinearSolver):
     def get_t4(self, wi, e4_dict, Nx, track, da, nocc, norb):
         """
         Computes the contraction of the E[4] tensor with that of the S[4] and
-        R[4] tensors to return the contraction of T[4] as a dictonary of
+        R[4] tensors to return the contraction of T[4] as a dictionary of
         vectors. T[4]NxNyNz = (E^[4]-ω_1S^[4]-ω_1S^[4]-ω_3S^[4]-γiR^[4])
 
         :param wi:
             A list of all the freqs
         :param e4_dict:
-            A dictonary of all the E[4] contraction
+            A dictionary of all the E[4] contraction
         :param Nx:
-            A dictonray containng all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param track:
-            A list containg information about all the γ components that are to
+            A list containing information about all the γ components that are to
             be computed
         :param da:
             The SCF density matrix in MO basis
@@ -1878,7 +1901,7 @@ class ThgReducedDriver(NonlinearSolver):
             The total number of orbitals
 
         :return:
-            A dictonary of final T[4] contraction values
+            A dictionary of final T[4] contraction values
         """
 
         T4 = {}
@@ -1919,14 +1942,14 @@ class ThgReducedDriver(NonlinearSolver):
                              [(ζ_{α}^{σσ} + ζ_{α}^{λλ+ττ} + f_{α}^{λσ,τ})_is]
         t3term = Σ_{α} N_{α} [(ζ_{α}^{σσ} + ζ_{α}^{λλ+ττ} + f_{α}^{λσ,τ})_si]
 
-        For more details see article
+        For more details, see the TPA article printed by TpaDriverBase._print_reference.
 
         :param freqs:
-            List of frequencies of the pertubations
+            List of frequencies of the perturbations
         :param e3_dict:
-            A dictonary that contains the contractions of E[3]
+            A dictionary that contains the contractions of E[3]
         :param Nx:
-            A dictonray containng all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param track:
             A list containing information about what tensor components that are
             being computed
@@ -1936,7 +1959,7 @@ class ThgReducedDriver(NonlinearSolver):
             The total number of orbitals
 
         :return:
-            A dictonary of the final values for the NaT[3]NxNyz contractions
+            A dictionary of the final values for the NaT[3]NxNyz contractions
         """
 
         t3_term = {}
@@ -2089,6 +2112,9 @@ class ThgReducedDriver(NonlinearSolver):
 
         The magnitude |gamma| is included for comparison and is not the
         third-harmonic generation intensity.
+
+        :param rsp_results:
+            The results dictionary that compute returns.
         """
 
         width = 82
@@ -2126,6 +2152,9 @@ class ThgReducedDriver(NonlinearSolver):
     def _print_results2(self, rsp_results):
         """
         Prints the THG summary and detailed contributions for debugging.
+
+        :param rsp_results:
+            The results dictionary that compute returns.
         """
 
         self._print_results(rsp_results)
@@ -2179,7 +2208,7 @@ class ThgReducedDriver(NonlinearSolver):
             A list of all the frequencies for the THG calculation
 
         :return:
-            A list of gamma tensors components inlcuded in the isotropic cubic
+            A list of gamma tensors components included in the isotropic cubic
             response with their corresponding frequencies
         """
 
@@ -2201,14 +2230,12 @@ class ThgReducedDriver(NonlinearSolver):
 
     def phi(self, kA, kB, Fb, F0):
         """
-        Returns a matrix used for the E[3] contraction
+        Returns a matrix used for the E[3] contraction
 
         :param kA:
             First-order or Second-order response matrix
         :param kB:
             First-order or Second-order response matrix
-        :param Fa:
-            First-order or Second-order perturbed Fock matrix
         :param Fb:
             First-order or Second-order perturbed Fock matrix
         :param F0:
