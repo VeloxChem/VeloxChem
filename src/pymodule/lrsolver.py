@@ -65,6 +65,8 @@ class LinearResponseSolver(LinearResponseSolverBase):
         - b_operator: The B operator.
         - b_components: Cartesian components of the B operator.
         - frequencies: The frequencies.
+        - property: The linear response property (polarizability), None for
+          none; set_lr_property sets the operators from it.
     """
 
     def compute(self, molecule, basis, scf_results, v_grad=None):
@@ -78,13 +80,14 @@ class LinearResponseSolver(LinearResponseSolverBase):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param v_grad:
-            The gradients on the right-hand side. If not provided, v_grad will
-            be computed for the B operator.
+            The right-hand sides, keyed by (operator component, frequency);
+            None to compute them for the B operator.
 
         :return:
-            A dictionary containing response functions, solutions and a
-            dictionary containing solutions and kappa values when called from
-            a non-linear response module.
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions and solutions; on the other ranks,
+            the solutions only. With v_grad given, the solutions only. An
+            empty dictionary if not converged.
         """
 
         if self.norm_thresh is None:
@@ -242,9 +245,8 @@ class LinearResponseSolver(LinearResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive (and also `self.has_external_rhs` for
-            # LR solver)
+            # A restart with additional frequencies is handled only without
+            # nonlinear and without an external right-hand side.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not (self.nonlinear or
@@ -557,7 +559,7 @@ class LinearResponseSolver(LinearResponseSolverBase):
                         for aop in self.a_components:
                             rsp_funcs[(aop, bop, w)] = -np.dot(va[aop], x)
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 

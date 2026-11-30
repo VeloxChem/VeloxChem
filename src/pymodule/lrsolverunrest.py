@@ -50,7 +50,7 @@ from .resultsio import (clear_group_in_hdf5, write_rsp_full_solution_to_hdf5,
 
 class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
     """
-    Implements linear response solver.
+    Implements linear response solver for an unrestricted reference.
 
     # vlxtag: UHF, Polarizability, LR
     # vlxtag: UKS, Polarizability, LR
@@ -66,6 +66,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         - b_operator: The B operator.
         - b_components: Cartesian components of the B operator.
         - frequencies: The frequencies.
+        - property: The linear response property (polarizability), None for
+          none; set_lr_property sets the operators from it.
     """
 
     def compute(self, molecule, basis, scf_results, v_grad=None):
@@ -79,13 +81,13 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param v_grad:
-            The gradients on the right-hand side. If not provided, v_grad will
-            be computed for the B operator.
+            Not supported for an unrestricted reference; None computes the
+            right-hand sides for the B operator.
 
         :return:
-            A dictionary containing response functions, solutions and a
-            dictionary containing solutions and kappa values when called from
-            a non-linear response module.
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions and solutions; on the other ranks,
+            the solutions only. An empty dictionary if not converged.
         """
 
         if self.norm_thresh is None:
@@ -186,7 +188,7 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         self.has_external_rhs = self.comm.bcast(self.has_external_rhs,
                                                 root=mpi_master())
 
-        # For now, 'has_external_rhs' is not supported for unrestricted case.
+        # an external right-hand side is not supported here
         assert_msg_critical(
             not self.has_external_rhs,
             f'{type(self).__name__}: ' + 'not implemented for external rhs')
@@ -207,7 +209,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                              scf_results,
                                              spin='beta')
 
-            # for unrestricted
+            # get_prop_grad includes the factor sqrt(2) of a restricted
+            # reference; one spin has none
             b_grad_alpha /= sqrt_2
             b_grad_beta /= sqrt_2
 
@@ -282,9 +285,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive (and also `self.has_external_rhs` for
-            # LR solver)
+            # A restart with additional frequencies is handled only without
+            # nonlinear and without an external right-hand side.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not (self.nonlinear or
@@ -631,7 +633,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                              scf_results,
                                              spin='beta')
 
-            # for unrestricted
+            # get_prop_grad includes the factor sqrt(2) of a restricted
+            # reference; one spin has none
             a_grad_alpha /= sqrt_2
             a_grad_beta /= sqrt_2
 
@@ -674,7 +677,7 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                 -1.0) * (np.dot(v_op_a[aop][0], x_alpha) +
                                          np.dot(v_op_a[aop][1], x_beta))
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
@@ -748,9 +751,9 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         Constructs the preconditioners.
 
         :param orb_ene:
-            The orbital energies.
+            The alpha and beta orbital energies.
         :param nocc:
-            The number of doubly occupied orbitals.
+            The numbers of alpha and beta occupied orbitals.
         :param norb:
             The number of orbitals.
         :param w:

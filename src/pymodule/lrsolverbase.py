@@ -43,7 +43,13 @@ from .errorhandler import assert_msg_critical
 
 class LinearResponseSolverBase(LinearSolver):
     """
-    Thin shared scaffold for restricted and unrestricted LR solvers.
+    Implements the parts of the linear response solver shared by the
+    restricted and unrestricted references.
+
+    :param comm:
+        The MPI communicator, None for MPI.COMM_WORLD.
+    :param ostream:
+        The output stream, None for stdout on the master rank.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -118,7 +124,8 @@ class LinearResponseSolverBase(LinearSolver):
         Gets a full solution vector from the distributed solution.
 
         :param solution:
-            The distributed solution as a tuple.
+            The distributed solution, with the gerade and ungerade parts as
+            its two columns.
 
         :return:
             The full solution vector.
@@ -166,15 +173,16 @@ class LinearResponseSolverBase(LinearSolver):
 
     def _preconditioning(self, precond, v_in):
         """
-        Applies preconditioner to a tuple of distributed trial vectors.
+        Applies the preconditioner to a distributed vector with gerade and
+        ungerade columns.
 
         :param precond:
             The preconditioner.
         :param v_in:
-            The input trial vectors.
+            The input vector, with gerade and ungerade columns.
 
         :return:
-            A tuple of distributed trial vectors after preconditioning.
+            The preconditioned vector, with gerade and ungerade columns.
         """
 
         pa = precond.data[:, 0]
@@ -198,9 +206,9 @@ class LinearResponseSolverBase(LinearSolver):
         Applies preconditioner to distributed trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by (operator component, frequency).
         :param precond:
-            The preconditioner.
+            The preconditioners, keyed by frequency.
 
         :return:
             The preconditioned gerade and ungerade trial vectors.

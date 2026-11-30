@@ -54,7 +54,45 @@ except ImportError:
 
 class LinearResponseEigenSolverBase(LinearSolver):
     """
-    Thin shared scaffold for restricted and unrestricted LR eigensolvers.
+    Implements the parts of the linear response eigensolver shared by the
+    restricted and unrestricted references.
+
+    :param comm:
+        The MPI communicator, None for MPI.COMM_WORLD.
+    :param ostream:
+        The output stream, None for stdout on the master rank.
+
+    Instance variables
+        - nstates: Number of excited states.
+        - num_extra_roots: The number of roots refined above nstates.
+        - extra_root_cluster_thresh: The largest gap (in Hartree) between
+          neighbouring Ritz values that extends the refined roots.
+        - max_extra_cluster_roots: The largest number of roots added by that
+          extension.
+        - initial_guess_multiplier: The number of initial guesses per state.
+        - guess_scaling_threshold: The number of states above which the
+          initial guesses grow by one per state.
+        - max_subspace_dim: The reduced-space dimension above which the
+          reduced space is collapsed, None for 40 times nstates.
+        - collapse_nvec: The number of Ritz vectors kept in a collapse, at
+          least the refined roots; None for twice nstates.
+        - core_excitation: The flag for computing core-excited states.
+        - num_core_orbitals: The number of core-orbitals involved in
+          the core-excited states.
+        - nto: The flag for natural transition orbital analysis.
+        - nto_pairs: The number of NTO pairs in NTO analysis.
+        - nto_cubes: The flag for writing NTO cube files.
+        - detach_attach: The flag for detachment/attachment density analysis.
+        - detach_attach_cubes: The flag for writing detachment/attachment
+          density cube files.
+        - cube_origin: The origin of cubic grid points.
+        - cube_stepsize: The step size of cubic grid points in X, Y and Z
+          directions.
+        - cube_points: The number of cubic grid points in X, Y and Z directions.
+        - esa: The flag for computing excited state absorption.
+        - esa_from_state: The state to excite from (1 for S1), None for all.
+        - collapsed_subspace: Whether the reduced space was collapsed in the
+          current iteration, with collapsed_from_dim and collapsed_to_dim.
     """
 
     # The reference is reported as unstable when a projected E[2] block has an
@@ -185,7 +223,8 @@ class LinearResponseEigenSolverBase(LinearSolver):
         Gets a full solution vector from the distributed solution.
 
         :param solution:
-            The distributed solution as a tuple.
+            The distributed solution, with the gerade and ungerade parts as
+            its two columns.
 
         :return:
             The full solution vector.
@@ -373,9 +412,9 @@ class LinearResponseEigenSolverBase(LinearSolver):
         Applies preconditioner to distributed trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by root.
         :param precond:
-            The preconditioner.
+            The preconditioners, keyed by root, or None for none.
 
         :return:
             The preconditioned gerade and ungerade trial vectors.
@@ -409,15 +448,16 @@ class LinearResponseEigenSolverBase(LinearSolver):
 
     def _preconditioning(self, precond, v_in):
         """
-        Applies preconditioner to a tuple of distributed trial vectors.
+        Applies the preconditioner to a distributed vector with gerade and
+        ungerade columns.
 
         :param precond:
             The preconditioner.
         :param v_in:
-            The input trial vectors.
+            The input vector, with gerade and ungerade columns.
 
         :return:
-            A tuple of distributed trial vectors after preconditioning.
+            The preconditioned vector, with gerade and ungerade columns.
         """
 
         pa = precond.data[:, 0]
@@ -480,12 +520,11 @@ class LinearResponseEigenSolverBase(LinearSolver):
         for key, val in vars(self).items():
             if isinstance(val, (MPI.Intracomm, OutputStream)):
                 continue
-            # NOTE: the RI drivers and B vectors are not copied. The simd RI
-            # drivers have no copy in Python, and every calculation forms its
-            # own at its start (rijkresponse.initialize_ri_jk,
-            # rijresponse.initialize_ri_j). The copy keeps them unset as
-            # constructed, neither lent nor
-            # borrowing.
+            # The RI drivers and B vectors are not copied: the SIMD RI
+            # drivers cannot be copied in Python, and every calculation forms
+            # its own at its start (rijkresponse.initialize_ri_jk,
+            # rijresponse.initialize_ri_j). The copy keeps them as
+            # constructed, neither lent nor borrowing.
             if key in self._ri_not_copied:
                 continue
             setattr(new_rsp_drv, key, deepcopy(val))
@@ -496,6 +535,21 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                 b_unit):
         """
         Gets absorption spectrum.
+
+        :param rsp_results:
+            The dictionary containing linear response results.
+        :param x_data:
+            The photon energies or wavelengths of the spectrum.
+        :param x_unit:
+            The unit of x_data ('au', 'ev' or 'nm').
+        :param b_value:
+            The Lorentzian broadening (half width at half maximum).
+        :param b_unit:
+            The unit of b_value ('au' or 'ev').
+
+        :return:
+            The spectrum as a dictionary of x_label, y_label, x_data and
+            y_data.
         """
 
         assert_msg_critical(
@@ -559,6 +613,21 @@ class LinearResponseEigenSolverBase(LinearSolver):
     def get_ecd_spectrum(self, rsp_results, x_data, x_unit, b_value, b_unit):
         """
         Gets ECD spectrum.
+
+        :param rsp_results:
+            The dictionary containing linear response results.
+        :param x_data:
+            The photon energies or wavelengths of the spectrum.
+        :param x_unit:
+            The unit of x_data ('au', 'ev' or 'nm').
+        :param b_value:
+            The Lorentzian broadening (half width at half maximum).
+        :param b_unit:
+            The unit of b_value ('au' or 'ev').
+
+        :return:
+            The spectrum as a dictionary of x_label, y_label, x_data and
+            y_data.
         """
 
         assert_msg_critical(
@@ -626,7 +695,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray absorption spectrum from the response calculation.
+        Plots the X-ray absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -658,7 +727,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                     ax=None,
                     x_unit="nm"):
         """
-        Plot the UV-Vis absorption spectrum from the response calculation.
+        Plots the UV-Vis absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -692,7 +761,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray CD spectrum from the response calculation.
+        Plots the X-ray CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -723,7 +792,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the CD spectrum from the response calculation.
+        Plots the CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -754,7 +823,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                hartree_in_ev()),
              plot_type="electronic"):
         """
-        Plot the absorption or ECD spectrum from the response calculation.
+        Plots the absorption or ECD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -763,8 +832,8 @@ class LinearResponseEigenSolverBase(LinearSolver):
         :param broadening_value:
             The broadening value in eV.
         :param plot_type:
-            The type of plot to generate. 'uv', 'xas', 'ecd', 'xcd', or
-            'electronic'.
+            The type of plot to generate: 'uv' (or 'uv-vis', 'uv_vis'),
+            'xas', 'ecd', 'xcd', or 'electronic' (absorption and CD).
         """
 
         assert_msg_critical('matplotlib' in sys.modules,
