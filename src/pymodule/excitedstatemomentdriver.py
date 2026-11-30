@@ -166,7 +166,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
 
         assert_msg_critical(
             self.state >= 1,
-            'ExcitedStateMomentDriver.compute: Expecting positive 1-based '
+            f'{type(self).__name__}.compute: Expecting positive 1-based '
             'state index')
 
         # for now we keep initial_state and final_state as internal variables
@@ -306,7 +306,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
         available_states = len(rpa_results['eigenvalues'])
         assert_msg_critical(
             available_states >= self.nstates,
-            f'ExcitedStateMomentDriver.compute: Requested state={self.state}, '
+            f'{type(self).__name__}.compute: Requested state={self.state}, '
             f'but only {available_states} excited states are available')
 
         Xf = {}
@@ -368,7 +368,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
         self._is_converged = N_drv.is_converged
         assert_msg_critical(
             self._is_converged,
-            'ExcitedStateMomentDriver.compute: Complex response solver ' +
+            f'{type(self).__name__}.compute: Complex response solver ' +
             'did not converge')
 
         Nx = N_results['solutions']
@@ -619,7 +619,7 @@ class ExcitedStateMomentDriver(NonlinearSolver):
             esm_z = [val for key, val in esm_items if 'z' in key]
             assert_msg_critical(
                 len(esm_x) == 1 and len(esm_y) == 1 and len(esm_z) == 1,
-                'ExcitedStateMomentDriver: Too many entries in ' +
+                f'{type(self).__name__}: Too many entries in ' +
                 'excited_state_dipole_moments')
             esm_arr = np.array([esm_x[0], esm_y[0], esm_z[0]])
 
