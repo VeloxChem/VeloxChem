@@ -53,10 +53,9 @@ from .batchsize import get_four_center_batch_size
 from .batchsize import get_ri_batch_size
 from .batchsize import get_number_of_batches
 
-# NOTE: the matrices of nao by nao which build_sigmas_single_comm holds on the
-# master for each density of a batch: the density (vec_list) and the Fock
-# matrix the build returns. build_sigmas_single_comm_unrestricted holds these
-# for each spin.
+# The nao by nao matrices build_sigmas_single_comm holds on the master for each
+# density of a batch: the density (vec_list) and the Fock matrix of the build.
+# build_sigmas_single_comm_unrestricted holds these per spin.
 _RI_BATCH_MATRICES = 2
 _RI_BATCH_MATRICES_UNRESTRICTED = 4
 
@@ -64,17 +63,28 @@ _RI_BATCH_MATRICES_UNRESTRICTED = 4
 class CphfSolver(LinearSolver):
     """
     Implements solver for the coupled-perturbed Hartree-Fock (CPHF) equations.
+    The derived classes (orbital responses) implement compute_rhs and
+    print_cphf_header.
 
     :param comm:
-        The MPI communicator.
+        The MPI communicator, None for MPI.COMM_WORLD.
     :param ostream:
-        The output stream.
+        The output stream, None for stdout.
+
+    Instance variables
+        - print_residuals: The flag for printing the residual norm of each
+          atomic coordinate in every iteration.
+        - orbrsp_type: The label of the orbital response, which names its
+          vectors in the checkpoint file.
+        - cphf_results: The results of compute: the dictionary of
+          compute_rhs with the solutions ('dist_cphf_ov').
+        - dist_trials: The distributed trial vectors.
+        - dist_sigmas: The distributed sigma vectors.
     """
 
     def __init__(self, comm=None, ostream=None):
         """
         Initializes CPHF solver to default setup.
-
         """
 
         if comm is None:
@@ -120,7 +130,9 @@ class CphfSolver(LinearSolver):
     def compute_solution_vectors(self, molecule, basis, scf_results, dist_rhs,
                                  eri_dict, dft_dict, pe_dict):
         """
-        Performs CPHF calculation for a specific atom of a molecule and a basis set.
+        Solves the CPHF equations for given right-hand sides of a restricted
+        reference, with ERI, DFT and PE information set up by the caller. No
+        restart from a checkpoint file.
 
         :param molecule:
             The molecule.
@@ -129,11 +141,17 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param dist_rhs:
-            The right-hand side as a list of distributed arrays.
+            The right-hand sides as a list of distributed arrays.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
 
         :return:
-            A dictionary containing the RHS and solution (ov block)
-            of the CPHF equations.
+            The solutions (ov block), one distributed array per right-hand
+            side, None where not converged.
         """
 
         assert_msg_critical(
@@ -225,7 +243,7 @@ class CphfSolver(LinearSolver):
         precond = (1.0 / eov).reshape(nocc * nvir)
         dist_precond = DistributedArray(precond, self.comm)
 
-        # no restart for atom calculation
+        # no restart from a checkpoint file here
 
         # setup and precondition trial vectors
         dist_trials = self.setup_trials(molecule, dist_precond, dist_rhs)
@@ -339,14 +357,11 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param *args:
-            Additional arguments, same as in compute_rhs.
+            Additional arguments, passed on to compute_rhs.
 
-        :return:
-            A dictionary containing the RHS and solution (ov block)
-            of the CPHF equations, the derivative of the AO Fock matrix,
-            partial derivative of the overlap matrix (oo block),
-            and an auxiliary Fock matrix (oo block of the CPHF coefficients
-            contracted with the two-electron integrals).
+        The results are stored in cphf_results: the dictionary of
+        compute_rhs (the right-hand sides and what the derived class adds)
+        with the solutions (ov block) as 'dist_cphf_ov'.
         """
 
         if self.norm_thresh is None:
@@ -372,9 +387,13 @@ class CphfSolver(LinearSolver):
             The AO basis set.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
+        :param *args:
+            Additional arguments, passed on to compute_rhs.
 
         :return:
-            To be determined. (Dict with RHS, CPHF coefficients, ...)
+            The dictionary of compute_rhs with the solutions (ov block) as
+            'dist_cphf_ov', one distributed array per right-hand side, None
+            where not converged.
         """
 
         profiler = Profiler({
@@ -643,8 +662,9 @@ class CphfSolver(LinearSolver):
                      profiler=None,
                      method_type='restricted'):
         """
-        Compute the matrix-vector product corresponding to the
-        left-hand-side of the CPHF/CPKS equations.
+        Computes the matrix-vector product corresponding to the
+        left-hand side of the CPHF/CPKS equations, on the single
+        communicator or on subcommunicators (use_subcomms).
 
         :param molecule:
             The molecule.
@@ -653,7 +673,7 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from a converged SCF calculation.
         :param dist_trials:
-            The trial vectors as a list of distributed arrays.
+            The trial vectors, a distributed array with one column each.
         :param eri_dict:
             The dictionary containing ERI information.
         :param dft_dict:
@@ -698,9 +718,9 @@ class CphfSolver(LinearSolver):
                               pe_dict,
                               profiler=None):
         """
-        Compute the matrix-vector product corresponding to the
-        left-hand-side of the CPHF/CPKS equations.
-        Appends sigma and trial vectors to member variable.
+        Computes the matrix-vector product corresponding to the
+        left-hand side of the CPHF/CPKS equations.
+        Appends sigma and trial vectors to dist_sigmas and dist_trials.
 
         :param molecule:
             The molecule.
@@ -709,7 +729,15 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param dist_trials:
-            Distributed array of trial vectors
+            The trial vectors, a distributed array with one column each.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         if self.rank == mpi_master():
@@ -900,8 +928,8 @@ class CphfSolver(LinearSolver):
                     profiler.add_timing_info('PreProc', tm.time() - prep_t0)
 
                 # create Fock matrices and contract with two-electron integrals
-                # NOTE: not with RI: build_sigmas turns subcomms off for RI-J
-                # and RI-JK (_disable_subcomms_for_ri).
+                # Not with RI: build_sigmas turns subcomms off for RI-J and
+                # RI-JK (_disable_subcomms_for_ri).
                 # NOTE: the CPHF equations are those of the ground state,
                 # whose C-PCM reaction field is in equilibrium (the static
                 # dielectric constant), whatever non_equilibrium_solv is.
@@ -924,8 +952,8 @@ class CphfSolver(LinearSolver):
 
                 if is_local_master:
                     sigmas = np.zeros((nocc * nvir, 1))
-                    # -np.linalg.multi_dot([mo_occ.T, fock[0], mo_vir])
-                    # -np.linalg.multi_dot([mo_vir.T, fock[0], mo_occ]).T
+                    # -C(occ)^T F C(vir) - (C(vir)^T F C(occ))^T, as in
+                    # build_sigmas_single_comm
                     cphf_mo = -np.linalg.multi_dot(
                         [mo_occ.T, (fock[0] + fock[0].T), mo_vir])
                     cphf_mo += eov * vec.reshape(nocc, nvir)
@@ -957,7 +985,7 @@ class CphfSolver(LinearSolver):
             sendbuf_counts_2 = list(recvbuf_counts)
             sendbuf_displs_2 = list(recvbuf_displs)
 
-            # revvdbuf, counts and displacements
+            # recvbuf, counts and displacements
             recvbuf_2 = np.zeros(sendbuf.shape)
             recvbuf_counts_2 = list(sendbuf_counts)
             recvbuf_displs_2 = list(sendbuf_displs)
@@ -970,7 +998,7 @@ class CphfSolver(LinearSolver):
 
             local_sigma_data = recvbuf_2
 
-            # Note: accumulate per-batch data to avoid incremental appending
+            # accumulate per-batch data to avoid incremental appending
 
             if vecs_sigma_data is None:
                 vecs_sigma_data = local_sigma_data.copy()
@@ -982,7 +1010,7 @@ class CphfSolver(LinearSolver):
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_sigma = DistributedArray(vecs_sigma_data,
                                       self.comm,
@@ -1015,9 +1043,9 @@ class CphfSolver(LinearSolver):
                                  pe_dict,
                                  profiler=None):
         """
-        Compute the matrix-vector product corresponding to the
-        left-hand-side of the CPHF/CPKS equations.
-        Appends sigma and trial vectors to member variable.
+        Computes the matrix-vector product corresponding to the
+        left-hand side of the CPHF/CPKS equations.
+        Appends sigma and trial vectors to dist_sigmas and dist_trials.
 
         :param molecule:
             The molecule.
@@ -1026,7 +1054,15 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param dist_trials:
-            Distributed array of trial vectors
+            The trial vectors, a distributed array with one column each.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         prep_t0 = tm.time()
@@ -1050,9 +1086,9 @@ class CphfSolver(LinearSolver):
 
         num_vecs = dist_trials.shape(1)
 
-        # NOTE: the exchange-correlation integration holds this once for
-        # each build, whatever the number of its densities; both kinds of
-        # build take it off the room.
+        # The memory the exchange-correlation integration holds once per
+        # build, whatever the number of densities; both batch sizes below
+        # subtract it.
         call_memory = None
 
         if self.rank == mpi_master():
@@ -1060,7 +1096,7 @@ class CphfSolver(LinearSolver):
                                                False)
 
         if self._uses_ri_jk() or self._uses_ri_coulomb():
-            # NOTE: an RI-JK build also holds the right factor of each density
+            # An RI-JK build also holds the right factor of each density
             # (ri_jk_factors below), nao by nocc.
             density_memory = None
 
@@ -1101,9 +1137,8 @@ class CphfSolver(LinearSolver):
 
             if self.rank == mpi_master():
                 vec_list = []
-                # NOTE: the trial densities for the resolution of the identity,
-                # D = C(occ) U C(vir)^T = left right^T.  Built only where the
-                # RI-JK driver will use them.
+                # The trial densities as factors for RI-JK,
+                # D = C(occ) U C(vir)^T = left right^T; None otherwise.
                 ri_jk_factors = ((mo_occ, [])
                                  if self._uses_ri_jk() else None)
             else:
@@ -1177,7 +1212,7 @@ class CphfSolver(LinearSolver):
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_sigma = DistributedArray(vecs_sigma_data,
                                       self.comm,
@@ -1210,9 +1245,9 @@ class CphfSolver(LinearSolver):
                                               pe_dict,
                                               profiler=None):
         """
-        Compute the matrix-vector product corresponding to the
-        left-hand-side of the CPHF/CPKS equations.
-        Appends sigma and trial vectors to member variable.
+        Computes the matrix-vector product corresponding to the
+        left-hand side of the CPHF/CPKS equations.
+        Appends sigma and trial vectors to dist_sigmas and dist_trials.
 
         :param molecule:
             The molecule.
@@ -1221,7 +1256,15 @@ class CphfSolver(LinearSolver):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param dist_trials:
-            Distributed array of trial vectors
+            The trial vectors, a distributed array with one column each.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         prep_t0 = tm.time()
@@ -1252,9 +1295,9 @@ class CphfSolver(LinearSolver):
 
         num_vecs = dist_trials.shape(1)
 
-        # NOTE: the exchange-correlation integration holds this once for
-        # each build, whatever the number of its densities; both kinds of
-        # build take it off the room.
+        # The memory the exchange-correlation integration holds once per
+        # build, whatever the number of densities; both batch sizes below
+        # subtract it.
         call_memory = None
 
         if self.rank == mpi_master():
@@ -1262,7 +1305,7 @@ class CphfSolver(LinearSolver):
                                                True)
 
         if self._uses_ri_jk() or self._uses_ri_coulomb():
-            # NOTE: an RI-JK build also holds the right factor of each spin's
+            # An RI-JK build also holds the right factor of each spin's
             # density (ri_jk_factors below), nao by nocc_a and nao by nocc_b.
             density_memory = None
 
@@ -1305,8 +1348,7 @@ class CphfSolver(LinearSolver):
             if self.rank == mpi_master():
                 vec_list_a = []
                 vec_list_b = []
-                # NOTE: one set of trial-density factors per spin for the
-                # resolution of the identity.
+                # one set of trial-density factors per spin for RI-JK
                 if self._uses_ri_jk():
                     ri_jk_factors = ((mo_occ_a, []), (mo_occ_b, []))
                 else:
@@ -1348,7 +1390,7 @@ class CphfSolver(LinearSolver):
             if profiler is not None:
                 # only increment FockCount on master rank
                 if self.rank == mpi_master():
-                    # Note: Jab/Ka/Kb -> 3 Fock builds for openshell
+                    # Jab, Ka and Kb: three Fock builds per open-shell density
                     profiler.add_timing_info('_FockCount_', len(vec_list_a) * 3)
 
             prep_t0 = tm.time()
@@ -1395,7 +1437,7 @@ class CphfSolver(LinearSolver):
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_sigma = DistributedArray(vecs_sigma_data,
                                       self.comm,
@@ -1424,16 +1466,16 @@ class CphfSolver(LinearSolver):
                      scf_results,
                      method_type="restricted"):
         """
-        Construct the preconditioners.
+        Constructs the preconditioners.
 
         :param molecule:
             The molecule.
         :param basis:
             The basis set.
         :param scf_results:
-            The SCF tensors.
+            The dictionary of tensors from converged SCF wavefunction.
         :param method_type:
-            The type of method (restricted, unresticted).
+            The type of method (restricted, unrestricted).
 
         :return:
             The distributed preconditioners.
@@ -1481,16 +1523,17 @@ class CphfSolver(LinearSolver):
                      old_trials=None,
                      renormalize=True):
         """
-        Set up trial vectors and apply preconditioner to them.
+        Sets up trial vectors and applies preconditioner to them.
 
         :param molecule:
             The molecule.
         :param dist_precond:
             The preconditioner as a distributed array.
         :param dist_rhs:
-            The CPHF RHS as distributed array.
+            The vectors to precondition (right-hand sides or residuals), as a
+            list of distributed arrays.
         :param old_trials:
-            The previous trial vectors.
+            The previous trial vectors, None for none.
         :param renormalize:
             The flag for normalization.
 
@@ -1547,7 +1590,7 @@ class CphfSolver(LinearSolver):
         Checks convergence.
 
         :param relative_residual_norm:
-            Relative residual norms.
+            The list of relative residual norms.
         """
 
         self._is_converged = False
@@ -1563,8 +1606,8 @@ class CphfSolver(LinearSolver):
     def compute_rhs(self, molecule, basis, scf_results, eri_dict, dft_dict,
                     pe_dict, *args):
         """
-        Computes the right hand side for the CPHF equations for
-        the analytical Hessian, all atomic coordinates.
+        Computes the right-hand sides of the CPHF equations. Implemented by
+        the derived classes.
 
         :param molecule:
             The molecule.
@@ -1572,9 +1615,18 @@ class CphfSolver(LinearSolver):
             The AO basis set.
         :param scf_results:
             The tensors from the converged SCF calculation.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param *args:
+            The arguments of the derived class.
 
-        :returns:
-            The RHS of the CPHF equations.
+        :return:
+            A dictionary with the right-hand sides as 'dist_cphf_rhs' (a list
+            of distributed arrays) and what the derived class needs later.
         """
 
         return None
@@ -1623,7 +1675,11 @@ class CphfSolver(LinearSolver):
 
     def print_cphf_header(self, title):
         """
-        Prints information on the solver setup
+        Prints information on the solver setup. Implemented by the derived
+        classes.
+
+        :param title:
+            The title of the solver.
         """
 
         return None
@@ -1658,8 +1714,8 @@ class CphfSolver(LinearSolver):
         t0 = tm.time()
 
         if self.rank == mpi_master():
-            # NOTE: no ostream, as the arrays are added below and the line
-            # about the file is printed after them.
+            # No ostream: the arrays are added below, and the line about the
+            # file is printed after them.
             success = write_rsp_hdf5(self.checkpoint_file, [], [], molecule,
                                      basis, dft_dict, pe_dict, None)
         else:
