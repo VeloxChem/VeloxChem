@@ -89,7 +89,7 @@ class TddftGradientDriver(GradientDriver):
           None for the center of nuclear charge.
     """
 
-    # TODO: add response driver here? Save scf_drv as an instance variable?
+    # TODO: add response driver here?
     def __init__(self, scf_drv):
         """
         Initializes gradient driver.
@@ -149,7 +149,6 @@ class TddftGradientDriver(GradientDriver):
         self.dipole_moment_origin = None
 
         # option dictionaries from input
-        # TODO: cleanup
         self.method_dict = {}
         self.orbrsp_dict = {}
         self.grad_dict = {}
@@ -249,7 +248,7 @@ class TddftGradientDriver(GradientDriver):
                 if isinstance(self.state_deriv_index, int):
                     self.state_deriv_index = (self.state_deriv_index,)
 
-                error_message = 'TddftGradientDriver: some of the '
+                error_message = f'{type(self).__name__}: some of the '
                 error_message += 'selected states have not been calculated.'
                 assert_msg_critical(
                     set(self.state_deriv_index).issubset(all_states),
@@ -319,7 +318,8 @@ class TddftGradientDriver(GradientDriver):
 
         assert_msg_critical(
             self._scf_drv.scf_type == 'restricted',
-            'compute_excited_state_densities: Not yet implemented for open-shell'
+            f'{type(self).__name__}.compute_excited_state_densities: ' +
+            'Not yet implemented for open-shell'
         )
 
         # compute orbital response
@@ -753,18 +753,18 @@ class TddftGradientDriver(GradientDriver):
 
             assert_msg_critical(
                 fock_type != 'j',
-                'TddftGradientDriver: RI-JK is not applicable to pure DFT')
+                f'{type(self).__name__}: RI-JK is not applicable to pure DFT')
 
             assert_msg_critical(
                 'jkfit' in get_ri_auxiliary_basis(
                     self._scf_drv.ri_auxiliary_basis, 'RI-JK').lower(),
-                'TddftGradientDriver: RI-JK needs a jkfit auxiliary basis')
+                f'{type(self).__name__}: RI-JK needs a jkfit auxiliary basis')
 
             ri_jk_drv = self._scf_drv._ri_drv
 
             assert_msg_critical(
                 ri_jk_drv is not None and ri_jk_drv.is_prepared(),
-                'TddftGradientDriver: the RI-JK driver is not prepared')
+                f'{type(self).__name__}: the RI-JK driver is not prepared')
 
             if self.rank == mpi_master():
                 basis_ri_jk = MolecularBasis.read(
@@ -1694,7 +1694,7 @@ class TddftGradientDriver(GradientDriver):
         scf_drv.ostream.unmute()
 
         assert_msg_critical(scf_drv.is_converged,
-                            'TddftGradientDriver: SCF did not converge')
+                            f'{type(self).__name__}: SCF did not converge')
         self._scf_drv = scf_drv
 
         # response should not be restarted
@@ -1705,7 +1705,7 @@ class TddftGradientDriver(GradientDriver):
         rsp_drv.ostream.unmute()
 
         assert_msg_critical(rsp_drv.is_converged,
-                            'TddftGradientDriver: response did not converge')
+                            f'{type(self).__name__}: response did not converge')
         self._rsp_results = rsp_results
 
         # The analytical gradient that follows (an optimization step)
