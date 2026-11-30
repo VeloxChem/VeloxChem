@@ -63,12 +63,13 @@ except ImportError:
 
 class ComplexResponseTdaSolver(LinearSolver):
     """
-    Implements the complex linear response solver using the Tamm-Dancoff approximation.
+    Implements the complex linear response solver using the Tamm-Dancoff
+    approximation.
 
     :param comm:
-        The MPI communicator.
+        The MPI communicator, None for MPI.COMM_WORLD.
     :param ostream:
-        The output stream.
+        The output stream, None for stdout on the master rank.
 
     Instance variables
         - a_operator: The A operator.
@@ -76,7 +77,9 @@ class ComplexResponseTdaSolver(LinearSolver):
         - b_operator: The B operator.
         - b_components: Cartesian components of the B operator.
         - frequencies: The frequencies.
-        - damping: The damping parameter.
+        - damping: The damping parameter (in Hartree).
+        - property: The CPP property (absorption or ecd), None for none;
+          set_cpp_property sets the operators from it.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -116,7 +119,7 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings in complex liner response solver.
+        Updates response and method settings in complex linear response solver.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -170,7 +173,7 @@ class ComplexResponseTdaSolver(LinearSolver):
             The damping parameter.
 
         :return:
-            The distributed preconditioners.
+            The distributed preconditioners, two columns.
         """
 
         # spawning needed components
@@ -195,15 +198,16 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def _preconditioning(self, precond, v_in):
         """
-        Applies preconditioner to a tuple of distributed trial vectors.
+        Applies the preconditioner to a distributed vector with real and
+        imaginary columns.
 
         :param precond:
             The preconditioner.
         :param v_in:
-            The input trial vectors.
+            The input vector, with real and imaginary columns.
 
         :return:
-            A tuple of distributed trial vectors after preconditioning.
+            The preconditioned vector, with real and imaginary columns.
         """
 
         pa = precond.data[:, 0]
@@ -227,12 +231,13 @@ class ComplexResponseTdaSolver(LinearSolver):
         Applies preconditioner to distributed trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by (operator component, frequency).
         :param precond:
-            The preconditioner.
+            The preconditioners, keyed by frequency.
 
         :return:
-            The preconditioned gerade and ungerade trial vectors.
+            The preconditioned trial vectors, the real and imaginary parts as
+            separate columns.
         """
 
         trials_ger = []
@@ -244,10 +249,10 @@ class ComplexResponseTdaSolver(LinearSolver):
 
             if vn > self.norm_thresh:
                 norms = np.sqrt(norms_2)
-                # real gerade
+                # real part
                 if norms[0] > self.norm_thresh:
                     trials_ger.append(v.data[:, 0])
-                # imaginary gerade
+                # imaginary part
                 if norms[1] > self.norm_thresh:
                     trials_ger.append(v.data[:, 1])
 
@@ -265,17 +270,19 @@ class ComplexResponseTdaSolver(LinearSolver):
         :param molecule:
             The molecule.
         :param basis:
-            The AO basis.
+            The AO basis set.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param v_grad:
-            The gradients on the right-hand side. If not provided, v_grad will
-            be computed for the B operator.
+            The right-hand sides, keyed by (operator component, frequency),
+            as given by nonlinear response (which sets nonlinear); None to
+            compute them for the B operator.
 
         :return:
-            A dictionary containing response functions, solutions and a
-            dictionary containing solutions and kappa values when called from
-            a non-linear response module.
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions and solutions; on the other ranks,
+            the solutions only. With v_grad given, the Fock matrices and
+            solutions. An empty dictionary if not converged.
         """
 
         # take care of quadrupole components
@@ -421,7 +428,7 @@ class ComplexResponseTdaSolver(LinearSolver):
         dist_rhs = {}
         for key in op_freq_keys:
             if self.rank == mpi_master():
-                # No decomposing into ger ung
+                # no gerade/ungerade split in TDA
                 gradger = v_grad[key]
                 grad_mat = np.hstack((
                     gradger.real.reshape(-1, 1),
@@ -463,7 +470,9 @@ class ComplexResponseTdaSolver(LinearSolver):
 
             profiler.set_timing_key('Preparation')
 
-            # We set up sigma in another way since we do not have ger ung
+            # sigma vectors from the Fock matrices of the trial vectors
+            # (_get_sigmas): with no gerade/ungerade split, _e2n_half_size
+            # does not apply
 
             bger_loc = bger.get_full_matrix(root=mpi_master())
 
@@ -554,7 +563,7 @@ class ComplexResponseTdaSolver(LinearSolver):
                         c = None
                     c = self.comm.bcast(c, root=mpi_master())
 
-                    # extracting the 4 components of c...
+                    # extracting the real and imaginary parts of c...
 
                     c_realger = c[:n_ger]
                     c_imagger = c[size - n_ger:]
@@ -694,7 +703,7 @@ class ComplexResponseTdaSolver(LinearSolver):
 
             # creating new sigma and rho linear transformations
 
-            # Once again using the other way of computing sigma
+            # sigma vectors as for the initial guess
 
             new_trials_ger_loc = new_trials_ger.get_full_matrix(
                 root=mpi_master())
@@ -773,7 +782,7 @@ class ComplexResponseTdaSolver(LinearSolver):
                         for aop in self.a_components:
                             rsp_funcs[(aop, bop, w)] = -np.dot(va[aop], x)
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
@@ -850,10 +859,11 @@ class ComplexResponseTdaSolver(LinearSolver):
         Gets a full solution vector from the distributed solution.
 
         :param solution:
-            The distributed solution as a tuple.
+            The distributed solution, with real and imaginary columns.
 
         :return:
-            The full solution vector.
+            The complex solution vector (excitation part) on the master rank,
+            None on the other ranks.
         """
 
         x_realger = solution.get_full_vector(0)
@@ -874,9 +884,12 @@ class ComplexResponseTdaSolver(LinearSolver):
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
+        :param basis:
+            The AO basis set.
 
         :return:
-            The transition density matrix.
+            The transition densities in the AO basis on the master rank, None
+            on the other ranks.
         """
 
         # form transition densities
@@ -903,13 +916,11 @@ class ComplexResponseTdaSolver(LinearSolver):
         """
         Computes the transition densities as the factors they are made from.
 
-        The density of a trial vector is the occupied orbitals times the vector
-        times the virtual orbitals transposed, and the resolution of the identity
-        wants those factors rather than their product: its exchange of a density
-        of rank k costs the basis squared times k where its exchange of the same
-        density as a matrix costs the basis cubed. The occupied orbitals are the
-        left factor of every density of the batch, which is what lets them be
-        transformed once for all of it.
+        The density of a trial vector is C(occ) Z C(vir)^T. RI-JK takes it as
+        factors: the exchange of a factorized density of rank k scales with the
+        square of the basis times k, that of a density matrix with the cube of
+        the basis. The occupied orbitals are the left factor of every density
+        of the batch and are transformed once for all of it.
 
         :param trial_mat:
             The matrix containing the Z vectors as columns.
@@ -921,16 +932,15 @@ class ComplexResponseTdaSolver(LinearSolver):
             The AO basis set.
 
         :return:
-            The left factor and one right factor for each trial vector, or None
-            away from the master rank or where the resolution of the identity
-            will not use them.
+            The left factor mo_occ and one right factor for each trial vector,
+            so that the density is mo_occ rights[k]^T; None away from the
+            master rank or without RI-JK.
         """
 
         if self.rank != mpi_master():
             return None
 
-        # NOTE: the dense path does not take the factors, so they are formed only
-        # where the resolution of the identity will contract them.
+        # only RI-JK takes the factors
         if not self._uses_ri_jk():
             return None
 
@@ -947,18 +957,20 @@ class ComplexResponseTdaSolver(LinearSolver):
             mat = trial_mat[:, k].reshape(nocc, nvir)
             rights.append(np.matmul(mo_vir, mat.T))
 
-        return (mo_occ, rights)  # D = mo_occ times rights transposed
+        return (mo_occ, rights)
 
     def _get_sigmas(self, fock, tensors, molecule, basis, trial_mat):
         """
         Computes the sigma vectors.
 
         :param fock:
-            The Fock matrix.
+            The Fock matrices of the trial vectors.
         :param tensors:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
+        :param basis:
+            The AO basis set.
         :param trial_mat:
             The trial vectors as 2D Numpy array.
 
@@ -996,10 +1008,10 @@ class ComplexResponseTdaSolver(LinearSolver):
         """
         Appends distributed trial vectors and sigma vectors.
 
-        :param bger:
-            The distributed gerade trial vectors.
-        :param bung:
-            The distributed ungerade trial vectors.
+        :param b:
+            The distributed trial vectors.
+        :param e2b:
+            The distributed sigma vectors.
         """
 
         if self._dist_bger is None:
@@ -1061,10 +1073,10 @@ class ComplexResponseTdaSolver(LinearSolver):
         :param rsp_results:
             The dictionary containing response results.
         :param x_unit:
-            The unit of x-axis.
+            The unit of x-axis ('au', 'ev' or 'nm').
 
         :return:
-            A dictionary containing the spectrum.
+            A dictionary containing the spectrum, None for no property.
         """
 
         if self.property == 'absorption':
@@ -1077,7 +1089,13 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def write_cpp_rsp_results_to_hdf5(self, fname, rsp_results):
         """
-        Writes the results of a linear response calculation to HDF5 file.
+        Writes the results of a linear response calculation, with the
+        spectrum of the property, to HDF5 file.
+
+        :param fname:
+            The name of the HDF5 file.
+        :param rsp_results:
+            The dictionary containing response results.
         """
 
         h5_rsp_results = dict(rsp_results)
@@ -1091,7 +1109,7 @@ class ComplexResponseTdaSolver(LinearSolver):
                 assert_msg_critical(
                     '[a.u.]' in spectrum['y_label'],
                     f'{type(self).__name__}.write_cpp_rsp_results_to_hdf5: '
-                    + 'In valid unit in y_label')
+                    + 'Invalid unit in y_label')
                 h5_rsp_results['sigma'] = y_data
             elif self.property == 'ecd':
                 h5_rsp_results['delta-epsilon'] = y_data
@@ -1105,7 +1123,7 @@ class ComplexResponseTdaSolver(LinearSolver):
         :param rsp_results:
             The dictionary containing response results.
         :param x_unit:
-            The unit of x-axis.
+            The unit of x-axis ('au', 'ev' or 'nm').
 
         :return:
             A dictionary containing the absorption spectrum.
@@ -1162,7 +1180,7 @@ class ComplexResponseTdaSolver(LinearSolver):
         :param rsp_results:
             The dictionary containing response results.
         :param x_unit:
-            The unit of x-axis.
+            The unit of x-axis ('au', 'ev' or 'nm').
 
         :return:
             A dictionary containing the circular dichroism spectrum.
@@ -1215,12 +1233,14 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def plot(self, cpp_results, x_unit='nm', plot_scatter=True):
         """
-        Plot absorption or ECD spectrum from the CPP calculation.
+        Plots the absorption or ECD spectrum from the CPP calculation.
 
         :param cpp_results:
             The dictionary containing CPP results.
         :param x_unit:
-            The dictionary containing CPP results.
+            The unit of x-axis ('au', 'ev' or 'nm').
+        :param plot_scatter:
+            The flag for marking the computed frequencies.
         """
 
         assert_msg_critical(
@@ -1249,8 +1269,8 @@ class ComplexResponseTdaSolver(LinearSolver):
         if self.property == 'absorption':
             assert_msg_critical(
                 '[a.u.]' in cpp_spec['y_label'],
-                f'{type(self).__name__}.plot: In valid unit in y_label')
-            # Note: use epsilon for absorption
+                f'{type(self).__name__}.plot: Invalid unit in y_label')
+            # molar absorption coefficient (epsilon) for absorption
             NA = avogadro_constant()
             a_0 = bohr_in_angstrom() * 1.0e-10
             sigma_to_epsilon = a_0**2 * 10**4 * NA / (np.log(10) * 10**3)
@@ -1270,7 +1290,7 @@ class ComplexResponseTdaSolver(LinearSolver):
         y_max = np.max(np.abs(y_data))
 
         if self.property == 'absorption':
-            # Note: use epsilon for absorption
+            # molar absorption coefficient (epsilon) for absorption
             ax.set_ylabel(r'$\epsilon$ [L mol$^{-1}$ cm$^{-1}$]')
             ax.set_title("Absorption Spectrum")
 
@@ -1301,18 +1321,16 @@ class ComplexResponseTdaSolver(LinearSolver):
         Computes orthonormalized trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by (operator component, frequency).
         :param precond:
-            The preconditioner.
-        :param dist_bger:
-            The distributed gerade subspace.
-        :param dist_bung:
-            The distributed ungerade subspace.
+            The preconditioners, keyed by frequency.
+        :param dist_b:
+            The distributed subspace, None for none.
         :param renormalize:
             The flag for normalization.
 
         :return:
-            The orthonormalized gerade and ungerade trial vectors.
+            The orthonormalized trial vectors.
         """
         dist_new_b = self._precond_trials(vectors, precond)
 
@@ -1360,8 +1378,8 @@ class ComplexResponseTdaSolver(LinearSolver):
             The vectors.
         """
 
-        # changed the linearsolver function such that we only include the
-        # excitation part
+        # Overrides LinearSolver.lrmat2vec with the excitation part only, so
+        # that get_complex_prop_grad gives the TDA right-hand sides.
 
         # TODO: Should be changed at some point to still call linearsolver.py
         # function
@@ -1488,11 +1506,11 @@ class ComplexResponseTdaSolver(LinearSolver):
 
         assert_msg_critical(
             '[a.u.]' in spectrum['x_label'],
-            f'{type(self).__name__}._print_absorption_results: In valid unit in x_label'
+            f'{type(self).__name__}._print_absorption_results: Invalid unit in x_label'
         )
         assert_msg_critical(
             '[a.u.]' in spectrum['y_label'],
-            f'{type(self).__name__}._print_absorption_results: In valid unit in y_label'
+            f'{type(self).__name__}._print_absorption_results: Invalid unit in y_label'
         )
 
         title = '{:<20s}{:<20s}{:>15s}'.format('Frequency[a.u.]',
@@ -1547,11 +1565,11 @@ class ComplexResponseTdaSolver(LinearSolver):
 
         assert_msg_critical(
             '[a.u.]' in spectrum['x_label'],
-            f'{type(self).__name__}._print_ecd_results: In valid unit in x_label'
+            f'{type(self).__name__}._print_ecd_results: Invalid unit in x_label'
         )
         assert_msg_critical(
             r'[L mol$^{-1}$ cm$^{-1}$]' in spectrum['y_label'],
-            f'{type(self).__name__}._print_ecd_results: In valid unit in y_label'
+            f'{type(self).__name__}._print_ecd_results: Invalid unit in y_label'
         )
 
         title = '{:<20s}{:<20s}{:>28s}'.format('Frequency[a.u.]',
@@ -1570,8 +1588,8 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def _write_checkpoint(self, molecule, basis, dft_dict, pe_dict, labels):
         """
-        Writes checkpoint file. Copied from linearsolver. Changed to work
-        without ungerade.
+        Writes checkpoint file with the trial, sigma and (with nonlinear)
+        Fock vectors, which have no ungerade part in TDA.
 
         :param molecule:
             The molecule.
@@ -1594,8 +1612,8 @@ class ComplexResponseTdaSolver(LinearSolver):
         t0 = tm.time()
 
         if self.rank == mpi_master():
-            # NOTE: no ostream, as the arrays are added below and the line
-            # about the file is printed after them.
+            # No ostream: the arrays are added below, and the line about the
+            # file is printed after them.
             success = write_rsp_hdf5(self.checkpoint_file, [], [], molecule,
                                      basis, dft_dict, pe_dict, None)
         else:
@@ -1622,8 +1640,8 @@ class ComplexResponseTdaSolver(LinearSolver):
 
     def _read_checkpoint(self, rsp_vector_labels):
         """
-        Reads distributed arrays from checkpoint file. Copied from
-        linearsolver.py and adjusted for TDA
+        Reads distributed arrays from checkpoint file (trial, sigma and, with
+        nonlinear, Fock vectors; no ungerade part in TDA).
 
         :param rsp_vector_labels:
             The list of labels of vectors.
@@ -1667,7 +1685,8 @@ class ComplexResponseTdaSolver(LinearSolver):
         :param w:
             The given frequency.
         :param normalize_densities:
-            Whether or not to normalize the property densities.
+            The flag for dividing both densities by |Tr(D S)| of the
+            detachment density D.
 
         :return:
             A dictionary containing property densities at given frequency.
