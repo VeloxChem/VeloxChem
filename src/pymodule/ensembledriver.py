@@ -49,7 +49,7 @@ from .cppsolver import ComplexResponseSolver
 from .spectrumaverager import SpectrumAverager
 from .ensembleparser import EnsembleParser
 from .embeddingpotfilewriter import EmbeddingPotfileWriter
-from .fikaembedding import default_fika_switching, fika_settings_from_input
+from .fikaembedding import fika_settings_from_input
 from .errorhandler import assert_msg_critical
 from .inputparser import parse_bool, parse_input, parse_seq_range
 
@@ -308,9 +308,7 @@ class EnsembleDriver:
         }
 
         # the @pe group sets the fika embedding of every snapshot
-        pe_options = self.method_dict.get('pe_options') or {}
-        fika_settings = (fika_settings_from_input(pe_options)
-                         if pe_options else None)
+        pe_options = self.method_dict.get('pe_options') or None
 
         # Common method settings take precedence over explicit @scf/@response
         # settings.
@@ -340,7 +338,7 @@ class EnsembleDriver:
             property_options=property_options,
             potdir=self.output_dir,
             basis_path=basis_path,
-            fika_settings=fika_settings,
+            pe_options=pe_options,
         )
 
         if (self.spectrum_dict and results.get("rsp_all") and
@@ -576,48 +574,21 @@ class EnsembleDriver:
             setattr(driver, key, val)
 
     @staticmethod
-    def _get_fika_settings(fika_r_on=None, fika_r_off=None, fika_settings=None):
+    def _get_fika_settings(pe_options=None):
         """
         Gets the settings of the fika embedding of the snapshots.
 
-        :param fika_r_on:
-            Inner switching radius (angstrom), or None for the fika default
-            (default_fika_switching).
-        :param fika_r_off:
-            Outer switching radius (angstrom), or None for the fika default
-            (default_fika_switching).
-        :param fika_settings:
-            Settings that replace the defaults and the switching radii, or
-            None.
+        :param pe_options:
+            The options of the @pe input group (fika_pe_input_keys), or None.
+            Options not given keep the defaults of the fika embedding.
 
         :return:
             The settings dictionary.
         """
 
-        if fika_r_on is None:
-            fika_r_on = default_fika_switching["r_on"]
-        if fika_r_off is None:
-            fika_r_off = default_fika_switching["r_off"]
-
-        settings = {
-            "embedding_method": "fika",
-            "damping": None,
-            "switching": {
-                "r_on": float(fika_r_on),
-                "r_off": float(fika_r_off),
-            },
-        }
-
-        if fika_settings:
-            settings.update(deepcopy(fika_settings))
-            # Damping and switching are mutually exclusive: damping without
-            # a switching entry replaces the switching of fika_r_on/fika_r_off.
-            damping = settings.get("damping")
-            if (damping is not None and str(damping).lower() != "none" and
-                    "switching" not in fika_settings):
-                del settings["switching"]
-
-        return settings
+        if not pe_options:
+            return {'embedding_method': 'fika'}
+        return fika_settings_from_input(pe_options)
 
     def _build_scf_driver(self, scf_options: dict):
         """
@@ -708,10 +679,8 @@ class EnsembleDriver:
         qm_charge: int | None = None,
         qm_multiplicity: int | None = None,
         embedding_method: str = "fika",
-        fika_r_on: float | None = None,
-        fika_r_off: float | None = None,
         basis_path: str | Path = ".",
-        fika_settings: dict | None = None,
+        pe_options: dict | None = None,
     ):
         """
         Drives the computation over the ensemble of snapshots.
@@ -747,26 +716,19 @@ class EnsembleDriver:
             Must be 'fika' (the default). The environment is read from the
             per-snapshot potfile, generated from the snapshots or supplied in
             potdir. The fika embedding uses the inner switching function
-            (by default the radii of default_fika_switching in fikaembedding;
-            see fika_r_on/fika_r_off)
+            (by default the radii of default_fika_switching in fikaembedding)
             on the permanent-charge and induced-dipole interactions of pairs of
             different residues, and needs isotropic PE polarizabilities (those
             of the SEP and CP3 models are); an anisotropic polarizability in a
             potfile is an error.
-        :param fika_r_on: (float)
-            Inner switching radius (angstrom) of the fika embedding: S(r) = 0
-            below it. None: r_on of default_fika_switching.
-        :param fika_r_off: (float)
-            Outer switching radius (angstrom) of the fika embedding: S(r) = 1
-            above it. None: r_off of default_fika_switching.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
-        :param fika_settings: (dict)
-            Settings of the fika embedding (see fika_embedding_sanity_check),
-            for example from the @pe input group, that replace the defaults
-            and fika_r_on/fika_r_off. Thole damping without a switching entry
-            replaces the switching of fika_r_on/fika_r_off, as damping and
-            switching are mutually exclusive.
+        :param pe_options: (dict)
+            Options of the fika embedding as in the @pe input group (the keys
+            of fika_pe_input_keys, values as in an input file, e.g.
+            {'switching_parameters': 'default 1.0 1.9, P-O 1.2 2.1',
+            'induced_tolerance': '1.0e-9'}), or None. Options not given keep
+            the defaults of the fika embedding.
 
         :return:
             Dictionary with keys:
@@ -808,8 +770,7 @@ class EnsembleDriver:
         if embedding_method != "fika":
             raise ValueError("embedding_method must be 'fika'.")
 
-        embedding_settings = self._get_fika_settings(fika_r_on, fika_r_off,
-                                                     fika_settings)
+        embedding_settings = self._get_fika_settings(pe_options)
 
         # Detect whether PE / NPE models are needed
         has_any_pe = any(np.asarray(s.get("pe_coords", [])).size > 0 for s in snapshots)

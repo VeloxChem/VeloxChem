@@ -256,8 +256,6 @@ class TestEnsembleDriver:
             potdir=potdir,
             write_pe_potfiles=False,
             embedding_method="fika",
-            fika_r_on=1.0,
-            fika_r_off=1.9,
         )
 
         assert "scf_all" in results
@@ -322,57 +320,30 @@ class TestEnsembleDriver:
             (data_dir /
              ".alpha-helix-acetone-water.xtc_offsets.npz").unlink(missing_ok=True)
 
-    @pytest.mark.parametrize('fika_settings, expected', [
-        (None, {
-            'damping': None,
-            'switching': {'r_on': 1.0, 'r_off': 1.9},
-        }),
-        ({'induced_dipoles': {'tolerance': 1.0e-9}}, {
-            'damping': None,
-            'switching': {'r_on': 1.0, 'r_off': 1.9},
+    @pytest.mark.parametrize('pe_options, expected', [
+        (None, {}),
+        ({'induced_tolerance': '1.0e-9'}, {
             'induced_dipoles': {'tolerance': 1.0e-9},
         }),
         ({'damping': 'thole', 'thole_a': 2.0}, {
             'damping': 'thole',
             'thole_a': 2.0,
         }),
-        ({'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}, {
-            'damping': None,
-            'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'},
+        ({'switching_parameters': 'default 2.5 3.2, P-O 2.3 3.9',
+          'switching_unit': 'bohr'}, {
+            'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr',
+                          'pairs': {'P-O': [2.3, 3.9]}},
         }),
-        ({'switching': None}, {
-            'damping': None,
+        ({'switching': 'none'}, {
             'switching': None,
         }),
     ])
-    def test_fika_settings_of_snapshots(self, fika_settings, expected):
+    def test_fika_settings_of_snapshots(self, pe_options, expected):
 
-        # fika_settings replace the defaults and fika_r_on/fika_r_off;
-        # damping replaces the switching of fika_r_on/fika_r_off
-        settings = EnsembleDriver._get_fika_settings(1.0, 1.9, fika_settings)
+        # the options of the @pe input group, converted as for an input
+        # file; options not given keep the defaults of the fika embedding
+        settings = EnsembleDriver._get_fika_settings(pe_options)
         assert settings == dict({'embedding_method': 'fika'}, **expected)
-
-        # the nested dictionaries are copies
-        if fika_settings and isinstance(fika_settings.get('switching'), dict):
-            assert settings['switching'] is not fika_settings['switching']
-
-    def test_fika_settings_default_radii(self):
-
-        from veloxchem.fikaembedding import default_fika_switching
-
-        # without fika_r_on/fika_r_off the radii are those of the fika
-        # embedding; one given radius keeps the default of the other (the
-        # element pairs, not given, keep their defaults in the embedding)
-        settings = EnsembleDriver._get_fika_settings()
-        assert settings['switching'] == {
-            'r_on': default_fika_switching['r_on'],
-            'r_off': default_fika_switching['r_off'],
-        }
-        settings = EnsembleDriver._get_fika_settings(fika_r_off=2.5)
-        assert settings['switching'] == {
-            'r_on': default_fika_switching['r_on'],
-            'r_off': 2.5,
-        }
 
     def test_compute_from_input_passes_pe_options(self, monkeypatch):
 
@@ -398,12 +369,9 @@ class TestEnsembleDriver:
             },
         })
         ens_drv.compute_from_input()
-        assert captured['fika_settings'] == {
-            'embedding_method': 'fika',
+        assert captured['pe_options'] == {
             'damping': 'thole',
-            'induced_dipoles': {
-                'tolerance': 1.0e-9
-            },
+            'induced_tolerance': '1.0e-9',
         }
 
         # without a @pe group the defaults apply
@@ -412,4 +380,4 @@ class TestEnsembleDriver:
             'pe_options': {},
         })
         ens_drv.compute_from_input()
-        assert captured['fika_settings'] is None
+        assert captured['pe_options'] is None
