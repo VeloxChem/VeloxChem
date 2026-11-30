@@ -704,11 +704,10 @@ class TdaEigenSolver(TdaEigenSolverBase):
                 self.nstates)
 
             for i, a in sorted(w, key=w.get)[guess_excl_nstates:guess_nstates]:
-                if self.rank == mpi_master():
-                    ia = excitations.index((i, a))
-                    trial_mat_single_col = np.zeros((n_exc, 1))
-                    trial_mat_single_col[ia, 0] = 1.0
-                    trial_mat = np.hstack((trial_mat, trial_mat_single_col))
+                ia = excitations.index((i, a))
+                trial_mat_single_col = np.zeros((n_exc, 1))
+                trial_mat_single_col[ia, 0] = 1.0
+                trial_mat = np.hstack((trial_mat, trial_mat_single_col))
 
             return diag_mat, trial_mat
 
