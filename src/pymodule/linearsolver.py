@@ -87,14 +87,12 @@ from .batchsize import get_number_of_batches
 from .cpcmdriver import CpcmDriver
 from .gostshypdriver import GostshypDriver
 
-# NOTE: the matrices of n_ao by n_ao which _e2n_half_size_single_comm holds on
-# the master for each density of a batch while it splits the Fock matrices:
-# the density (dks), the matrix of the trial vector (kns), the Fock matrix the
-# build returns, and for a general trial vector the gerade and ungerade parts
-# of the Fock matrix (raw_fock_ger, raw_fock_ung) and of the trial vector
-# matrix (raw_kns_ger, raw_kns_ung). A gerade or an ungerade trial vector holds
-# one of each pair. _e2n_half_size_single_comm_unrestricted holds these for
-# each spin.
+# The n_ao by n_ao matrices _e2n_half_size_single_comm holds on the master for
+# each density of a batch while it splits the Fock matrices: the density (dks),
+# the trial vector matrix (kns), the Fock matrix of the build, and, for a
+# general trial vector, the gerade and ungerade parts of the Fock matrix
+# (raw_fock_ger, raw_fock_ung) and of the trial vector matrix (raw_kns_ger,
+# raw_kns_ung). _e2n_half_size_single_comm_unrestricted holds these per spin.
 _RI_BATCH_MATRICES = 7
 _RI_BATCH_MATRICES_UNRESTRICTED = 14
 
@@ -110,51 +108,86 @@ class LinearSolver:
 
     Instance variables
         - eri_thresh: The electron repulsion integrals screening threshold.
-        - batch_size: The batch size for computation of Fock matrices.
-        - dft: The flag for running DFT.
-        - grid_level: The accuracy level of DFT grid.
+        - batch_size: The batch size for computation of Fock matrices, None
+          to derive it from the free memory.
+        - ri: The flag for using the resolution of the identity.
+        - ri_coulomb: Whether RI-J is used, set from ri and the functional.
+        - ri_jk: Whether RI-JK is used, set from ri and the functional.
+        - ri_auxiliary_basis: The RI auxiliary basis set, None for the
+          default of the RI kind.
+        - ri_metric_threshold: The linear dependence threshold of the RI-JK
+          metric.
+        - ri_memory_budget: The memory per rank in GB the response's RI
+          driver may hold, None to derive it from the free memory.
         - xcfun: The XC functional.
+        - grid_level: The accuracy level of DFT grid.
         - xc_screening_threshold: The value a basis function must reach over a
           grid box to be kept for it.
-        - pe: The flag for running polarizable embedding calculation.
+        - potfile: The potential file for polarizable embedding.
+        - embedding: The dictionary of the fika embedding settings.
         - pe_options: The options of the @pe input group, which set the
           settings of the fika embedding formed from potfile
           (fika_settings_from_input); emptied once they are applied.
         - electric_field: The static electric field.
+        - solvation_model: The solvation model (C-PCM), None for none.
+        - non_equilibrium_solv: The flag for using the optical dielectric
+          constant in the C-PCM response.
+        - cpcm_drv: The C-PCM driver, set by compute.
+        - cpcm_epsilon: The dielectric constant of the solvent (C-PCM).
+        - cpcm_optical_epsilon: The optical dielectric constant of the solvent
+          (C-PCM).
+        - cpcm_grid_per_sphere: The numbers of C-PCM grid points per sphere,
+          for non-hydrogen and hydrogen atoms.
+        - cpcm_cg_thresh: The threshold for solving the C-PCM charges.
+        - cpcm_x: The parameter of the C-PCM scaling function.
+        - cpcm_radii_scaling: The scaling factor of the C-PCM vdW radii.
+        - cpcm_custom_vdw_radii: The custom vdW radii for C-PCM.
+        - pressure: The applied hydrostatic pressure.
+        - pressure_units: The units of the applied pressure.
+        - gostshyp_num_lebedev_points: The number of Lebedev points per van
+          der Waals sphere.
+        - gostshyp_tssf: The tessellation sphere scaling factor.
+        - gostshyp_discretization: The surface discretization method.
+        - gostshyp_switching_thresh: The (I)SWIG switching function threshold.
+        - gostshyp_r_ext: The extension radius for the outer cavity
+          correction in angstrom.
+        - gostshyp_tco_tol: The screening threshold for three-center overlap
+          integrals.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
-        - cur_iter: Index of the current iteration.
         - norm_thresh: The norm threshold for a vector to be considered a zero
           vector.
         - lindep_thresh: The threshold for removing linear dependence in the
           trial vectors.
-        - is_converged: The flag for convergence.
-        - comm: The MPI communicator.
-        - rank: The MPI rank.
-        - nodes: Number of MPI processes.
-        - ostream: The output stream.
         - restart: The flag for restarting from checkpoint file.
         - checkpoint_file: The name of checkpoint file.
         - force_checkpoint: The flag for writing checkpoint every iteration.
+        - save_solutions: The flag for writing the solution vectors to the
+          results file.
         - timing: The flag for printing timing information.
         - profiling: The flag for printing profiling information.
         - memory_profiling: The flag for printing memory usage.
         - memory_tracing: The flag for tracing memory allocation.
+        - print_level: The verbosity level (1-3).
         - program_end_time: The end time of the program.
-        - filename: The filename.
-        - dist_bger: The distributed gerade trial vectors.
-        - dist_bung: The distributed ungerade trial vectors.
-        - dist_e2bger: The distributed gerade sigma vectors.
-        - dist_e2bung: The distributed ungerade sigma vectors.
+        - filename: The base name of output files.
         - nonlinear: The flag for running linear solver in nonlinear response.
-        - dist_fock_ger: The distributed gerade Fock matrices in MO.
-        - dist_fock_ung: The distributed ungerade Fock matrices in MO.
+        - serial_ratio: The serial ratio as in Amdahl's law, for choosing the
+          size of the subcommunicators.
+        - use_subcomms: The flag for building Fock matrices on
+          subcommunicators.
+
+        The ``comm``, ``rank``, ``nodes`` (``nnodes``), ``ostream`` and
+        ``is_converged`` properties provide read-only access to solver state.
+        The distributed trial vectors, sigma vectors and Fock matrices in MO
+        are held in ``_dist_bger``, ``_dist_bung``, ``_dist_e2bger``,
+        ``_dist_e2bung``, ``_dist_fock_ger`` and ``_dist_fock_ung``.
     """
 
-    # NOTE: the attributes a deepcopy leaves as the constructor sets them: the
-    # simd RI drivers, which have no copy in Python, what describes the B
-    # vectors of the RI-JK one, and whether they are lent or borrowed (see
-    # riresponse.lend_ri). Read by the __deepcopy__ of the eigensolver bases.
+    # The attributes a deepcopy leaves as the constructor sets them: the SIMD
+    # RI drivers, which cannot be copied in Python, the description of the
+    # RI-JK B vectors, and whether they are lent or borrowed
+    # (riresponse.lend_ri). Read by the __deepcopy__ of the eigensolver bases.
     _ri_not_copied = ('_ri_drv', '_ri_jk_drv', '_ri_jk_response_drv',
                       '_ri_jk_aux_basis', '_ri_jk_memory', '_ri_jk_lent',
                       '_ri_jk_borrowing')
@@ -168,58 +201,52 @@ class LinearSolver:
         self.eri_thresh = 1.0e-15
         self.batch_size = None
 
-        # RI-J
+        # RI
         self.ri = True
-        # NOTE: ri_coulomb and ri_jk are not input keywords;
-        # dft_and_ri_sanity_check sets them from ri and the functional, in
-        # update_settings and compute, and compute takes ri from the SCF
-        # results (scf_results_sanity_check).
+        # Not input keywords: dft_and_ri_sanity_check sets them from ri and the
+        # functional (in update_settings and compute), and compute takes ri
+        # from the SCF results (scf_results_sanity_check).
         self.ri_coulomb = False
         self.ri_jk = False
-        # NOTE: None takes the auxiliary basis set of the RI kind used
+        # None takes the default of the RI kind used
         # (sanitychecks.get_ri_auxiliary_basis).
         self.ri_auxiliary_basis = None
         self.ri_metric_threshold = 1.0e-12
         self._ri_drv = None
 
-        # NOTE: whether the SCF this response is formed on fell back from RI to
-        # the four-center integrals, for want of memory or, with RI-JK, for the
-        # number of atoms. It is read from the SCF results, and ri, ri_coulomb
-        # and ri_jk are left as they were set.
+        # Whether the SCF fell back from RI to the four-center integrals (for
+        # memory or, with RI-JK, for the number of atoms); read from the SCF
+        # results. ri, ri_coulomb and ri_jk are left as set.
         self._ri_fallback = False
 
-        # NOTE: whether the SCF this response is formed on was asked to use RI
-        # whatever memory it needs (ScfDriver.force_ri). It is read from the
-        # SCF results, and the response then uses RI whatever memory it is
-        # predicted to need as well.
+        # Whether the SCF used RI whatever memory it needs (ScfDriver.force_ri);
+        # read from the SCF results, and the response then does the same.
         self._force_ri = False
 
-        # NOTE: the memory the simd RI driver of a rank may hold, in GB, taken as
-        # it is; None takes what is free less the reserves. An attribute and not
-        # an input keyword, as for the gradient's budget. The SCF's
-        # ri_memory_budget is not handed on to response.
+        # The memory in GB the SIMD RI driver of a rank may hold; None takes
+        # the free memory less the reserves. Not an input keyword, as for the
+        # gradient's budget; the SCF's ri_memory_budget is not passed on.
         self.ri_memory_budget = None
 
-        # NOTE: whether this response fell back from RI to the four-center
-        # integrals for want of memory of its own, and what the build was
-        # checked with. RI-JK's is decided with the B vectors at the start of
-        # each calculation and lent with them (riresponse.lend_ri); RI-J's is
-        # decided again whenever the integrals are.
+        # Whether this response fell back from RI to the four-center integrals
+        # for its own lack of memory, and the memory the build was checked
+        # with. RI-JK decides with the B vectors at the start of each
+        # calculation and lends the decision with them (riresponse.lend_ri);
+        # RI-J decides again whenever it forms its integrals.
         self._ri_jk_fallback = False
         self._ri_jk_memory = None
         self._ri_j_fallback = False
         self._ri_j_memory = None
 
-        # NOTE: whether this solver's RI-JK B vectors are lent to a solver it
-        # drives, and whether the ones it holds are borrowed from the driver
-        # that drives it, for the duration of one compute (riresponse.lend_ri).
+        # Whether this solver's RI-JK B vectors are lent to a solver it drives,
+        # or borrowed from the driver that drives it, for one compute
+        # (riresponse.lend_ri).
         self._ri_jk_lent = False
         self._ri_jk_borrowing = False
 
-        # NOTE: the resolution of the identity for response needs a fitting basis
-        # for the exchange as well as the Coulomb. The default above fits the
-        # Coulomb alone, so a calculation which turns on ri_jk has to name a jkfit
-        # basis and is refused if it does not.
+        # The RI-JK B vectors, their response driver and auxiliary basis
+        # (rijkresponse.initialize_ri_jk, which refuses an auxiliary basis
+        # that is not a jkfit one).
         self._ri_jk_drv = None
         self._ri_jk_response_drv = None
         self._ri_jk_aux_basis = None
@@ -480,7 +507,7 @@ class LinearSolver:
 
         parse_input(self, method_keywords, method_dict)
 
-        # NOTE: ri_coulomb and ri_jk are set from ri and the functional by
+        # ri_coulomb and ri_jk are set from ri and the functional by
         # dft_and_ri_sanity_check, and compute takes ri from the SCF results.
         # A value in the input, or in the method_settings group of a
         # checkpoint file that read_settings passes here, is not used.
@@ -655,10 +682,8 @@ class LinearSolver:
             checkpoint_rsp_input.pop(key, None)
             current_rsp_input.pop(key, None)
 
-        # NOTE: ri_coulomb and ri_jk are not method keywords, so the current
-        # settings never hold them. A checkpoint file written while they were
-        # listed holds them; they are set from ri and xcfun, which are
-        # compared.
+        # ri_coulomb and ri_jk are not method keywords, but older checkpoint
+        # files hold them. They follow from ri and xcfun, which are compared.
         for key in ('ri_coulomb', 'ri_jk'):
             checkpoint_method_input.pop(key, None)
 
@@ -683,8 +708,6 @@ class LinearSolver:
             The dictionary of ERI information.
         """
 
-        # NOTE: only the simd driver has a response path.
-
         if self.rank == mpi_master():
             screening = T4CScreener()
             screening.partition(basis, molecule, 'eri')
@@ -692,6 +715,7 @@ class LinearSolver:
             screening = None
         screening = self.comm.bcast(screening, root=mpi_master())
 
+        # Response uses the SIMD RI drivers only.
         asks_ri_coulomb = (self.ri_coulomb and self._dft and
                            self.xcfun is not None and
                            not self.xcfun.is_hybrid())
@@ -702,10 +726,9 @@ class LinearSolver:
         if asks_ri_coulomb and not self._ri_fallback:
             initialize_ri_j(self, molecule, basis, reuse_ri)
 
-        # NOTE: not gated on _uses_ri_jk(), which reads this response's own
-        # fallback: that is decided again by rijkresponse.initialize_ri_jk at
-        # the start of each calculation, and one left from an earlier
-        # calculation would otherwise keep it from being decided again.
+        # NOTE: not gated on _uses_ri_jk(). That reads this response's own
+        # fallback, which initialize_ri_jk decides again for each calculation;
+        # a fallback left from an earlier calculation would prevent that.
         if asks_ri_jk and not self._ri_fallback:
             self._init_simd_ri_jk(molecule, basis, reuse_ri)
 
@@ -749,17 +772,14 @@ class LinearSolver:
         """
 
         # NOTE: each rank holds a share of the auxiliary basis, set up on this
-        # solver's communicator: RI-J fits the parts of owned_parts(), RI-JK
-        # uses its share of the B vectors. _comp_lr_fock sums the shares over
-        # the communicator it is given, so a Fock build on a subcommunicator
-        # sums the shares of that subcommunicator alone, which with more than
-        # one rank is not the whole auxiliary basis. The subcommunicator path
-        # of this class (_e2n_half_size_subcomms) also builds no density
-        # factors, and _comp_lr_fock without them forms the RI-JK Fock
-        # matrices from the four-center integrals, on top of an RI ground
-        # state, on any number of ranks. The subcommunicators are turned off
-        # on one rank as well, so the setting behaves the same on any number
-        # of ranks.
+        # solver's communicator (RI-J fits the parts of owned_parts(), RI-JK
+        # holds a share of the B vectors). _comp_lr_fock sums the shares over
+        # the communicator it is given; on a subcommunicator of more than one
+        # rank that is not the whole auxiliary basis. _e2n_half_size_subcomms
+        # also builds no density factors, and _comp_lr_fock without them forms
+        # the RI-JK Fock matrices from the four-center integrals, on top of an
+        # RI ground state. The subcommunicators are turned off on one rank as
+        # well, so the setting behaves the same on any number of ranks.
         # TODO: enable subcomms for RI-J and RI-JK
         if self.use_subcomms and self._uses_ri_coulomb():
             self.use_subcomms = False
@@ -895,9 +915,9 @@ class LinearSolver:
         release_ri_jk(self)
         release_ri_j(self)
 
-        # NOTE: the RI-JK B vectors are freed in blocks the allocator may keep
-        # resident, and release_ri_jk does not return them; they are returned
-        # here (release_ri_j returns the RI-J integrals itself).
+        # The allocator may keep the freed RI-JK B vectors resident, and
+        # release_ri_jk does not return them to the system; this does
+        # (release_ri_j returns the RI-J integrals itself).
         release_free_memory()
 
     def _release_freed_memory(self):
@@ -909,10 +929,9 @@ class LinearSolver:
         not after every iteration.
         """
 
-        # NOTE: the memory a solve frees is partly in pieces the allocator
-        # keeps rather than returns. Kept, it stays resident, and what runs
-        # next reads it as memory in use and takes a smaller batch or RI
-        # budget.
+        # The allocator keeps part of the memory a solve frees. Kept, it stays
+        # resident, and what runs next counts it as in use and takes a smaller
+        # batch or RI budget.
         release_free_memory()
 
     def _print_ri_memory_check(self):
@@ -938,9 +957,9 @@ class LinearSolver:
         if not self._ri_fallback or not (asks_ri_coulomb or asks_ri_jk):
             return
 
-        # NOTE: response follows the ground state it is handed. RI on top of a
-        # four-center SCF would be the response of a different energy. The SCF
-        # has already warned, so this is an info line.
+        # Response follows the ground state: RI on top of a four-center SCF
+        # would be the response of a different energy. The SCF has already
+        # warned, so this is an info line.
         label = 'RI-J' if asks_ri_coulomb else 'RI-JK'
         self.ostream.print_info(
             f'The SCF formed its Fock matrices without {label}, so the ' +
@@ -971,6 +990,8 @@ class LinearSolver:
             The molecule.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
+        :param silent:
+            True to print neither the XC reference nor the grid information.
 
         :return:
             The dictionary of DFT information.
@@ -1005,7 +1026,7 @@ class LinearSolver:
                 self.ostream.print_blank()
 
             if self.rank == mpi_master():
-                # Note: make gs_density a tuple
+                # a tuple, also for a restricted reference
                 if scf_results['scf_type'] == 'restricted':
                     gs_density = (scf_results['D_alpha'].copy(),)
                 else:
@@ -1054,6 +1075,8 @@ class LinearSolver:
             The molecule.
         :param basis:
             The AO basis set.
+        :param silent:
+            True to print neither the embedding information nor its warnings.
 
         :return:
             The dictionary of polarizable embedding information.
@@ -1147,7 +1170,7 @@ class LinearSolver:
             }
 
             if self.rank == mpi_master():
-                # Note: make gs_density a tuple
+                # a tuple, also for a restricted reference
                 if scf_results['scf_type'] == 'restricted':
                     gs_density = (scf_results['D_alpha'].copy(),)
                 else:
@@ -1313,7 +1336,7 @@ class LinearSolver:
             # small nstates: guess size increases as multiple of nstates
             return nstates * self.initial_guess_multiplier
         else:
-            # large nstates: guess size increases as 1x nstates
+            # large nstates: one more guess per state above the threshold
             return (
                 self.guess_scaling_threshold * self.initial_guess_multiplier +
                 (nstates - self.guess_scaling_threshold))
@@ -1426,7 +1449,7 @@ class LinearSolver:
 
     def _add_nstates_to_checkpoint(self):
         """
-        Add nstates to checkpoint file.
+        Adds nstates to checkpoint file.
         """
 
         # For RPA/TDA
@@ -1446,7 +1469,7 @@ class LinearSolver:
 
     def _read_nstates_from_checkpoint(self):
         """
-        Read nstates from checkpoint file.
+        Reads nstates from checkpoint file.
 
         :return:
             The number of excited states.
@@ -1472,7 +1495,7 @@ class LinearSolver:
 
     def _add_frequencies_to_checkpoint(self):
         """
-        Add frequencies to checkpoint file.
+        Adds frequencies to checkpoint file.
         """
 
         # For LR/CPP
@@ -1492,7 +1515,7 @@ class LinearSolver:
 
     def _read_frequencies_from_checkpoint(self):
         """
-        Read frequencies from checkpoint file.
+        Reads frequencies from checkpoint file.
 
         :return:
             The frequencies.
@@ -1548,6 +1571,32 @@ class LinearSolver:
                        pe_dict,
                        profiler=None,
                        method_type='restricted'):
+        """
+        Computes the E2 b matrix vector products of the trial vectors and
+        appends the trial and sigma vectors to the reduced space, on the
+        single communicator or on subcommunicators (use_subcomms).
+
+        :param vecs_ger:
+            The gerade trial vectors in half-size.
+        :param vecs_ung:
+            The ungerade trial vectors in half-size.
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
+        :param method_type:
+            'restricted' or 'unrestricted'.
+        """
 
         # TODO: support GOSTSHYP with communicator-local drivers in subcomms.
         assert_msg_critical(
@@ -1587,7 +1636,8 @@ class LinearSolver:
                                 pe_dict,
                                 profiler=None):
         """
-        Computes the E2 b matrix vector product.
+        Computes the E2 b matrix vector products and appends the trial and
+        sigma vectors to the reduced space.
 
         :param vecs_ger:
             The gerade trial vectors in half-size.
@@ -1607,9 +1657,6 @@ class LinearSolver:
             The dictionary containing PE information.
         :param profiler:
             The profiler.
-
-        :return:
-            The gerade and ungerade E2 b matrix vector product in half-size.
         """
 
         n_ger = vecs_ger.shape(1)
@@ -1636,12 +1683,10 @@ class LinearSolver:
                 'LinearSolver._e2n_half_size: '
                 'inconsistent shape of trial vectors')
 
-            # NOTE: the build is written for arrays of real numbers on every
-            # path. Every solver which reaches here stores its trial vectors so
-            # (the damped response stores a complex vector as its real and
-            # imaginary parts). An array of complex numbers would lose its
-            # imaginary part in the four-center build without an error, so it
-            # is refused here.
+            # The build works on real arrays on every path; the damped
+            # response stores a complex vector as its real and imaginary parts.
+            # A complex array would lose its imaginary part in the four-center
+            # build without an error.
             assert_msg_critical(
                 not np.iscomplexobj(vecs_ger.data) and
                 not np.iscomplexobj(vecs_ung.data),
@@ -1996,7 +2041,7 @@ class LinearSolver:
                             gmo_vec_halfsize = self.lrmat2vec(gmo, nocc,
                                                               norb)[:half_size]
 
-                        # Note: fak_mo_vec uses full MO coefficients matrix since
+                        # fak_mo_vec uses the full MO coefficient matrix since
                         # it is only for fock_ger/fock_ung in nonlinear response
                         if self.nonlinear:
                             fak_mo_vec = np.linalg.multi_dot(
@@ -2035,7 +2080,7 @@ class LinearSolver:
                                                self.comm,
                                                root=local_master_rank)
 
-                # Note: accumulate per-rank data to avoid incremental appending
+                # accumulate per-rank data to avoid incremental appending
 
                 if local_e2_ger_data is None:
                     local_e2_ger_data = dist_e2_ger.data.copy()
@@ -2059,7 +2104,7 @@ class LinearSolver:
                     # TODO: avoid incremental append
                     self._append_fock_matrices(dist_fock_ger, dist_fock_ung)
 
-            # Note: accumulate per-batch data to avoid incremental appending
+            # accumulate per-batch data to avoid incremental appending
 
             if vecs_e2_ger_data is None:
                 vecs_e2_ger_data = local_e2_ger_data.copy()
@@ -2078,7 +2123,7 @@ class LinearSolver:
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_e2_ger = DistributedArray(vecs_e2_ger_data,
                                        self.comm,
@@ -2106,7 +2151,8 @@ class LinearSolver:
                                    pe_dict,
                                    profiler=None):
         """
-        Computes the E2 b matrix vector product.
+        Computes the E2 b matrix vector products and appends the trial and
+        sigma vectors to the reduced space.
 
         :param vecs_ger:
             The gerade trial vectors in half-size.
@@ -2126,9 +2172,6 @@ class LinearSolver:
             The dictionary containing PE information.
         :param profiler:
             The profiler.
-
-        :return:
-            The gerade and ungerade E2 b matrix vector product in half-size.
         """
 
         n_ger = vecs_ger.shape(1)
@@ -2153,12 +2196,10 @@ class LinearSolver:
                 'LinearSolver._e2n_half_size: '
                 'inconsistent shape of trial vectors')
 
-            # NOTE: the build is written for arrays of real numbers on every
-            # path. Every solver which reaches here stores its trial vectors so
-            # (the damped response stores a complex vector as its real and
-            # imaginary parts). An array of complex numbers would lose its
-            # imaginary part in the four-center build without an error, so it
-            # is refused here.
+            # The build works on real arrays on every path; the damped
+            # response stores a complex vector as its real and imaginary parts.
+            # A complex array would lose its imaginary part in the four-center
+            # build without an error.
             assert_msg_critical(
                 not np.iscomplexobj(vecs_ger.data) and
                 not np.iscomplexobj(vecs_ung.data),
@@ -2194,9 +2235,9 @@ class LinearSolver:
 
         n_total = n_general + n_extra_ger + n_extra_ung
 
-        # NOTE: the exchange-correlation integration holds this once for
-        # each build, whatever the number of its densities; both kinds of
-        # build take it off the room.
+        # The memory the exchange-correlation integration holds once per
+        # build, whatever the number of densities; both batch sizes below
+        # subtract it.
         call_memory = None
 
         if self.rank == mpi_master():
@@ -2204,10 +2245,10 @@ class LinearSolver:
                                                False)
 
         if self._uses_ri_jk() or self._uses_ri_coulomb():
-            # NOTE: an RI-JK build also holds the two right factors of each
-            # density (ri_jk_factors below), n_ao by the occupied orbitals the
-            # trial vectors excite from: nocc, or fewer for core excitation or
-            # a restricted subspace, which nocc bounds.
+            # An RI-JK build also holds the two right factors of each density
+            # (ri_jk_factors below), n_ao by the occupied orbitals the trial
+            # vectors excite from. nocc bounds their number for core
+            # excitation and a restricted subspace.
             density_memory = None
 
             if self.rank == mpi_master():
@@ -2266,11 +2307,9 @@ class LinearSolver:
                 kns = []
             else:
                 dks = None
-            # NOTE: the factors of the densities, collected beside them. None where
-            # this way of building cannot be taken, and then nothing looks for them.
-            # The left factor is the occupied orbitals the trial vectors excite
-            # from, which are fewer than all of them where core excitation or a
-            # restricted subspace is asked for.
+            # The factors of the densities for RI-JK, None otherwise. The left
+            # factor is the occupied orbitals the trial vectors excite from
+            # (fewer than nocc for core excitation or a restricted subspace).
             ri_jk_factors = None
 
             if self.rank == mpi_master() and self._uses_ri_jk():
@@ -2350,17 +2389,14 @@ class LinearSolver:
                         dak = self.commut_mo_density(kn, nocc)
                         dak = np.linalg.multi_dot([mo, dak, mo.T])
 
-                    # NOTE: the same density as the factors it is made of,
-                    # which the resolution of the identity wants and the dense
-                    # path does not. lrvec2mat lays the excitation part out
-                    # between the occupied orbitals the trial vectors excite
-                    # from and the virtual ones they excite to, in each mode,
-                    # and the commutator leaves those occupied orbitals on the
-                    # left of the excitation part and on the right of the
-                    # de-excitation part. So the density is C(occupied) times
-                    # the first factor transposed plus the second factor times
-                    # C(occupied) transposed, and one transformation of the
-                    # occupied orbitals serves both.
+                    # The same density as factors, for RI-JK. lrvec2mat lays
+                    # the excitation and de-excitation parts out between the
+                    # occupied orbitals the trial vectors excite from and the
+                    # virtual ones they excite to, and the commutator puts
+                    # those occupied orbitals on the left of the excitation
+                    # part and on the right of the de-excitation part. The
+                    # density is then C(occ) R1^T + R2 C(occ)^T, with R1 and
+                    # R2 the two right factors (rijkresponse).
                     if ri_jk_factors is not None:
                         n_occ_exc = len(occ_inds)
                         n_vir_exc = len(vir_inds)
@@ -2479,7 +2515,7 @@ class LinearSolver:
                         gmo_vec_halfsize = self.lrmat2vec(gmo, nocc,
                                                           norb)[:half_size]
 
-                    # Note: fak_mo_vec uses full MO coefficients matrix since
+                    # fak_mo_vec uses the full MO coefficient matrix since
                     # it is only for fock_ger/fock_ung in nonlinear response
                     if self.nonlinear:
                         fak_mo_vec = np.linalg.multi_dot(
@@ -2520,7 +2556,7 @@ class LinearSolver:
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_e2_ger = DistributedArray(vecs_e2_ger_data,
                                        self.comm,
@@ -2565,14 +2601,16 @@ class LinearSolver:
             The dictionary containing PE information.
         :param profiler:
             The profiler.
+        :param comm:
+            The communicator of the Fock build, None for the solver's
+            communicator; a subcommunicator also redistributes the DFT grid.
         :param dens_factors:
-            The densities as the factors they were made from: a left factor which
-            the batch shares and one right factor for each density, so that
-            dens[i] is left times rights[i] transposed. Only the resolution of the
-            identity uses them, and only because the exchange of a factorised
-            density costs the basis squared where the exchange of the same density
-            as a matrix costs the basis cubed. None where the caller has not
-            formed them, and the dense path is taken.
+            The densities as factors, in one of the shapes rijkresponse
+            describes (a left factor the batch shares and right factors for
+            each density). Only RI-JK uses them: the exchange of a factorized
+            density scales with the square of the basis, that of a density
+            matrix with its cube. None to form the Fock matrices from the
+            densities.
         :param cpcm_non_equilibrium:
             Whether the C-PCM response of a density uses the optical
             dielectric constant: one bool for all densities, or one for each
@@ -2598,12 +2636,11 @@ class LinearSolver:
         gs_dm_gost = self._gostshyp_gs_density
         tessellation_settings = self._gostshyp_tess_info
 
-        # NOTE: FockComm is the time of the broadcast of the densities and of
-        # the reduction of the Fock matrices. A rank which finishes its share
-        # of the Fock matrices before the others waits for them in the
-        # reduction, unless a collective inside the build (the RI-J fitting)
-        # made it wait there already, so on more than one rank FockComm holds
-        # that wait as well as the transfer.
+        # FockComm times the broadcast of the densities and the reduction of
+        # the Fock matrices. A rank that finishes its share early waits in the
+        # reduction (unless a collective inside the build, such as the RI-J
+        # fitting, made it wait there), so on more than one rank FockComm
+        # includes that wait.
         comm_t0 = tm.time()
 
         if comm_rank == mpi_master():
@@ -2618,13 +2655,10 @@ class LinearSolver:
         for idx in range(num_densities):
             dens[idx] = comm.bcast(dens[idx], root=mpi_master())
 
-        # NOTE: **the factors are broadcast as the densities are.** They are built
-        # on the master rank alone, and were left there: a rank which found none
-        # took `use_ri_jk` to be false, built its share of the densities the four
-        # centre way instead, and the reduction below added that four centre share
-        # to the master's fitted whole. What came back was a Fock matrix of neither
-        # method, and on two ranks it turned the lowest excitation energies of water
-        # negative without any complaint.
+        # NOTE: the factors are built on the master only and must be broadcast.
+        # A rank without them takes use_ri_jk as false and builds its share
+        # from the four-center integrals, and the reduction below adds that to
+        # the RI share of the master without an error.
         dens_factors = comm.bcast(dens_factors, root=mpi_master())
 
         if profiler is not None:
@@ -2660,28 +2694,25 @@ class LinearSolver:
 
         fock_arrays = []
 
-        # NOTE: the resolution of the identity takes the whole batch at once, as
-        # the left factor is transformed once for all of it, so it replaces the
-        # loop rather than sitting inside it.
+        # RI-JK takes the whole batch at once, as the left factor is
+        # transformed once for all of it, so it replaces the loop below.
         use_ri_jk = (self._uses_ri_jk() and fock_type != 'j' and
                      dens_factors is not None)
 
-        # NOTE: the simd Coulomb only driver takes the whole batch too, for a
-        # reason of its own: every density is fitted against the same integrals,
-        # and the one thing the ranks have to exchange is the right hand side of
-        # each fitting. Gathered into one array and reduced once, that is a single
-        # collective for the batch where a density at a time would be one each.
+        # The SIMD RI-J driver takes the whole batch too: every density is
+        # fitted against the same integrals, and the right-hand sides of the
+        # fittings are reduced in one collective for the batch rather than one
+        # per density.
         use_ri_coulomb = (self._uses_ri_coulomb() and fock_type == 'j')
 
         if use_ri_coulomb:
             fock_arrays = ri_j_coulomb_matrices(self, dens, comm)
 
         elif use_ri_jk:
-            # NOTE: a hybrid range-separated functional has its attenuated
-            # exchange subtracted inside the same call, in the same pass over the
-            # auxiliary basis. The four-centre correction further down is not
-            # reached for this path at all: it sits inside the loop over the
-            # densities, and that loop runs zero times here.
+            # For a range-separated hybrid the attenuated exchange is
+            # subtracted inside the same call, in the same pass over the
+            # auxiliary basis. The four-center correction in the loop below is
+            # not reached: the loop runs zero times on this path.
             fock_arrays = self._comp_ri_jk_fock(
                 basis, dens_factors, exchange_scaling_factor,
                 erf_k_coef if need_omega else 0.0)
@@ -2742,7 +2773,7 @@ class LinearSolver:
         if self._pe:
             t0 = tm.time()
             for idx in range(num_densities):
-                # Note: only closed shell density for now
+                # closed-shell density only
                 dm = dens[idx] * 2.0
                 V_emb = self._compute_pe_fock(dm, comm)
                 if comm_rank == mpi_master():
@@ -2784,7 +2815,7 @@ class LinearSolver:
 
                 dm = dens[idx]
 
-                # Note: only closed shell density for now
+                # closed-shell density only
                 fock_gost = self._gostshyp_drv.gostshyp_rsp_contrib(gs_dm * 2.0,
                                                                     dm * 2.0,
                                                                     tessellation_settings)
@@ -2814,19 +2845,19 @@ class LinearSolver:
                          exchange_scaling_factor,
                          erf_exchange_scaling_factor=0.0):
         """
-        Computes the two-electron part for a batch of factorised densities.
+        Computes the two-electron part for a batch of factorized densities.
 
         :param basis:
             The AO basis set.
         :param dens_factors:
-            The left factor the batch shares and the right factor of each density.
+            The factors, in one of the shapes rijkresponse describes.
         :param exchange_scaling_factor:
             The fraction of exact exchange.
         :param erf_exchange_scaling_factor:
-            The coefficient of the exchange of the attenuated operator, which is
-            the erf coefficient of a hybrid range-separated functional and zero for
-            every other calculation. It is subtracted as the plain exchange is, so
-            this is the same number the four-centre way is passed.
+            The coefficient of the exchange of the attenuated operator: the erf
+            coefficient of a range-separated hybrid functional, zero otherwise.
+            It is subtracted as the plain exchange is, the same number the
+            four-center build is passed.
 
         :return:
             The Fock matrices as numpy arrays, one for each density.
@@ -2850,7 +2881,7 @@ class LinearSolver:
         Computes Fock/Fxc matrix (2e part) for linear response calculation.
 
         :param dens:
-            The density matrix.
+            The alpha and beta density matrices, as a pair of lists.
         :param molecule:
             The molecule.
         :param basis:
@@ -2863,15 +2894,15 @@ class LinearSolver:
             The dictionary containing PE information.
         :param profiler:
             The profiler.
+        :param comm:
+            The communicator of the Fock build, None for the solver's
+            communicator; a subcommunicator also redistributes the DFT grid.
         :param dens_factors:
-            The factors of each spin's densities, as a pair of them, or None where
-            the caller has only the densities themselves. The resolution of the
-            identity takes the whole batch at once from these; a caller which does
-            not have them -- the orbital response solvers hand this raw densities --
-            is served by the four-centre way below as it always was.
+            The factors of the alpha and the beta densities, as a pair, for
+            RI-JK. None to form the Fock matrices from the densities.
 
         :return:
-            The Fock matrix (2e part).
+            The alpha and beta Fock matrices (2e part), alternating.
         """
 
         dens_a, dens_b = dens
@@ -2892,7 +2923,7 @@ class LinearSolver:
         gs_dm_gost = self._gostshyp_gs_density
         tessellation_settings = self._gostshyp_tess_info
 
-        # NOTE: FockComm is timed as in _comp_lr_fock.
+        # FockComm is timed as in _comp_lr_fock.
         comm_t0 = tm.time()
 
         if comm_rank == mpi_master():
@@ -2909,13 +2940,10 @@ class LinearSolver:
             dens_a[idx] = comm.bcast(dens_a[idx], root=mpi_master())
             dens_b[idx] = comm.bcast(dens_b[idx], root=mpi_master())
 
-        # NOTE: **the factors are broadcast as the densities are.** They are built
-        # on the master rank alone, and were left there: a rank which found none
-        # took `use_ri_jk` to be false, built its share of the densities the four
-        # centre way instead, and the reduction below added that four centre share
-        # to the master's fitted whole. What came back was a Fock matrix of neither
-        # method, and on two ranks it turned the lowest excitation energies of water
-        # negative without any complaint.
+        # NOTE: the factors are built on the master only and must be broadcast.
+        # A rank without them takes use_ri_jk as false and builds its share
+        # from the four-center integrals, and the reduction below adds that to
+        # the RI share of the master without an error.
         dens_factors = comm.bcast(dens_factors, root=mpi_master())
 
         if profiler is not None:
@@ -2951,13 +2979,12 @@ class LinearSolver:
 
         fock_arrays = []
 
-        # NOTE: the resolution of the identity takes the whole batch at once, as
-        # each spin's left factor is transformed once for all of it, so it replaces
-        # the loop rather than sitting inside it. The two spins share the Coulomb
-        # of their densities added and share nothing else, their occupied orbitals
-        # being neither the same orbitals nor the same number of them.
-        # NOTE: the simd Coulomb only driver takes the whole batch too, and the
-        # right hand sides of its fittings are reduced in one collective.
+        # RI-JK takes the whole batch at once, as each spin's left factor is
+        # transformed once for all of it, so it replaces the loop below. The
+        # two spins share only the Coulomb of their summed densities; their
+        # occupied orbitals differ. The SIMD RI-J driver takes the whole batch
+        # too, and reduces the right-hand sides of its fittings in one
+        # collective.
         use_ri_coulomb = (self._uses_ri_coulomb() and fock_type == 'j')
 
         use_ri_jk = (self._uses_ri_jk() and fock_type != 'j' and
@@ -2968,10 +2995,10 @@ class LinearSolver:
                 self, dens_a, dens_b, comm)
 
         elif use_ri_jk:
-            # NOTE: a range-separated functional has its attenuated exchange
-            # subtracted inside the same call. The four-centre correction further
-            # down is not reached for this path: it sits inside the loop over the
-            # densities, and that loop runs zero times here.
+            # For a range-separated functional the attenuated exchange is
+            # subtracted inside the same call. The four-center correction in
+            # the loop below is not reached: the loop runs zero times on this
+            # path.
             factors_a, factors_b = dens_factors
 
             fock_arrays = ri_jk_fock_matrices_unrestricted(
@@ -3144,7 +3171,8 @@ class LinearSolver:
                                                 pe_dict,
                                                 profiler=None):
         """
-        Computes the E2 b matrix vector product.
+        Computes the E2 b matrix vector products and appends the trial and
+        sigma vectors to the reduced space.
 
         :param vecs_ger:
             The gerade trial vectors in half-size.
@@ -3164,9 +3192,6 @@ class LinearSolver:
             The dictionary containing PE information.
         :param profiler:
             The profiler.
-
-        :return:
-            The gerade and ungerade E2 b matrix vector product in half-size.
         """
 
         n_ger = vecs_ger.shape(1)
@@ -3191,12 +3216,10 @@ class LinearSolver:
                 'LinearSolver._e2n_half_size: '
                 'inconsistent shape of trial vectors')
 
-            # NOTE: the build is written for arrays of real numbers on every
-            # path. Every solver which reaches here stores its trial vectors so
-            # (the damped response stores a complex vector as its real and
-            # imaginary parts). An array of complex numbers would lose its
-            # imaginary part in the four-center build without an error, so it
-            # is refused here.
+            # The build works on real arrays on every path; the damped
+            # response stores a complex vector as its real and imaginary parts.
+            # A complex array would lose its imaginary part in the four-center
+            # build without an error.
             assert_msg_critical(
                 not np.iscomplexobj(vecs_ger.data) and
                 not np.iscomplexobj(vecs_ung.data),
@@ -3242,9 +3265,9 @@ class LinearSolver:
 
         n_total = n_general + n_extra_ger + n_extra_ung
 
-        # NOTE: the exchange-correlation integration holds this once for
-        # each build, whatever the number of its densities; both kinds of
-        # build take it off the room.
+        # The memory the exchange-correlation integration holds once per
+        # build, whatever the number of densities; both batch sizes below
+        # subtract it.
         call_memory = None
 
         if self.rank == mpi_master():
@@ -3252,8 +3275,8 @@ class LinearSolver:
                                                True)
 
         if self._uses_ri_jk() or self._uses_ri_coulomb():
-            # NOTE: as in _e2n_half_size_single_comm, for both spins: n_ao by
-            # nocc_a and n_ao by nocc_b for each RI-JK right factor, which bound
+            # As in _e2n_half_size_single_comm, for both spins: each RI-JK
+            # right factor is n_ao by nocc_a and n_ao by nocc_b, which bound
             # the core excitation case.
             density_memory = None
 
@@ -3320,11 +3343,10 @@ class LinearSolver:
                 dks_b = None
                 kns_b = None
 
-            # NOTE: the factors of each spin, gathered beside its densities. The
-            # left factor of a spin is the occupied orbitals of that spin the
-            # trial vectors excite from (the core ones for core excitation), so
-            # the two spins carry a set each rather than sharing one. Formed
-            # only where the resolution of the identity will use them.
+            # The factors of each spin's densities for RI-JK, None otherwise.
+            # The left factor of a spin is the occupied orbitals of that spin
+            # the trial vectors excite from (the core ones for core
+            # excitation), so each spin has its own set.
             ri_jk_factors = None
 
             if self.rank == mpi_master() and self._uses_ri_jk():
@@ -3424,14 +3446,10 @@ class LinearSolver:
                         dak = np.linalg.multi_dot([mo_a, dak, mo_a.T])
                         dbk = np.linalg.multi_dot([mo_b, dbk, mo_b.T])
 
-                    # NOTE: the same densities as the factors they are made of,
-                    # spin by spin. The commutator leaves the occupied orbitals
-                    # of that spin which the trial vectors excite from on the
-                    # left of the excitation part and on the right of the
-                    # de-excitation part, exactly as in the restricted case, so
-                    # each density is C(occupied) times the first factor
-                    # transposed plus the second factor times C(occupied)
-                    # transposed.
+                    # The same densities as factors, spin by spin, as in
+                    # _e2n_half_size_single_comm: each density is
+                    # C(occ) R1^T + R2 C(occ)^T with the occupied orbitals of
+                    # that spin the trial vectors excite from.
                     if ri_jk_factors is not None:
                         for (factors, mo_vir_exc, n_occ_exc,
                              n_vir_exc), vec_spin in zip(ri_jk_spins,
@@ -3459,7 +3477,7 @@ class LinearSolver:
             if profiler is not None:
                 # only increment FockCount on master rank
                 if self.rank == mpi_master():
-                    # Note: Jab/Ka/Kb -> 3 Fock builds for openshell
+                    # Jab, Ka and Kb: three Fock builds per open-shell density
                     profiler.add_timing_info('_FockCount_', len(dks_a) * 3)
 
             prep_t0 = tm.time()
@@ -3585,7 +3603,7 @@ class LinearSolver:
                         gmo_vec_halfsize_b = self.lrmat2vec(
                             gmo_b, nocc_b, norb)[:half_size_b]
 
-                    # Note: fak_mo_vec uses full MO coefficients matrix since
+                    # fak_mo_vec uses the full MO coefficient matrix since
                     # it is only for fock_ger/fock_ung in nonlinear response
                     if self.nonlinear:
                         fak_mo_vec = np.linalg.multi_dot(
@@ -3631,10 +3649,6 @@ class LinearSolver:
 
             if self.nonlinear:
                 # TODO: unrestricted for nonlinear
-                # dist_fock_ger = DistributedArray(fock_ger, self.comm)
-                # dist_fock_ung = DistributedArray(fock_ung, self.comm)
-                # TODO: avoid incremental append
-                # self._append_fock_matrices(dist_fock_ger, dist_fock_ung)
                 pass
 
             if profiler is not None:
@@ -3642,7 +3656,7 @@ class LinearSolver:
 
         prep_t0 = tm.time()
 
-        # Note: append sigma and trial vectors only once
+        # append sigma and trial vectors only once
 
         vecs_e2_ger = DistributedArray(vecs_e2_ger_data,
                                        self.comm,
@@ -3684,8 +3698,8 @@ class LinearSolver:
         t0 = tm.time()
 
         if self.rank == mpi_master():
-            # NOTE: no ostream, as the arrays are added below and the line
-            # about the file is printed after them.
+            # No ostream: the arrays are added below, and the line about the
+            # file is printed after them.
             success = write_rsp_hdf5(self.checkpoint_file, [], [], molecule,
                                      basis, dft_dict, pe_dict, None)
         else:
@@ -3752,7 +3766,7 @@ class LinearSolver:
         """
         Checks if a graceful exit is needed.
 
-        :param: next_iter_in_hours:
+        :param next_iter_in_hours:
             The predicted time for the next iteration in hours.
 
         :return:
@@ -3856,7 +3870,7 @@ class LinearSolver:
             cur_str += f'{self.pressure} '
             cur_str += self.pressure_units
             self.ostream.print_header(cur_str.ljust(str_width))
-            cur_str = 'vDW Cavity Switching Function   : '
+            cur_str = 'vdW Cavity Switching Function   : '
             cur_str += self.gostshyp_discretization.upper()
             self.ostream.print_header(cur_str.ljust(str_width))
             cur_str = 'vdW Sphere Scaling Factor       : '
@@ -3873,6 +3887,15 @@ class LinearSolver:
         self.ostream.flush()
 
     def _print_iteration(self, relative_residual_norm, xvs):
+        """
+        Prints information of the current iteration. Implemented by the
+        derived solvers.
+
+        :param relative_residual_norm:
+            The relative residual norms.
+        :param xvs:
+            The solver-specific values printed with the residual norms.
+        """
 
         return
 
@@ -3927,15 +3950,15 @@ class LinearSolver:
         """
 
         assert_msg_critical(grad.ndim == 1,
-                            'LinearSolver.decomp_grad: Expecting a 1D array')
+                            'LinearSolver._decomp_grad: Expecting a 1D array')
 
         assert_msg_critical(
             grad.shape[0] % 2 == 0,
-            'LinearSolver.decomp_grad: size of array should be even')
+            'LinearSolver._decomp_grad: size of array should be even')
 
         half_size = grad.shape[0] // 2
 
-        # Note: grad may be complex
+        # grad may be complex
         grad_T = np.zeros_like(grad)
         grad_T[:half_size] = grad[half_size:]
         grad_T[half_size:] = grad[:half_size]
@@ -3946,10 +3969,37 @@ class LinearSolver:
         return ger.T, ung.T
 
     def _get_precond(self, orb_ene, nocc, norb, w):
+        """
+        Constructs the preconditioner. Implemented by the derived solvers.
+
+        :param orb_ene:
+            The orbital energies.
+        :param nocc:
+            The number of occupied orbitals.
+        :param norb:
+            The number of orbitals.
+        :param w:
+            The frequency.
+
+        :return:
+            The preconditioner.
+        """
 
         return None
 
     def _preconditioning(self, precond, v_in):
+        """
+        Applies the preconditioner to a vector. Implemented by the derived
+        solvers.
+
+        :param precond:
+            The preconditioner.
+        :param v_in:
+            The input vector.
+
+        :return:
+            The preconditioned vector.
+        """
 
         return None
 
@@ -4109,6 +4159,8 @@ class LinearSolver:
             The AO basis set.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
+        :param spin:
+            The spin of the orbitals ('alpha' or 'beta').
 
         :return:
             The property gradients.
@@ -4259,6 +4311,8 @@ class LinearSolver:
             The AO basis set.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
+        :param spin:
+            The spin of the orbitals ('alpha' or 'beta').
 
         :return:
             The complex property gradients.
@@ -4365,12 +4419,19 @@ class LinearSolver:
                           num_valence_orbitals=None,
                           num_vir_orbitals=None):
         """
-        Commutes matrix A and MO density
+        Commutes matrix A and MO density.
 
         :param A:
             Matrix A.
         :param nocc:
             Number of occupied orbitals.
+        :param num_core_orbitals:
+            The number of core orbitals (core excitation or restricted
+            subspace).
+        :param num_valence_orbitals:
+            The number of valence orbitals (restricted subspace).
+        :param num_vir_orbitals:
+            The number of virtual orbitals (restricted subspace).
 
         :return:
             A D_mo - D_mo A
@@ -4407,7 +4468,7 @@ class LinearSolver:
     @staticmethod
     def commut(A, B):
         """
-        Commutes two matricies A and B
+        Commutes two matrices A and B.
 
         :param A:
             Matrix A.
@@ -4436,6 +4497,13 @@ class LinearSolver:
             Number of occupied orbitals.
         :param norb:
             Number of orbitals.
+        :param num_core_orbitals:
+            The number of core orbitals (core excitation or restricted
+            subspace).
+        :param num_valence_orbitals:
+            The number of valence orbitals (restricted subspace).
+        :param num_vir_orbitals:
+            The number of virtual orbitals (restricted subspace).
 
         :return:
             The matrices.
@@ -4494,6 +4562,13 @@ class LinearSolver:
             Number of occupied orbitals.
         :param norb:
             Number of orbitals.
+        :param num_core_orbitals:
+            The number of core orbitals (core excitation or restricted
+            subspace).
+        :param num_valence_orbitals:
+            The number of valence orbitals (restricted subspace).
+        :param num_vir_orbitals:
+            The number of virtual orbitals (restricted subspace).
 
         :return:
             The vectors.
@@ -4608,7 +4683,7 @@ class LinearSolver:
     @staticmethod
     def orthogonalize_gram_schmidt(tvecs):
         """
-        Applies modified Gram Schmidt orthogonalization to trial vectors.
+        Applies modified Gram-Schmidt orthogonalization to trial vectors.
 
         :param tvecs:
             The trial vectors.
@@ -4634,7 +4709,7 @@ class LinearSolver:
 
     def _orthogonalize_gram_schmidt_half_size(self, tvecs):
         """
-        Applies modified Gram Schmidt orthogonalization to trial vectors.
+        Applies modified Gram-Schmidt orthogonalization to trial vectors.
 
         :param tvecs:
             The trial vectors.
@@ -4666,7 +4741,7 @@ class LinearSolver:
     @staticmethod
     def _orthogonalize_gram_schmidt_full_size(tvecs):
         """
-        Applies modified Gram Schmidt orthogonalization to full-size trial
+        Applies modified Gram-Schmidt orthogonalization to full-size trial
         vectors.
 
         :param tvecs:
@@ -4700,7 +4775,7 @@ class LinearSolver:
         :param vecs:
             The vectors.
 
-        :param Retruns:
+        :return:
             The normalized vectors.
         """
 
@@ -4721,7 +4796,7 @@ class LinearSolver:
         :param vecs:
             The half-sized vectors.
 
-        :param Retruns:
+        :return:
             The normalized vectors.
         """
 
@@ -4767,6 +4842,13 @@ class LinearSolver:
             Number of occupied orbitals.
         :param norb:
             Number of orbitals.
+        :param num_core_orbitals:
+            The number of core orbitals (core excitation or restricted
+            subspace).
+        :param num_valence_orbitals:
+            The number of valence orbitals (restricted subspace).
+        :param num_vir_orbitals:
+            The number of virtual orbitals (restricted subspace).
 
         :return:
             The upper half of E0 and S0 diagonal elements as numpy arrays.
@@ -4913,11 +4995,13 @@ class LinearSolver:
         :param root:
             The index of the root (0-based).
         :param nto_mo:
-            The NTO coefficients (2D array).
+            The NTOs as a MolecularOrbitals object.
         :param nto_pairs:
             The number of NTO pairs.
         :param nto_thresh:
             The threshold for writing NTO to cube file.
+        :param nto_spin:
+            The spin of the NTOs ('alpha' or 'beta'), '' for restricted.
 
         :return:
             Values of lambda and names of cube files.
@@ -5129,7 +5213,7 @@ class LinearSolver:
 
     def get_excitation_details(self, eigvec, nocc, nvir, coef_thresh=0.2):
         """
-        Get excitation details.
+        Gets excitation details.
 
         :param eigvec:
             The eigenvectors.
@@ -5201,14 +5285,14 @@ class LinearSolver:
                                             nvir,
                                             coef_thresh=0.2):
         """
-        Get excitation details.
+        Gets excitation details for an unrestricted reference.
 
         :param eigvec:
-            The eigenvectors.
+            The alpha and beta parts of the eigenvector.
         :param nocc:
-            The number of occupied molecular orbitals.
+            The numbers of alpha and beta occupied molecular orbitals.
         :param nvir:
-            The number of virtual molecular orbitals.
+            The numbers of alpha and beta virtual molecular orbitals.
         :param coef_thresh:
             The threshold for including transitions.
 
@@ -5229,11 +5313,13 @@ class LinearSolver:
 
         assert_msg_critical(
             eigvec_a.size == n_ov_a or eigvec_a.size == n_ov_a * 2,
-            'LinearSolver.get_excitation_details: Inconsistent size')
+            'LinearSolver.get_excitation_details_unrestricted: ' +
+            'Inconsistent size')
 
         assert_msg_critical(
             eigvec_b.size == n_ov_b or eigvec_b.size == n_ov_b * 2,
-            'LinearSolver.get_excitation_details: Inconsistent size')
+            'LinearSolver.get_excitation_details_unrestricted: ' +
+            'Inconsistent size')
 
         excitations = []
         de_excitations = []
@@ -5413,6 +5499,9 @@ class LinearSolver:
     def is_imag(op):
         """
         Checks if an operator is imaginary.
+
+        :param op:
+            The operator.
 
         :return:
             True if operator is imaginary, False otherwise
