@@ -198,15 +198,15 @@ class QuadraticResponseDriver(NonlinearSolver):
         # sanity check
         assert_msg_critical(
             self.is_valid_component(self.a_component, self.a_operator),
-            'QuadraticResponseDriver: Undefined or invalid a_component')
+            f'{type(self).__name__}: Undefined or invalid a_component')
 
         assert_msg_critical(
             self.is_valid_component(self.b_component, self.b_operator),
-            'QuadraticResponseDriver: Undefined or invalid b_component')
+            f'{type(self).__name__}: Undefined or invalid b_component')
 
         assert_msg_critical(
             self.is_valid_component(self.c_component, self.c_operator),
-            'QuadraticResponseDriver: Undefined or invalid c_component')
+            f'{type(self).__name__}: Undefined or invalid c_component')
 
         if self.norm_thresh is None:
             self.norm_thresh = self.conv_thresh * 1.0e-6
