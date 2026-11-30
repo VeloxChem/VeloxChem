@@ -179,7 +179,7 @@ class NonlinearSolver:
         self.eri_thresh = 1.0e-15
         self.batch_size = None
 
-        # RI-J
+        # RI
         self.ri = True
         # ri_coulomb and ri_jk are not input keywords;
         # dft_and_ri_sanity_check sets them from ri and the functional, in
@@ -609,7 +609,7 @@ class NonlinearSolver:
                        dft_dict,
                        first_order_dens,
                        second_order_dens,
-                       third_oder_dens,
+                       third_order_dens,
                        mode,
                        profiler=None,
                        dens_factors=None):
@@ -634,7 +634,7 @@ class NonlinearSolver:
             The first-order densities
         :param second_order_dens:
             The second-order densities
-        :param third_oder_dens:
+        :param third_order_dens:
             The third-order densities
         :param mode:
             The mode for densities in quadratic/cubic response
@@ -651,7 +651,7 @@ class NonlinearSolver:
 
         f_total = self._comp_two_el_int(mo, molecule, ao_basis, eri_dict,
                                         dft_dict, first_order_dens,
-                                        second_order_dens, third_oder_dens,
+                                        second_order_dens, third_order_dens,
                                         mode, profiler, dens_factors)
         nrows = f_total.data.shape[0]
         half_ncols = f_total.data.shape[1] // 2
@@ -1061,7 +1061,7 @@ class NonlinearSolver:
 
         else:
             assert_msg_critical(
-                False, 'NonlinearSolver: Cannot get sizes for mode ' +
+                False, f'{type(self).__name__}: Cannot get sizes for mode ' +
                 mode.lower())
 
         return size_1, size_2, size_3
@@ -1129,7 +1129,8 @@ class NonlinearSolver:
             'shg', 'shg_red', 'tpa_quad', '3pa', '3pa_ii', 'thg', 'thg_ii', 'thgred', 'thgred_ii'
         ]
         assert_msg_critical(mode_is_valid,
-                            'NonlinearSolver: Invalid mode ' + mode.lower())
+                            f'{type(self).__name__}: Invalid mode ' +
+                            mode.lower())
 
         mode_is_cubic = mode.lower() in _CUBIC_MODES
         mode_is_quadratic = mode.lower() in [
@@ -1247,7 +1248,7 @@ class NonlinearSolver:
                                  (num_2 % size_2 == 0) and
                                  (num_1 // size_1 == num_2 // size_2))
 
-                errmsg = 'NonlinearSolver: '
+                errmsg = f'{type(self).__name__}: '
                 errmsg += f'inconsistent number of density matrices (mode={mode})'
                 assert_msg_critical(condition, errmsg)
 
@@ -1565,7 +1566,8 @@ class NonlinearSolver:
                 if self.ri_coulomb:
                     assert_msg_critical(
                         fock_type == 'j',
-                        'NonlinearSolver: RI is only applicable to pure DFT functional'
+                        f'{type(self).__name__}: RI is only applicable to pure ' +
+                        'DFT functional'
                     )
 
                 den_mat = make_matrix(ao_basis, mat_t.general)
@@ -1768,9 +1770,12 @@ class NonlinearSolver:
         self.ostream.print_header(cur_str.ljust(width))
         cur_str = 'Max. Number of Iterations       : {:d}'.format(self.max_iter)
         self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Damping Parameter               : {:.6e}'.format(
-            self.damping)
-        self.ostream.print_header(cur_str.ljust(width))
+        # damping is set by the derived classes which have it.
+        damping = getattr(self, 'damping', None)
+        if damping is not None:
+            cur_str = 'Damping Parameter               : {:.6e}'.format(
+                damping)
+            self.ostream.print_header(cur_str.ljust(width))
 
         if self._dft:
             cur_str = 'Exchange-Correlation Functional : '
