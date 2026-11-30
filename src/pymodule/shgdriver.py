@@ -469,8 +469,8 @@ class ShgDriver(NonlinearSolver):
         dft_dict = self._init_dft(molecule, scf_results)
 
         # computing all compounded first-order densities
-        first_order_dens, second_order_dens = self.get_densities(
-            freqpairs, Nx, mo, nocc, norb)
+        (first_order_dens, second_order_dens,
+         ri_jk_factors) = self.get_densities(freqpairs, Nx, mo, nocc, norb)
 
         profiler.check_memory_usage('Densities')
 
@@ -485,7 +485,7 @@ class ShgDriver(NonlinearSolver):
         fock_dict = self.get_fock_dict(freqpairs, first_order_dens,
                                        second_order_dens, F0, mo, molecule,
                                        ao_basis, eri_dict, dft_dict,
-                                       fock_profiler)
+                                       ri_jk_factors, fock_profiler)
 
         fock_profiler.end(self.ostream)
 
@@ -588,22 +588,23 @@ class ShgDriver(NonlinearSolver):
 
         :return:
             The first-order one-time and two-time transformed compounded
-            densities as distributed arrays. The RI-JK factors of the
-            two-time ones are kept in _ri_jk_factors for get_fock_dict.
+            densities as distributed arrays, and the RI-JK factors of the
+            two-time ones (None where they are not used, or away from the
+            master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # The factors of the sigma and lambda densities, collected beside them
-        # and carried on the driver. These densities are block diagonal in the
+        # The factors of the sigma and lambda densities, collected beside them.
+        # These densities are block diagonal in the
         # orbitals, each a sum of commutators of a first-order response matrix
         # with a first-order density, which is the four-factor shape of
         # rijkresponse (left_a, rights_a, left_b, rights_b).
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for (wb, wc) in freqpairs:
 
@@ -646,7 +647,7 @@ class ShgDriver(NonlinearSolver):
                 # real parts alone for the reduced way and the real and the
                 # imaginary part of each for the full one; the factors follow
                 # the same choice of shg_type, in the same order.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     mo_occ = mo[:, :nocc]
                     mo_vir = mo[:, nocc:]
                     parts = ((np.real,) if self.shg_type == 'reduced'
@@ -654,9 +655,9 @@ class ShgDriver(NonlinearSolver):
                     for dmat in (D_sig_x, D_sig_y, D_sig_z, D_lam_xy, D_lam_xz,
                                  D_lam_yz):
                         for part in parts:
-                            self._ri_jk_factors[1].append(
+                            ri_jk_factors[1].append(
                                 np.matmul(mo_occ, part(dmat[:nocc, :nocc]).T))
-                            self._ri_jk_factors[3].append(
+                            ri_jk_factors[3].append(
                                 np.matmul(mo_vir, part(dmat[nocc:, nocc:]).T))
 
                 # density transformation from MO to AO basis
@@ -729,7 +730,7 @@ class ShgDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_fock_dict(self,
                       wi,
@@ -741,6 +742,7 @@ class ShgDriver(NonlinearSolver):
                       ao_basis,
                       eri_dict,
                       dft_dict=None,
+                      ri_jk_factors=None,
                       profiler=None):
         """
         Computes the compounded Fock matrices used for the
@@ -764,6 +766,8 @@ class ShgDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
         :param profiler:
             The profiler.
 
@@ -820,13 +824,13 @@ class ShgDriver(NonlinearSolver):
                                                  first_order_dens,
                                                  second_order_dens, None,
                                                  'shg_red', profiler,
-                                                 self._ri_jk_factors)
+                                                 ri_jk_factors)
             elif self.shg_type == 'full':
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real_and_imag', eri_dict,
                                                  dft_dict, first_order_dens,
                                                  second_order_dens, None, 'shg',
-                                                 profiler, self._ri_jk_factors)
+                                                 profiler, ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
