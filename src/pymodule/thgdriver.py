@@ -30,15 +30,18 @@
 #  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from mpi4py import MPI
 from pathlib import Path
 import numpy as np
 import time
+import sys
 
 from .oneeints import compute_electric_dipole_integrals
 from .riresponse import lend_ri
 from .rijkresponse import ri_jk_general_factors
 from .veloxchemlib import mpi_master, hartree_in_ev, hartree_in_wavenumber
 from .profiler import Profiler
+from .outputstream import OutputStream
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -73,11 +76,20 @@ class ThgDriver(NonlinearSolver):
         - max_iter: The maximum number of solver iterations.
     """
 
-    def __init__(self, comm, ostream):
+    def __init__(self, comm=None, ostream=None):
         """
         Initializes the isotropic cubic response driver for third-harmonic
         generation (THG)
         """
+
+        if comm is None:
+            comm = MPI.COMM_WORLD
+
+        if ostream is None:
+            if comm.Get_rank() == mpi_master():
+                ostream = OutputStream(sys.stdout)
+            else:
+                ostream = OutputStream(None)
 
         super().__init__(comm, ostream)
 
@@ -259,7 +271,7 @@ class ThgDriver(NonlinearSolver):
         if self.checkpoint_file is not None:
             fpath = Path(self.checkpoint_file)
             fpath = fpath.with_name(fpath.stem)
-            Nb_drv.checkpoint_file = str(fpath) + '_tpa_1.h5'
+            Nb_drv.checkpoint_file = str(fpath) + '_thg_1.h5'
 
         with lend_ri(self, Nb_drv):
             Nb_results = Nb_drv.compute(molecule, ao_basis, scf_tensors, v_grad)
@@ -293,7 +305,7 @@ class ThgDriver(NonlinearSolver):
         # A[3] and A[2] which formally are not part of the third-order gradient
         # but which are used for the cubic response function
 
-        tpa_dict = self.compute_thg_components(Focks, self.frequencies, X,
+        thg_dict = self.compute_thg_components(Focks, self.frequencies, X,
                                                d_a_mo, Nx, self.comp,
                                                scf_tensors, molecule, ao_basis,
                                                profiler, eri_dict, dft_dict)
@@ -312,7 +324,7 @@ class ThgDriver(NonlinearSolver):
 
         self._release_freed_memory()
 
-        return tpa_dict
+        return thg_dict
 
     def compute_thg_components(self, Focks, w, X, d_a_mo, Nx, track,
                                scf_tensors, molecule, ao_basis, profiler,
@@ -2612,56 +2624,6 @@ class ThgDriver(NonlinearSolver):
             'a2': -(1. / 15) * nx_a2_nyz,
         }
 
-    def _print_results2(self, rsp_results):
-        """
-        Prints the THG summary and detailed contributions for debugging.
-
-        :param rsp_results:
-            The results dictionary that compute returns.
-        """
-
-        self._print_results(rsp_results)
-
-        components = (
-            ('t4_dict', 'T[4]'),
-            ('t3_dict', 'T[3]'),
-            ('NaX3NyNz', 'NaX[3]NyNz'),
-            ('NaA3NxNy', 'NaA[3]NxNy'),
-            ('NaX2Nyz', 'NaX[2]Nyz'),
-            ('NxA2Nyz', 'NxA[2]Nyz'),
-        )
-        available = [(label, rsp_results[key]) for key, label in components
-                     if rsp_results.get(key) is not None]
-        if not available:
-            return
-
-        width = 82
-        title = 'THG Response Contributions (a.u.)'
-        self.ostream.print_header(title)
-        self.ostream.print_header('=' * (len(title) + 2))
-        self.ostream.print_blank()
-
-        header = '{:>15s} {:<20s}{:>22s}{:>22s}'.format(
-            'Photon Energy', 'Contribution', 'Re(value)', 'Im(value)')
-        self.ostream.print_header(header.ljust(width))
-        self.ostream.print_header('-' * width)
-
-        for w in rsp_results['frequencies']:
-            energy = '{:.5f} eV'.format(w * hartree_in_ev())
-            for index, (label, tensor) in enumerate(available):
-                energy_label = energy if index == 0 else ''
-                value = tensor.get((w, w, w))
-                if value is None:
-                    line = '{:>15s} {:<20s}{:>22s}{:>22s}'.format(
-                        energy_label, label, 'N/A', 'N/A')
-                else:
-                    line = '{:>15s} {:<20s}{:>22.10e}{:>22.10e}'.format(
-                        energy_label, label, value.real, value.imag)
-                self.ostream.print_header(line.ljust(width))
-            self.ostream.print_blank()
-
-        self.ostream.flush()
-
     def _print_results(self, rsp_results):
         """
         Prints the complex isotropic THG response in a TPA-style summary.
@@ -2752,21 +2714,3 @@ class ThgDriver(NonlinearSolver):
         """
 
         return self.commut(kA, self.commut(kB, F0) + 3 * Fb)
-
-    def _print_component(self, label, freq, value, width):
-        """
-        Prints thg component.
-
-        :param label:
-            The label
-        :param freq:
-            The frequency
-        :param value:
-            The complex value
-        :param width:
-            The width for the output
-        """
-
-        w_str = '{:<9s} {:12.4f} {:20.8f} {:20.8f}j'.format(
-            label, freq, value.real, value.imag)
-        self.ostream.print_header(w_str.ljust(width))

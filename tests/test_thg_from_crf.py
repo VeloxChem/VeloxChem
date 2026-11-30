@@ -108,7 +108,7 @@ class TestthgFromCrf:
             'damping': damping,
         }
 
-        thg = ThgDriver(MPI.COMM_WORLD,OutputStream())
+        thg = ThgDriver(MPI.COMM_WORLD, OutputStream())
         thg.ostream.mute()
         thg.update_settings(rsp_settings, method_settings)
         thg_results = thg.compute(molecule, basis, scf_results)
