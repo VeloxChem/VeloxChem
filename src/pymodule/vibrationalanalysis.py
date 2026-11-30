@@ -657,6 +657,9 @@ class VibrationalAnalysis:
             conv_factor = (electron_mass_in_amu() * avogadro_constant() *
                            alpha**2 * bohr_in_km * np.pi / 3.0)
         elif prop == 'raman':
+            # See J. Neugebauer et al., J. Comput. Chem. 23, 895-910,
+            # https://doi.org/10.1002/jcc.10089, brief discussion on p. 900, eq. 43:
+            #
             # To get the conversion factor in A^4/amu, we use the
             # polarizability volume calculated as alpha/(4 pi epsilon_0)
             # where alpha is the electronic polarizability and
