@@ -60,7 +60,7 @@ from .checkpoint import (check_distributed_focks, read_distributed_focks,
 
 class CubicResponseDriver(NonlinearSolver):
     """
-    Implements a general cubic response driver
+    Implements a general cubic response driver.
 
     :param comm:
         The MPI communicator.
@@ -73,6 +73,17 @@ class CubicResponseDriver(NonlinearSolver):
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
+        - b_frequencies: The frequencies of the B operator.
+        - c_frequencies: The frequencies of the C operator.
+        - d_frequencies: The frequencies of the D operator.
+        - a_operator: The A operator.
+        - b_operator: The B operator.
+        - c_operator: The C operator.
+        - d_operator: The D operator.
+        - a_component: Cartesian component of the A operator.
+        - b_component: Cartesian component of the B operator.
+        - c_component: Cartesian component of the C operator.
+        - d_component: Cartesian component of the D operator.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -126,7 +137,7 @@ class CubicResponseDriver(NonlinearSolver):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings
+        Updates response and method settings.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -155,13 +166,15 @@ class CubicResponseDriver(NonlinearSolver):
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary of the cubic response functions and their T[4], E[3],
+            X[3], X[2], A[3] and A[2] terms, keyed by (label, wb, wc, wd), on
+            the master rank.
         """
 
         operator_mapping = {
@@ -300,34 +313,32 @@ class CubicResponseDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._a_op_key in ['electric_dipole', 'electric_quadrupole']:
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._b_op_key in ['electric_dipole', 'electric_quadrupole']:
                     b_grad[ind] *= -1.0
 
             c_grad = list(c_grad)
             for ind in range(len(c_grad)):
                 c_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._c_op_key in ['electric_dipole', 'electric_quadrupole']:
                     c_grad[ind] *= -1.0
 
             d_grad = list(d_grad)
             for ind in range(len(d_grad)):
                 d_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._d_op_key in ['electric_dipole', 'electric_quadrupole']:
                     d_grad[ind] *= -1.0
 
-        # Storing the dipole integral matrices used for the X[3],X[2],A[3] and
-        # A[2] contractions in MO basis
-        # note: use plain addition instead of sum
+        # The A frequencies, wb + wc + wd (plain addition instead of sum)
         wa = [
             x[0] + x[1] + x[2] for x in zip(
                 self.b_frequencies,
@@ -366,14 +377,16 @@ class CubicResponseDriver(NonlinearSolver):
             ABCD.update(C)
             ABCD.update(D)
 
+            # The property integral matrices in MO basis, used for the X[3],
+            # X[2], A[3] and A[2] contractions
             X = {
-                # Note: nonliear response uses r for dipole operator
+                # Nonlinear response uses r as the dipole operator
                 'electric_dipole': {
                     'x': 2 * self.ao2mo(mo, dipole_mats[0]) * (-1.0),
                     'y': 2 * self.ao2mo(mo, dipole_mats[1]) * (-1.0),
                     'z': 2 * self.ao2mo(mo, dipole_mats[2]) * (-1.0),
                 },
-                # Note: nonliear response uses rr^T for quadrupole operator
+                # Nonlinear response uses rr^T as the quadrupole operator
                 'electric_quadrupole': {
                     'xx': 2 * self.ao2mo(mo, quadrupole_mats[0]) * (-1.0),
                     'xy': 2 * self.ao2mo(mo, quadrupole_mats[1]) * (-1.0),
@@ -402,16 +415,18 @@ class CubicResponseDriver(NonlinearSolver):
             X = None
             self.comp = None
 
-        # NOTE: the B vectors are formed before the solvers this driver drives
-        # are made and lent to each of them (riresponse.lend_ri), rather than
-        # formed by each. The integral setup in compute_cubic_components
-        # uses them again. Not gated on _uses_ri_jk(), for the reason given
-        # in _init_eri.
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
 
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_cubic_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
         if self.ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, ao_basis)
 
@@ -458,8 +473,8 @@ class CubicResponseDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
@@ -469,27 +484,34 @@ class CubicResponseDriver(NonlinearSolver):
     def compute_cubic_components(self, Focks, freqtriples, X, d_a_mo, Nx, track,
                                  scf_results, molecule, ao_basis, profiler):
         """
-        Computes all the relevent terms to compute a general cubic response function
+        Computes all the relevant terms to compute a general cubic response
+        function.
 
-        :param w:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            complex response solver.
+        :param freqtriples:
+            A list of all the frequency triples
         :param X:
-            A dictonary of matricies containing all the dipole integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
         :param Nx:
-            A dictonary containing all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
+        :param track:
+            The tensor components (self.comp); not used.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
 
         :return:
-
+            A dictionary of the cubic response functions and their terms, on
+            the master rank.
         """
 
         if self.rank == mpi_master():
@@ -523,7 +545,7 @@ class CubicResponseDriver(NonlinearSolver):
             'memory_tracing': self.memory_tracing,
         })
 
-        #  computing the compounded first-order Fock matrices
+        # computing the compounded first-order Fock matrices
         fock_dict = self.get_fock_dict(freqtriples, density_list1,
                                        density_list2, density_list3, F0, mo,
                                        molecule, ao_basis, eri_dict, dft_dict,
@@ -816,23 +838,28 @@ class CubicResponseDriver(NonlinearSolver):
         Contracts E[3] for CRF
 
         :param wi:
-            A list of freqs
+            A list of the frequency triples
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param Nxy:
             A dict of the two index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices from get_fock_dict_II
+        :param fo3:
+            A dictionary of transformed Fock matrices of the two index
+            response vectors, from the second complex response solver
+            (get_nxy)
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for CRF
+            A dictionary of the E[3] contractions, keyed by
+            ('E3', (wb, wc, wd)), on the master rank
         """
 
         e3vec = {}
@@ -904,34 +931,36 @@ class CubicResponseDriver(NonlinearSolver):
 
     def get_densities(self, freqtriples, Nx, mo, nocc, norb):
         """
-        Computes the  densities needed for the Fock matrices.
+        Computes the densities needed for the first nonlinear Fock matrices.
 
         :param freqtriples:
             A list of the frequency triples
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param mo:
             A matrix containing the MO coefficients
         :param nocc:
             Number of occupied orbitals
-        :param nocc:
+        :param norb:
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-, two- and three-time transformed compounded densities as
+            distributed arrays. The RI-JK factors of the two- and three-time
+            ones are kept in _ri_jk_factors for get_fock_dict.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
         distributed_density_3 = None
 
-        # NOTE: the factors of the two orders which reach the Fock build, kept
+        # The factors of the two orders which reach the Fock build, kept
         # apart as lists of the occupied and the virtual right factor.
         self._ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            # NOTE: the shared halves are kept with the right factors rather than
+            # The shared halves are kept with the right factors rather than
             # formed again where they are used, so the two cannot be built from
             # different orbitals.
             self._ri_jk_factors = {
@@ -943,7 +972,7 @@ class CubicResponseDriver(NonlinearSolver):
 
         for (wb, wc, wd) in freqtriples:
 
-            # convert response matrix to ao basis #
+            # the full first-order response vectors
 
             Nb = ComplexResponseSolver.get_full_solution_vector(Nx[('B', wb)])
             Nc = ComplexResponseSolver.get_full_solution_vector(Nx[('C', wc)])
@@ -955,13 +984,13 @@ class CubicResponseDriver(NonlinearSolver):
                 kc = self.complex_lrvec2mat(Nc, nocc, norb)
                 kd = self.complex_lrvec2mat(Nd, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Db = self.commut_mo_density(kb, nocc)
                 Dc = self.commut_mo_density(kc, nocc)
                 Dd = self.commut_mo_density(kd, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 Dbc = self.commut(kb, Dc)
                 Dcb = self.commut(kc, Db)
@@ -972,7 +1001,7 @@ class CubicResponseDriver(NonlinearSolver):
                 Ddc = self.commut(kd, Dc)
                 Dcd = self.commut(kc, Dd)
 
-                # create the first order three indexed densities #
+                # create the first-order three-indexed densities
 
                 Dbcd = self.commut(kb, Dcd)
                 Dbdc = self.commut(kb, Ddc)
@@ -983,7 +1012,7 @@ class CubicResponseDriver(NonlinearSolver):
                 Ddbc = self.commut(kd, Dbc)
                 Ddcb = self.commut(kd, Dcb)
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals. The two orders are collected apart because the
                 # array of each is cut with a stride of its own where there is a
                 # functional, and laid end to end where there is not, which is the
@@ -1070,12 +1099,12 @@ class CubicResponseDriver(NonlinearSolver):
 
     def get_densities_II(self, freqtriples, Nx, Nxy, mo, nocc, norb):
         """
-        Computes the  densities needed for the Fock matrices.
+        Computes the densities needed for the second nonlinear Fock matrices.
 
         :param freqtriples:
             A list of the frequency triples
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param Nxy:
             A dict of the two index response vectors in distributed form
@@ -1087,13 +1116,15 @@ class CubicResponseDriver(NonlinearSolver):
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-time and the two-time transformed compounded densities as
+            distributed arrays. The RI-JK factors of the two-time ones are
+            kept in _ri_jk_factors for get_fock_dict_II.
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities of the second pass. They are one per
+        # The factors of the densities of the second pass. They are one per
         # frequency triple, real and imaginary, and go through the Fock build as
         # two-time perturbed densities do.
         self._ri_jk_factors = None
@@ -1121,19 +1152,19 @@ class CubicResponseDriver(NonlinearSolver):
                 kbd = self.complex_lrvec2mat(Nbd, nocc, norb)
                 kcd = self.complex_lrvec2mat(Ncd, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Db = self.commut_mo_density(kb, nocc)
                 Dc = self.commut_mo_density(kc, nocc)
                 Dd = self.commut_mo_density(kd, nocc)
 
-                # create the second-order two indexed densities #
+                # create the second-order two-indexed densities
 
                 Dbc = self.commut_mo_density(kbc, nocc)
                 Dbd = self.commut_mo_density(kbd, nocc)
                 Dcd = self.commut_mo_density(kcd, nocc)
 
-                # create the second-order three indexed densities #
+                # create the second-order three-indexed densities
 
                 Db_cd = self.commut(kb, Dcd)
                 Dcd_b = self.commut(kcd, Db)
@@ -1144,7 +1175,7 @@ class CubicResponseDriver(NonlinearSolver):
                 Dd_bc = self.commut(kd, Dbc)
                 Dbc_d = self.commut(kbc, Dd)
 
-                # NOTE: the factors, before the transformation to the atomic
+                # The factors, before the transformation to the atomic
                 # orbitals. The real and the imaginary part of the one density go
                 # to the Fock build in that order, and the factors follow it.
                 if self._ri_jk_factors is not None:
@@ -1216,12 +1247,17 @@ class CubicResponseDriver(NonlinearSolver):
                       mo, molecule, ao_basis, eri_dict, dft_dict,
                       profiler=None):
         """
-        Computes the Fock matrices for a cubic response function
+        Computes the first nonlinear Fock matrices for a cubic response
+        function, with the RI-JK factors get_densities kept.
 
         :param wi:
-            A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+            A list of the frequency triples
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
+        :param density_list3:
+            The three-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1238,7 +1274,7 @@ class CubicResponseDriver(NonlinearSolver):
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1282,7 +1318,7 @@ class CubicResponseDriver(NonlinearSolver):
             factors = self._ri_jk_factors
 
             if self._dft:
-                # NOTE: two arrays, each cut with a stride of its own, so the
+                # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
@@ -1306,7 +1342,7 @@ class CubicResponseDriver(NonlinearSolver):
                                                    distribute=False)
                 density_list_23.append(density_list3, axis=1)
 
-                # NOTE: one array of the two orders laid end to end, cut with one
+                # One array of the two orders laid end to end, cut with one
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
@@ -1343,12 +1379,15 @@ class CubicResponseDriver(NonlinearSolver):
     def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,
                          molecule, ao_basis, eri_dict, dft_dict, profiler=None):
         """
-        Computes the Fock matrices for a cubic response function
+        Computes the second nonlinear Fock matrices for a cubic response
+        function, with the RI-JK factors get_densities_II kept.
 
         :param wi:
-            A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+            A list of the frequency triples
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1365,7 +1404,7 @@ class CubicResponseDriver(NonlinearSolver):
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1394,7 +1433,7 @@ class CubicResponseDriver(NonlinearSolver):
                                                        key_freq_pairs)
             self.restart = self.comm.bcast(self.restart, mpi_master())
 
-        # examine checkpoint file for distributed Focks
+        # read or compute distributed Focks
 
         if self.restart:
             dist_focks = read_distributed_focks(fock_file, self.comm,
@@ -1440,22 +1479,24 @@ class CubicResponseDriver(NonlinearSolver):
         Contracts E[4], S[4], R[4]
 
         :param wi:
-            A list of freqs
-        :param kX:
-            A dict of the single index response matricies
-        :param kXY:
-            A dict of the two index response matrices
+            A list of the frequency triples
+        :param Nx:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param D0:
+            The SCF density in MO basis
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            Three dictionaries of the E[4], S[4] and R[4] contractions for each
+            B frequency, on the master rank.
         """
 
         e4_vec = {}
@@ -1548,23 +1589,36 @@ class CubicResponseDriver(NonlinearSolver):
     def get_nxy(self, wi, Nx, fo, fo2, nocc, norb, d_a_mo, X, molecule,
                 ao_basis, scf_results):
         """
-        Computed NXY
+        Computes the two index response vectors (Nxy) with a second complex
+        response solver.
 
         :param wi:
-            A list of freqs
+            A list of the frequency triples
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param d_a_mo:
+            The SCF density in MO basis
+        :param X:
+            A dictionary of matrices containing all the property integrals
+        :param molecule:
+            The molecule.
+        :param ao_basis:
+            The AO basis.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            The two index response vectors and their Fock matrices, from the
+            second complex response solver.
         """
 
         BC = {}
@@ -1710,8 +1764,6 @@ class CubicResponseDriver(NonlinearSolver):
 
         :param label:
             The label
-        :param freq:
-            The frequency
         :param value:
             The complex value
         :param width:
