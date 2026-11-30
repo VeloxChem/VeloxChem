@@ -36,6 +36,7 @@ import time
 import numpy as np
 
 from .veloxchemlib import (mpi_master, bohr_in_angstroms,
+                           chemical_element_identifier, chemical_element_label,
                            FikaChargeSummation, FikaClassicalSystem,
                            FikaInnerSwitch, FikaQmmmEmbeddingDriver,
                            FikaQmmmEmbeddingOptions, FikaQmmmSources,
@@ -47,6 +48,45 @@ from .fikapotfilesource import (normalize_potfile_source,
 
 # Default inner switching function of the fika embedding (angstrom).
 default_fika_switching = {'r_on': 1.0, 'r_off': 1.9}
+
+
+def fika_switching_pairs(switching):
+    """
+    Gets the element-pair radii of a switching dictionary.
+
+    :param switching:
+        The switching dictionary; its optional 'pairs' entry maps element
+        pairs such as 'C-N' to [r_on, r_off] (in the unit of the
+        dictionary).
+
+    :return:
+        A dictionary {(atomic number, atomic number): (r_on, r_off)}.
+    """
+
+    result = {}
+    for key, radii in switching.get('pairs', {}).items():
+        symbols = str(key).split('-')
+        assert_msg_critical(
+            len(symbols) == 2,
+            f"fika embedding: switching pair '{key}' needs the form 'A-B'")
+        elements = tuple(
+            chemical_element_identifier(symbol.strip().upper())
+            for symbol in symbols)
+        assert_msg_critical(
+            all(z > 0 for z in elements),
+            f"fika embedding: switching pair '{key}' has an unknown element")
+        assert_msg_critical(
+            len(radii) == 2,
+            f"fika embedding: switching pair '{key}' needs [r_on, r_off]")
+        r_on, r_off = float(radii[0]), float(radii[1])
+        assert_msg_critical(
+            0.0 <= r_on < r_off,
+            f"fika embedding: switching pair '{key}' needs 0 <= r_on < r_off")
+        assert_msg_critical(
+            elements not in result and elements[::-1] not in result,
+            f"fika embedding: switching pair '{key}' given twice")
+        result[elements] = (r_on, r_off)
+    return result
 
 
 def is_fika_embedding(embedding):
@@ -155,7 +195,7 @@ def fika_embedding_sanity_check(embedding):
         assert_msg_critical(
             isinstance(switching, dict),
             'fika embedding: switching must be a dictionary')
-        unknown = set(switching) - {'r_on', 'r_off', 'unit'}
+        unknown = set(switching) - {'r_on', 'r_off', 'unit', 'pairs'}
         assert_msg_critical(
             not unknown,
             f'fika embedding: unknown switching entries {sorted(unknown)}')
@@ -172,6 +212,10 @@ def fika_embedding_sanity_check(embedding):
         assert_msg_critical(
             0.0 <= r_on < r_off,
             'fika embedding: switching needs 0 <= r_on < r_off')
+        assert_msg_critical(
+            isinstance(switching.get('pairs', {}), dict),
+            'fika embedding: switching pairs must be a dictionary')
+        fika_switching_pairs(switching)
     dipoles = settings.get('induced_dipoles', {})
     assert_msg_critical(
         isinstance(dipoles, dict) and not (set(dipoles) - {
@@ -398,7 +442,11 @@ class FikaEmbedding:
                 scale = 1.0
             self.switching = FikaInnerSwitch(
                 float(switching['r_on']) * scale,
-                float(switching['r_off']) * scale)
+                float(switching['r_off']) * scale, {
+                    elements: (r_on * scale, r_off * scale)
+                    for elements, (r_on, r_off) in fika_switching_pairs(
+                        switching).items()
+                })
 
         dipoles = settings.get('induced_dipoles', {})
         self.driver_options = FikaQmmmEmbeddingOptions()
@@ -491,6 +539,7 @@ class FikaEmbedding:
 
         scale = 1.0 / bohr_in_angstroms()
         return bool(
+            not self.switching.pairs and
             np.isclose(self.switching.r_on,
                        default_fika_switching['r_on'] * scale) and
             np.isclose(self.switching.r_off,
@@ -530,6 +579,13 @@ class FikaEmbedding:
                 'none' if self.switching is None else
                 f'S(r), r_on = {self.switching.r_on:.4f}, '
                 f'r_off = {self.switching.r_off:.4f} bohr') + ', non-default')
+            if self.switching is not None:
+                for (za, zb), (r_on, r_off) in sorted(
+                        self.switching.pairs.items()):
+                    label = (chemical_element_label(za) + '-' +
+                             chemical_element_label(zb))
+                    lines.append(f'  {label:<15s} : r_on = {r_on:.4f}, ' +
+                                 f'r_off = {r_off:.4f} bohr')
         induced = self.driver_options.induced
         lines.append(f'- tolerance       : {induced.tolerance:.1e} ' +
                      f'(field accuracy {induced.field_accuracy:.1e}, ' +

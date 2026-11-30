@@ -48,6 +48,9 @@ auto classical_charges(const ClassicalSystem& system) -> PointCharges {
       const auto coordinates = residue.molecule().coordinates();
       result.charges.insert(result.charges.end(), charges.begin(), charges.end());
       result.coordinates.insert(result.coordinates.end(), coordinates.begin(), coordinates.end());
+      for (const auto& element : residue.molecule().elements()) {
+        result.atomic_numbers.push_back(element.atomic_number());
+      }
       result.residue_offsets.push_back(result.charges.size());
     }
   }

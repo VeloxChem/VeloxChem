@@ -72,7 +72,7 @@ detail::DipoleCorrections::DipoleCorrections(const PolarizableSites& sites,
                                              std::optional<TholeDamping> damping,
                                              std::optional<InnerSwitch> switching,
                                              const char* caller)
-    : damping_(damping), switching_(switching) {
+    : damping_(damping) {
   const std::size_t n = sites.positions.size();
   if (sites.polarizabilities.size() != n || sites.owners.size() != n) {
     throw std::invalid_argument(std::string(caller) + ": inconsistent site arrays");
@@ -82,6 +82,8 @@ detail::DipoleCorrections::DipoleCorrections(const PolarizableSites& sites,
   }
   if (switching) {
     check_inner_switch(*switching, caller);
+    switching_.emplace(*switching);
+    site_classes_ = switching_->classes(sites.atomic_numbers, n, caller);
   }
   x_.resize(n);
   y_.resize(n);
@@ -136,8 +138,8 @@ detail::DipoleCorrections::DipoleCorrections(const PolarizableSites& sites,
     thole_cutoff_ = damping_cutoff() * largest * largest / damping->a;
     cutoff_ = thole_cutoff_;
   }
-  if (switching) {
-    cutoff_ = std::max(cutoff_, switching->r_off);
+  if (switching_) {
+    cutoff_ = std::max(cutoff_, switching_->largest_r_off());
   }
 
   Point3D<double> high{-std::numeric_limits<double>::infinity(),
@@ -252,7 +254,7 @@ auto detail::DipoleCorrections::near_field_weight() const -> NearFieldWeight {
     if (owner_group_[target] == owner_group_[source]) {
       return 1.0;
     }
-    return inner_switch(std::sqrt(r2), *switching_);
+    return switching_->value(std::sqrt(r2), site_classes_[target], site_classes_[source]);
   };
 }
 
@@ -282,7 +284,8 @@ void detail::DipoleCorrections::apply(const double* qx, const double* qy, const 
     if (damping_ || switching_) {
       const double cutoff2 = cutoff_ * cutoff_;
       const double thole_cutoff2 = thole_cutoff_ * thole_cutoff_;
-      const double switch_cutoff2 = switching_ ? switching_->r_off * switching_->r_off : 0.0;
+      const double largest = switching_ ? switching_->largest_r_off() : 0.0;
+      const double switch_cutoff2 = largest * largest;
       const auto cell = [&](double value, double low, std::size_t count) {
         return std::min(count - 1, static_cast<std::size_t>((value - low) / cell_edge_));
       };
@@ -320,15 +323,16 @@ void detail::DipoleCorrections::apply(const double* qx, const double* qy, const 
               double c3 = 0.0, c5 = 0.0;
               if (switching_in_near_field) {
                 // The near field already holds S T: add the damping part S (lambda - 1), which
-                // is zero when S = 0 (in_switch means r < r_off here).
+                // is zero when S = 0 (in_switch means r below the largest r_off here).
                 if (in_thole) {
-                  const double sw = in_switch ? inner_switch(r, *switching_) : 1.0;
+                  const double sw =
+                      in_switch ? switching_->value(r, site_classes_[i], site_classes_[j]) : 1.0;
                   c3 = -sw * p2 * e;
                   c5 = -sw * (p2 + v * v * v / 6.0) * e;
                 }
               } else if (in_switch && in_thole) {
                 // S lambda - 1 as (S - 1) + S (lambda - 1), no cancellation against 1.
-                const double sw = inner_switch(r, *switching_);
+                const double sw = switching_->value(r, site_classes_[i], site_classes_[j]);
                 c3 = (sw - 1.0) - sw * p2 * e;
                 c5 = (sw - 1.0) - sw * (p2 + v * v * v / 6.0) * e;
               } else if (in_thole) {
@@ -336,7 +340,7 @@ void detail::DipoleCorrections::apply(const double* qx, const double* qy, const 
                 c3 = -p2 * e;
                 c5 = -(p2 + v * v * v / 6.0) * e;
               } else {
-                const double sw = inner_switch(r, *switching_);
+                const double sw = switching_->value(r, site_classes_[i], site_classes_[j]);
                 c3 = sw - 1.0;
                 c5 = sw - 1.0;
               }
@@ -391,8 +395,8 @@ void FmmDipoleInteraction::apply(std::span<const Point3D<double>> mu,
   }
   const std::vector<double> no_charges;
   std::vector<Point3D<double>> undamped(n);
-  // When the near radius covers r_off, every pair within r_off is in the near sums, where the
-  // weight applies S directly, and the correction adds only the damping part inside r_off.
+  // When the near radius covers the largest r_off, every pair within it is in the near sums,
+  // where the weight applies S directly, and the correction adds only the damping part inside it.
   // Otherwise (a root cube of edge below 2 r_off) the near sums are bare and the correction adds
   // S - 1 as in the direct coupling.
   const double radius = corrections_.near_field_radius();

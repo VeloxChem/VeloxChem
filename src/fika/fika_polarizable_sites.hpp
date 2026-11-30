@@ -48,6 +48,7 @@ struct PolarizableSites {
   std::vector<Point3D<double>> positions;
   std::vector<Polarizability> polarizabilities;  // 3 x 3 (isotropic alpha as alpha I)
   std::vector<std::size_t> owners;
+  std::vector<int> atomic_numbers;  // element of each site's atom (element-pair switching)
 };
 
 /// The atoms of the polarizable region with a nonzero polarizability in their force field, residue

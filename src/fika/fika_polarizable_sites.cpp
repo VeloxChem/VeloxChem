@@ -58,6 +58,7 @@ auto polarizable_sites(const ClassicalSystem& system) -> PolarizableSites {
       sites.positions.push_back(residue.molecule().coordinates()[atom]);
       sites.polarizabilities.push_back({{alpha, 0.0, 0.0, alpha, 0.0, alpha}});
       sites.owners.push_back(owner);
+      sites.atomic_numbers.push_back(residue.molecule().elements()[atom].atomic_number());
     }
   }
   return sites;

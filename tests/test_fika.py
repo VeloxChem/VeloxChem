@@ -504,6 +504,137 @@ class TestFikaSwitching:
         assert direct.converged and multipole.converged
         assert np.max(np.abs(direct.dipoles - multipole.dipoles)) < 1.0e-7
 
+    @staticmethod
+    def _element_pair_system(r_cn):
+        """
+        Single-atom residues of different elements: polarizable N at the
+        origin, C at r_cn (bohr) on x, two far polarizable O and C, a charge
+        on N 3.2 bohr from the C site (a C-N field pair) and two far O
+        charges. The far atoms spread the sites over 20 bohr, so the root
+        cube edge exceeds twice the largest r_off used here (2.2 A, 4.16
+        bohr): the FMM switches the pairs in its near field (see
+        FmmDipoleInteraction).
+        """
+
+        sites = [(7, 2.0, [0.0, 0.0, 0.0]), (6, 3.0, [r_cn, 0.0, 0.0]),
+                 (8, 1.0, [10.0, 0.0, 0.0]), (6, 1.0, [-10.0, 0.0, 0.0])]
+        charges = [(7, 0.4, [r_cn, 3.2, 0.0]), (8, -0.5, [0.0, 0.0, 8.0]),
+                   (8, 0.5, [0.0, 0.0, -8.0])]
+        system = FikaClassicalSystem()
+        for k, (z, alpha, pos) in enumerate(sites):
+            system.add_force_field(
+                FikaForceField(f'p{k}', f'p{k}', [0.0], {0: alpha}))
+            system.add_residue(
+                FikaResidue(f'p{k}', 0, f'p{k}', [z], np.array([pos]), True))
+        for k, (z, q, pos) in enumerate(charges):
+            system.add_force_field(FikaForceField(f'c{k}', f'c{k}', [q]))
+            system.add_residue(
+                FikaResidue(f'c{k}', 0, f'c{k}', [z], np.array([pos]),
+                            False))
+        return system, sites, charges
+
+    @staticmethod
+    def _element_pair_reference(sites, charges, radii):
+        """
+        Dipoles of (alpha^-1 - S T) mu = S F with S from the radii of the
+        element pair (radii: {frozenset of atomic numbers: (r_on, r_off)}
+        and 'default'), every pair of a different residue.
+        """
+
+        def s_of(z1, z2, r):
+            r_on, r_off = radii.get(frozenset((z1, z2)), radii['default'])
+            if r <= r_on:
+                return 0.0
+            if r >= r_off:
+                return 1.0
+            x = (r - r_on) / (r_off - r_on)
+            return x**3 * (10.0 + x * (-15.0 + 6.0 * x))
+
+        n = len(sites)
+        pos = np.array([p for _, _, p in sites])
+        field = np.zeros((n, 3))
+        for i, (zi, _, _) in enumerate(sites):
+            for zc, q, pc in charges:
+                d = pos[i] - np.array(pc)
+                r = np.linalg.norm(d)
+                field[i] += s_of(zi, zc, r) * q * d / r**3
+        b = np.zeros((3 * n, 3 * n))
+        for i in range(n):
+            b[3 * i:3 * i + 3, 3 * i:3 * i + 3] = np.eye(3) / sites[i][1]
+            for j in range(i + 1, n):
+                d = pos[i] - pos[j]
+                r = np.linalg.norm(d)
+                t = s_of(sites[i][0], sites[j][0], r) * (
+                    3.0 * np.outer(d, d) - r * r * np.eye(3)) / r**5
+                b[3 * i:3 * i + 3, 3 * j:3 * j + 3] = -t
+                b[3 * j:3 * j + 3, 3 * i:3 * i + 3] = -t
+        return np.linalg.solve(b, field.reshape(-1)).reshape(-1, 3)
+
+    @pytest.mark.parametrize('summation', ['direct', 'multipole'])
+    def test_element_pair_radii(self, summation):
+
+        # The C-N pairs (the polarizable C-N pair at 1.6 A and the C site
+        # with the N charge at 3.2 bohr) use the pair radii 1.3/2.2 A, every
+        # other pair the default 1.0/1.9 A; direct and multipole summation
+        # against a dense solve. In the multipole case the pair radii act in
+        # the weighted near field (see _element_pair_system).
+        a = 1.0 / bohr_in_angstroms()
+        r_cn = 1.6 * a
+        system, sites, charges = self._element_pair_system(r_cn)
+        switch = FikaInnerSwitch(1.0 * a, 1.9 * a,
+                                 {(6, 7): (1.3 * a, 2.2 * a)})
+        assert switch.pairs == {(6, 7): pytest.approx((1.3 * a, 2.2 * a))}
+        ref = self._element_pair_reference(
+            sites, charges, {
+                'default': (1.0 * a, 1.9 * a),
+                frozenset((6, 7)): (1.3 * a, 2.2 * a)
+            })
+
+        drv = FikaInducedDipolesDriver()
+        drv.options.tolerance = 1.0e-12
+        drv.options.summation = getattr(FikaChargeSummation, summation)
+        result = drv.compute(system, None, switch)
+        assert result.converged
+        assert np.max(np.abs(result.dipoles - ref)) < 1.0e-8
+
+        # the pair radii change the result: the default switch differs
+        default = drv.compute(system, None, self._switch())
+        assert np.max(np.abs(default.dipoles - ref)) > 1.0e-3
+
+        # with Thole damping as well, direct and multipole agree
+        direct_drv = FikaInducedDipolesDriver()
+        direct_drv.options.summation = FikaChargeSummation.direct
+        direct = direct_drv.compute(system, FikaTholeDamping(), switch)
+        damped = drv.compute(system, FikaTholeDamping(), switch)
+        assert np.max(np.abs(direct.dipoles - damped.dipoles)) < 1.0e-7
+
+    def test_element_pair_radii_no_effect(self):
+
+        # A pair entry with the default radii, or for elements absent from
+        # the system, gives the result of the default switch exactly.
+        a = 1.0 / bohr_in_angstroms()
+        system, _, _ = self._element_pair_system(1.6 * a)
+        drv = FikaInducedDipolesDriver()
+        default = drv.compute(system, None, self._switch())
+        for pairs in ({(6, 7): (1.0 * a, 1.9 * a)},
+                      {(16, 16): (2.05 * a, 2.95 * a)}):
+            result = drv.compute(system, None,
+                                 FikaInnerSwitch(1.0 * a, 1.9 * a, pairs))
+            assert np.array_equal(result.dipoles, default.dipoles)
+
+    def test_invalid_element_pairs(self):
+
+        a = 1.0 / bohr_in_angstroms()
+        system, _, _ = self._element_pair_system(1.6 * a)
+        for pairs in ({(6, 7): (2.2 * a, 1.3 * a)},
+                      {(0, 7): (1.3 * a, 2.2 * a)},
+                      {(6, 119): (1.3 * a, 2.2 * a)},
+                      {(6, 7): (1.3 * a, 2.2 * a),
+                       (7, 6): (1.3 * a, 2.2 * a)}):
+            with pytest.raises(ValueError):
+                FikaInducedDipolesDriver().compute(
+                    system, None, FikaInnerSwitch(1.0 * a, 1.9 * a, pairs))
+
     def test_dipole_dipole_switch(self):
 
         # two polarizable sites 1.4 A apart (their T coupling is switched)
@@ -663,6 +794,65 @@ class TestFikaSwitching:
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.damping is not None
         assert embedding.switching is None
+
+    def test_embedding_switching_pairs(self):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': {
+                'embedding_method': 'fika',
+                'switching': {
+                    'r_on': 1.0,
+                    'r_off': 1.9,
+                    'pairs': {
+                        'P-O': [1.2, 2.1],
+                        's-s': [1.65, 2.55],
+                    },
+                },
+            },
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        # element symbols in either case, radii in the unit of the switching
+        fika_embedding_sanity_check(options)
+        embedding = FikaEmbedding(molecule, basis, options)
+        a = 1.0 / bohr_in_angstroms()
+        assert embedding.switching.pairs == {
+            (15, 8): pytest.approx((1.2 * a, 2.1 * a)),
+            (16, 16): pytest.approx((1.65 * a, 2.55 * a)),
+        }
+        options['settings']['switching']['unit'] = 'bohr'
+        embedding = FikaEmbedding(molecule, basis, options)
+        assert embedding.switching.pairs[(15, 8)] == pytest.approx((1.2, 2.1))
+
+        # pairs make the switching non-default; each pair gets a header line
+        lines = embedding.get_info()
+        assert any(line.startswith('- switching') and 'non-default' in line
+                   for line in lines)
+        assert '  O-P' not in ' '.join(lines)
+        assert any(line.startswith('  P-O') for line in lines)
+        assert any(line.startswith('  S-S') for line in lines)
+
+        for pairs, message in [
+            ('C-N', 'pairs must be a dictionary'),
+            ({'CN': [1.3, 2.2]}, "form 'A-B'"),
+            ({'Xx-N': [1.3, 2.2]}, 'unknown element'),
+            ({'C-N': [1.3]}, r'needs \[r_on, r_off\]'),
+            ({'C-N': [2.2, 1.3]}, 'needs 0 <= r_on < r_off'),
+            ({'C-N': [1.3, 2.2], 'N-C': [1.3, 2.2]}, 'given twice'),
+        ]:
+            options['settings']['switching']['pairs'] = pairs
+            with pytest.raises(Exception, match=message):
+                fika_embedding_sanity_check(options)
 
     @pytest.mark.parametrize('settings, damping_line, switching_line', [
         ({}, None, None),

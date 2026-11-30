@@ -43,11 +43,13 @@ namespace fika {
 
 /// Point charges and their positions (bohr). From a classical system, the charges of its k-th
 /// residue (polarizable region first, then the nonpolarizable one) are
-/// [residue_offsets[k], residue_offsets[k + 1]).
+/// [residue_offsets[k], residue_offsets[k + 1]), and atomic_numbers holds the element of each
+/// charge's atom (used by element-pair switching radii).
 struct PointCharges {
   std::vector<double> charges;
   std::vector<Point3D<double>> coordinates;
   std::vector<std::size_t> residue_offsets;
+  std::vector<int> atomic_numbers;
 };
 
 /// Permanent charges of every atom of a classical system, from the force field of each residue

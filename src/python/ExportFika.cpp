@@ -261,16 +261,36 @@ export_fika(py::module& m) -> void
         .def_readwrite("a", &fika::TholeDamping::a);
 
     py::class_<fika::InnerSwitch>(m, "FikaInnerSwitch")
-        .def(py::init([](const double r_on, const double r_off) {
-                 return fika::InnerSwitch{r_on, r_off};
+        .def(py::init([](const double r_on,
+                         const double r_off,
+                         const std::optional<std::map<std::pair<int, int>, std::pair<double, double>>>& pairs) {
+                 fika::InnerSwitch switching{r_on, r_off, {}};
+                 if (pairs)
+                 {
+                     for (const auto& [elements, radii] : *pairs)
+                     {
+                         switching.pairs.push_back({elements.first, elements.second, radii.first, radii.second});
+                     }
+                 }
+                 return switching;
              }),
              "Inner switching function of the short-range coupling of pairs of different "
              "residues: 0 at r <= r_on, 1 at r >= r_off, a smooth step in between (its form: "
-             "fika::InnerSwitch in fika_switching.hpp). Radii in bohr.",
+             "fika::InnerSwitch in fika_switching.hpp). Radii in bohr. `pairs` gives other radii "
+             "for element pairs: {(atomic number, atomic number): (r_on, r_off)}.",
              "r_on"_a,
-             "r_off"_a)
+             "r_off"_a,
+             "pairs"_a = py::none())
         .def_readwrite("r_on", &fika::InnerSwitch::r_on)
-        .def_readwrite("r_off", &fika::InnerSwitch::r_off);
+        .def_readwrite("r_off", &fika::InnerSwitch::r_off)
+        .def_property_readonly("pairs", [](const fika::InnerSwitch& self) {
+            std::map<std::pair<int, int>, std::pair<double, double>> result;
+            for (const auto& pair : self.pairs)
+            {
+                result[{pair.element_a, pair.element_b}] = {pair.r_on, pair.r_off};
+            }
+            return result;
+        });
 
     py::class_<fika::ForceField>(m, "FikaForceField")
         .def(py::init([](const std::string&                          label,

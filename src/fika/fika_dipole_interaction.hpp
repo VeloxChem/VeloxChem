@@ -75,8 +75,9 @@ namespace detail {
 /// Corrections of an undamped sum of T mu over all pairs of different sites: pairs of sites of the
 /// same residue removed, and for close pairs of different residues the Thole damping added as
 /// lambda - 1 terms (where it changes lambda by more than 1e-15) and the switching as S - 1 terms
-/// (r < r_off), the pairs found with a cell grid. A correction that removes all or most of a
-/// pair's term from the sum leaves a rounding error of about eps |T_ij mu_j| (eps = 2.2e-16) for
+/// (r below the largest r_off of the switch, S from the radii of the pair's elements), the pairs
+/// found with a cell grid. A correction that removes all or most of a pair's term from the sum
+/// leaves a rounding error of about eps |T_ij mu_j| (eps = 2.2e-16) for
 /// that pair, with |T_ij| up to 2 / r^3: about 7e-17 |mu_j| at 1.89 bohr, 1e-10 |mu_j| at 0.016
 /// bohr. Shared by the direct and fast multipole dipole couplings. With `switching_in_near_field`
 /// the FMM has already applied the switching in its near sums (near_field_weight), so apply only
@@ -95,9 +96,10 @@ class DipoleCorrections {
              const double* undamped_y, const double* undamped_z,
              std::span<Point3D<double>> y, bool switching_in_near_field = false) const;
 
-  /// r_off of the switching function (0 without one): the near radius the FMM path needs.
+  /// Largest r_off of the switching function (0 without one): the near radius the FMM path
+  /// needs.
   auto near_field_radius() const noexcept -> double {
-    return switching_ ? switching_->r_off : 0.0;
+    return switching_ ? switching_->largest_r_off() : 0.0;
   }
 
   /// Weight of the switched near field of the FMM path (see VolumeFmm): 1 for pairs of the same
@@ -113,7 +115,8 @@ class DipoleCorrections {
   std::vector<double> x_, y_, z_;
   std::vector<double> scales_;  // mean polarizability^(1/6), with damping
   std::optional<TholeDamping> damping_;
-  std::optional<InnerSwitch> switching_;
+  std::optional<InnerSwitchTable> switching_;
+  std::vector<std::uint8_t> site_classes_;  // switching class of each site
   double thole_cutoff_ = 0.0;  // dipole damping negligible beyond (bohr)
   double cutoff_ = 0.0;        // cell edge and pair cutoff: the largest of the two
   // Sites grouped by residue: the sites of site i's residue are
@@ -155,11 +158,11 @@ struct FmmDipoleOptions {
 /// T mu through a fast multipole method (detail::VolumeFmm, separation 2) for the undamped sum
 /// over all pairs, then the same corrections as DirectDipoleInteraction (same-residue pairs,
 /// Thole damping, inner switching). When a switching function is given and the near radius covers
-/// r_off (a root cube of edge at least 2 r_off, as the leaf level is at least 2), the tree keeps
-/// the pairs within r_off in its near sums and they are switched there, without the rounding
-/// error of the S - 1 correction (see DipoleCorrections); the damping correction inside r_off is
-/// scaled by S accordingly. Otherwise apply adds S - 1 as DirectDipoleInteraction does. The FMM
-/// error is linear in mu, so products of smaller vectors (CG search directions) are
+/// its largest r_off (a root cube of edge at least 2 r_off, as the leaf level is at least 2), the
+/// tree keeps the pairs within that r_off in its near sums and they are switched there, without
+/// the rounding error of the S - 1 correction (see DipoleCorrections); the damping correction
+/// inside r_off is scaled by S accordingly. Otherwise apply adds S - 1 as DirectDipoleInteraction
+/// does. The FMM error is linear in mu, so products of smaller vectors (CG search directions) are
 /// proportionally more accurate. The first apply checks the error on a sample of sites; above
 /// accuracy / 10 the order is raised by 2 (up to 26) and the product recomputed. apply is
 /// therefore not safe to call concurrently.
