@@ -50,9 +50,16 @@ from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
 
 class TddftOrbitalResponse(CphfSolver):
     """
-    Implements orbital response Lagrange multipliers computation using a
-    conjugate gradient scheme for the random phase approximation (RPA)
-    level of theory.
+    Implements the computation of the orbital response Lagrange multipliers
+    of an excited state, with the iterative subspace solver of CphfSolver,
+    for the random phase approximation (RPA) and the Tamm-Dancoff
+    approximation (TDA).
+
+    Instance variables
+        - tamm_dancoff: Whether the response is TDA (set from the response
+          results in compute_rhs).
+        - state_deriv_index: The excited states of interest (1 is S1), or
+          None for all.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -98,8 +105,8 @@ class TddftOrbitalResponse(CphfSolver):
         parse_input(self, orbrsp_keywords, orbrsp_dict)
 
     def compute(self, molecule, basis, scf_tensors, rsp_results):
-        """ Computes the lambda orbital response multipliers and
-            excited state first order properties.
+        """
+        Computes the lambda orbital response multipliers.
 
         :param molecule:
             The molecule.
@@ -139,8 +146,8 @@ class TddftOrbitalResponse(CphfSolver):
     def compute_rhs(self, molecule, basis, scf_tensors, eri_dict, dft_dict,
                     pe_dict, rsp_results):
         """
-        Computes the right-hand side (RHS) of the RPA orbital response equation
-        including the necessary density matrices using molecular data.
+        Computes the right-hand side (RHS) of the RPA or TDA orbital response
+        equation, including the necessary density matrices.
 
         :param molecule:
             The molecule.
@@ -192,7 +199,7 @@ class TddftOrbitalResponse(CphfSolver):
         self.tamm_dancoff = self.comm.bcast(self.tamm_dancoff,
                                             root=mpi_master())
 
-        # NOTE: eri_dict, dft_dict and pe_dict are the ones
+        # eri_dict, dft_dict and pe_dict are the ones
         # CphfSolver.compute_subspace_solver set up just before, which the
         # solve uses as well; the RI-JK B vectors or the RI-J driver, or the
         # fallback of either, were set up there. C-PCM and GOSTSHYP are set up
@@ -231,7 +238,7 @@ class TddftOrbitalResponse(CphfSolver):
         # 3) Construct the initial guess => in parent class
         # 4) Write the linear operator for matrix-vector product
         #    => in parent class
-        # 5) Run the conjugate gradient => in parent class
+        # 5) Solve the equations (iterative subspace) => in parent class
 
         if self.rank == mpi_master():
 
@@ -249,12 +256,12 @@ class TddftOrbitalResponse(CphfSolver):
             # n_states x nocc x nvir
             if self.state_deriv_index is None:
                 # if no states are selected, calculate all
-                # first excitd state is S1 (index starts at 1)
+                # first excited state is S1 (index starts at 1)
                 self.state_deriv_index = list(
                     np.arange(1,
                               len(rsp_results['eigenvalues']) + 1))
 
-            # number of degrees of freedon:
+            # number of degrees of freedom:
             dof = len(self.state_deriv_index)
             exc_vec = np.zeros((dof, nocc, nvir))
             deexc_vec = np.zeros((dof, nocc, nvir))
@@ -308,7 +315,7 @@ class TddftOrbitalResponse(CphfSolver):
                     np.linalg.multi_dot([mo_occ, dm_oo[i], mo_occ.T]) +
                     np.linalg.multi_dot([mo_vir, dm_vv[i], mo_vir.T]))
 
-            # Make a list of unrel. DMs and excittion vectors:
+            # Make a list of unrelaxed DMs and excitation vectors:
             dm_ao_list = (list(unrel_dm_ao) + list(x_plus_y_ao) +
                           list(x_minus_y_ao))
             xy_dm_ao = list(x_plus_y_ao) + list(x_minus_y_ao)
@@ -548,13 +555,13 @@ class TddftOrbitalResponse(CphfSolver):
 
         :param molecule:
             The molecule.
-        :param basis.
-            The basis set.
-        :param scf_tensors.
-            The scf tensors.
+        :param basis:
+            The AO basis set.
+        :param scf_tensors:
+            The dictionary of tensors from the converged SCF calculation.
 
         :return:
-            a numpy array containing the Lagrange multipliers in AO basis.
+            A numpy array containing the Lagrange multipliers in AO basis.
         """
 
         # check molecule
@@ -803,7 +810,10 @@ class TddftOrbitalResponse(CphfSolver):
 
     def print_cphf_header(self, title):
         """
-        Prints information on the solver setup
+        Prints information on the solver setup.
+
+        :param title:
+            The title of the header.
         """
 
         self.ostream.print_blank()
