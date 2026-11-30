@@ -2479,7 +2479,6 @@ class LinearSolver:
                         mo_core_exc = mo[:, core_exc_orb_inds]
                         fak_mo = np.linalg.multi_dot(
                             [mo_core_exc.T, fak, mo_core_exc])
-                        self.test_fock = fak_mo
                     elif getattr(self, 'restricted_subspace', False):
                         core_val_exc_inds = (
                             list(range(self.num_core_orbitals)) + list(
@@ -2488,7 +2487,6 @@ class LinearSolver:
                         mo_core_val_exc = mo[:, core_val_exc_inds]
                         fak_mo = np.linalg.multi_dot(
                             [mo_core_val_exc.T, fak, mo_core_val_exc])
-                        self.test_fock = fak_mo
                     else:
                         fak_mo = np.linalg.multi_dot([mo.T, fak, mo])
 
@@ -3066,7 +3064,6 @@ class LinearSolver:
             profiler.add_timing_info('FockERI', tm.time() - t0)
 
         if self._dft:
-            # TODO: unrestricted
             t0 = tm.time()
 
             if redistribute_xc_molgrid:
@@ -5351,7 +5348,7 @@ class LinearSolver:
                         if abs(de_exc_coef) > coef_thresh:
                             de_excitations.append((
                                 abs(de_exc_coef),
-                                f'{homo_str:<8s} <- {lumo_str:<8s} {de_exc_coef:10.4f}',
+                                f'{homo_str:<12s} <- {lumo_str:<12s} {de_exc_coef:10.4f}',
                             ))
 
         excitation_details = []
