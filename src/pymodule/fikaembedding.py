@@ -47,17 +47,27 @@ from .fikapotfilesource import (normalize_potfile_source,
                                 potfile_source_path)
 
 # Default inner switching function of the fika embedding (angstrom): r_on and
-# r_off for every pair of atoms of different residues, and element-pair radii
-# for two bonds between residues that r_on/r_off leave nearly unswitched: the
-# phosphodiester P-O3' bond of nucleic acids (1.52-1.67 A; S 0.65-0.89 with
-# 1.0/1.9, 0.25-0.54 with 1.2/2.1) and the disulfide S-S bond (2.04 A; S 1
-# with 1.0/1.9, 0.38 with 1.65/2.55).
+# r_off for every pair of atoms of different residues, and element-pair radii.
+# The radii have two roles.
+# - Bonded pairs: a covalent bond between residues keeps a reduced coupling
+#   across the bond (peptide C-N, 1.33 A: S 0.26 with 1.0/1.9). Two bonds that
+#   1.0/1.9 leaves nearly unswitched get larger radii: the phosphodiester
+#   P-O3' bond of nucleic acids (1.52-1.67 A; S 0.65-0.89 with 1.0/1.9,
+#   0.25-0.54 with 1.2/2.1) and the disulfide S-S bond (2.04 A; S 1 with
+#   1.0/1.9, 0.38 with 1.65/2.55).
+# - Nonbonded pairs: an H is bonded within its own residue, so H-O, H-N and
+#   H-H pairs of different residues are hydrogen bonds or other contacts,
+#   which 1.0/1.9 would scale (S 0.60 at 1.5 A, 0.92 at 1.7 A). Their radii
+#   0.6/1.5 leave them unswitched from 1.5 A and scale only shorter contacts.
 default_fika_switching = {
     'r_on': 1.0,
     'r_off': 1.9,
     'pairs': {
         'P-O': [1.2, 2.1],
         'S-S': [1.65, 2.55],
+        'H-O': [0.6, 1.5],
+        'H-N': [0.6, 1.5],
+        'H-H': [0.6, 1.5],
     },
 }
 
@@ -201,8 +211,8 @@ def fika_embedding_sanity_check(embedding):
               permanent-charge field and the MM dipole coupling of pairs of
               different residues. Each entry given replaces its default in
               default_fika_switching (r_on 1.0, r_off 1.9 angstrom, pairs
-              P-O and S-S); entries not given keep their defaults. Set
-              switching to None to disable it.
+              P-O, S-S, H-O, H-N and H-H); entries not given keep their
+              defaults. Set switching to None to disable it.
             - induced_dipoles: tolerance, field_accuracy, max_iterations,
               summation ('automatic', 'direct' or 'multipole')
             - fock_threshold, fock_summation

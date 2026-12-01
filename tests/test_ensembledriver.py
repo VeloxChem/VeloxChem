@@ -85,16 +85,16 @@ class TestEnsembleDriver:
         ref_frames = [0, 100]
         ref_scf = {
             False: np.array([
-                -193.06034955,
-                -193.07240911,
+                -193.06355758,
+                -193.07393459,
             ]),
-            True: np.array([-193.06040165, -193.07246246]),
+            True: np.array([-193.06360968, -193.07398794]),
         }[ri]
         ref_eigs = {
-            0: np.array([0.16050853, 0.30432000, 0.32229297,
-                         0.32426471, 0.34648957, 0.35888439]),
-            100: np.array([0.15864089, 0.29047523, 0.31302834,
-                           0.32034455, 0.35180399, 0.36055514]),
+            0: np.array([0.16049861, 0.30438553, 0.32231830,
+                         0.32428822, 0.34653362, 0.35883984]),
+            100: np.array([0.15864659, 0.29046830, 0.31302826,
+                           0.32033430, 0.35179927, 0.36055325]),
         }
 
         got_frames = [int(frame) for frame, _ in results["scf_all"]]
@@ -195,7 +195,7 @@ class TestEnsembleDriver:
     def test_compute_with_provided_potfiles(self, tmp_path, ri):
         """
         Reads user-provided potfiles with the fika switched embedding
-        (r_on/r_off of 1.0/1.9 angstrom, damping off).
+        (default switching radii, damping off).
 
         The fika model approximates the CP3 1-2/1-3 exclusions with a smooth
         distance switch, so it is compared with the CP3 reference using the
@@ -283,14 +283,14 @@ class TestEnsembleDriver:
 
         # fika switched embedding regression values
         fika_scf = {
-            False: np.array([-193.06034955, -193.07240911]),
-            True: np.array([-193.06040165, -193.07246246]),
+            False: np.array([-193.06355758, -193.07393459]),
+            True: np.array([-193.06360968, -193.07398794]),
         }[ri]
         fika_eigs = {
-            0: np.array([0.16050853, 0.30432000, 0.32229297,
-                         0.32426471, 0.34648957, 0.35888439]),
-            100: np.array([0.15864089, 0.29047523, 0.31302834,
-                           0.32034455, 0.35180399, 0.36055514]),
+            0: np.array([0.16049861, 0.30438553, 0.32231830,
+                         0.32428822, 0.34653362, 0.35883984]),
+            100: np.array([0.15864659, 0.29046830, 0.31302826,
+                           0.32033430, 0.35179927, 0.36055325]),
         }
 
         got_frames = [int(frame) for frame, _ in results["scf_all"]]
@@ -304,7 +304,7 @@ class TestEnsembleDriver:
             np.testing.assert_allclose(got_scf, fika_scf, rtol=0.0,
                                        atol=2.0e-6)
 
-            # deviation from the CP3 reference (measured: <= 6.4e-3 Ha)
+            # deviation from the CP3 reference (measured: <= 8.0e-3 Ha)
             dev_scf = got_scf - ref_scf
             assert np.max(np.abs(dev_scf)) < 3.0e-2
 

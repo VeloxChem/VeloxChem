@@ -761,8 +761,8 @@ class TestFikaSwitching:
         basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
 
         # The inner switching function defaults to 1.0/1.9 angstrom with the
-        # pairs P-O 1.2/2.1 and S-S 1.65/2.55 angstrom, and damping defaults
-        # to None.
+        # pairs P-O 1.2/2.1, S-S 1.65/2.55 and H-O, H-N, H-H 0.6/1.5
+        # angstrom, and damping defaults to None.
         fika_embedding_sanity_check(options)
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.damping is None
@@ -772,6 +772,9 @@ class TestFikaSwitching:
         assert embedding.switching.pairs == {
             (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
             (16, 16): pytest.approx((1.65 * a, 2.55 * a)),
+            (1, 8): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 7): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 1): pytest.approx((0.6 * a, 1.5 * a)),
         }
 
         # An explicit None disables the switching function.
@@ -808,7 +811,7 @@ class TestFikaSwitching:
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.switching.r_on == pytest.approx(1.2 * a)
         assert embedding.switching.r_off == pytest.approx(1.9 * a)
-        assert len(embedding.switching.pairs) == 2
+        assert len(embedding.switching.pairs) == 5
 
         for switching in [
                 {'r_on': 1.8, 'r_off': 1.0},
@@ -862,7 +865,8 @@ class TestFikaSwitching:
         basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
 
         # element symbols in either case; a given pair (S-S) replaces its
-        # default, a new one (C-N) is added, P-O keeps its default
+        # default, a new one (C-N) is added, P-O and the H pairs keep their
+        # defaults
         fika_embedding_sanity_check(options)
         embedding = FikaEmbedding(molecule, basis, options)
         a = 1.0 / bohr_in_angstroms()
@@ -870,6 +874,9 @@ class TestFikaSwitching:
             (6, 7): pytest.approx((1.3 * a, 2.2 * a)),
             (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
             (16, 16): pytest.approx((1.7 * a, 2.6 * a)),
+            (1, 8): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 7): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 1): pytest.approx((0.6 * a, 1.5 * a)),
         }
 
         # the unit applies to the given entries; defaults stay in angstrom
@@ -893,7 +900,10 @@ class TestFikaSwitching:
         options['settings']['switching'] = {
             'pairs': {
                 'P-O': [1.2, 2.1],
-                'S-S': [1.65, 2.55]
+                'S-S': [1.65, 2.55],
+                'H-O': [0.6, 1.5],
+                'H-N': [0.6, 1.5],
+                'H-H': [0.6, 1.5],
             }
         }
         lines = FikaEmbedding(molecule, basis, options).get_info()
