@@ -2,8 +2,8 @@
 
 Same steps as prepare-system.ipynb, with the graphite built on its own first:
 
-  1. solute force field   VeloxChem MMForceFieldGenerator from SMILES or xyz (RESP, GAFF2),
-                          or an existing solute.pdb + solute.xml
+  1. solute force field   VeloxChem MMForceFieldGenerator from SMILES or xyz (RESP, GAFF2;
+                          solute_multiplicity for radicals), or an existing solute.pdb + solute.xml
   2. graphite             graphite_builder.GraphiteBuilder: the carbon electrode only
   3. solvent              VeloxChem SolvationBuilder, packed around graphite + solute
                           (pure water unless an electrolyte is given)
@@ -54,6 +54,8 @@ CONFIG = dict(
     solute_smiles=None,
     solute_xyz=None,
     solute_charge=0,
+    solute_multiplicity=None,      # for SMILES / xyz; None: 1 for an even electron count, 2 for odd
+                                   # (a radical, e.g. a reduced ester); open shells get UHF RESP
     # 2. graphite (GraphiteBuilder arguments) and optional surface features
     graphite=dict(carbon_set='wu_aluru', layers=3, lateral_nm=[5.0, 5.0], stacking='AB',
                   orientation='armchair_x', mobility='frozen'),
@@ -115,26 +117,50 @@ CONFIG = dict(
 )
 
 
+def set_solute_multiplicity(mol, multiplicity=None):
+    """Sets the solute's spin multiplicity: the given one, or the lowest one for its electron
+    count (1 for an even number of electrons, 2 for odd). Molecule.check_multiplicity checks it."""
+    if multiplicity is None:
+        multiplicity = 1 if mol.number_of_electrons() % 2 == 0 else 2
+    mol.set_multiplicity(int(multiplicity))
+    if int(multiplicity) < 1 or not mol.check_multiplicity():
+        raise ValueError(f'solute multiplicity {multiplicity} does not fit {mol.number_of_electrons()} electrons '
+                         f'(charge {mol.get_charge():g})')
+    return mol.get_multiplicity()
+
+
 def solute_files(cfg, out):
-    """Step 1: solute.pdb + solute.xml, from solute_dir or generated with MMForceFieldGenerator."""
+    """Step 1: solute.pdb + solute.xml, from solute_dir or generated with MMForceFieldGenerator.
+    Generated files (out/solute_ff) are reused only for the same SMILES or xyz, charge and
+    multiplicity, as recorded in solute_ff/solute_input.json."""
     if cfg.get('solute_dir'):
         d = Path(cfg['solute_dir'])
         return d / 'solute.pdb', d / 'solute.xml'
+    import hashlib
     import veloxchem as vlx
+    if cfg.get('solute_smiles'):
+        mol = vlx.Molecule.read_smiles(cfg['solute_smiles'])
+        source = dict(smiles=cfg['solute_smiles'])
+    elif cfg.get('solute_xyz'):
+        mol = vlx.Molecule.read_xyz_file(cfg['solute_xyz'])
+        mol.set_charge(cfg.get('solute_charge', 0))
+        source = dict(xyz_sha256=hashlib.sha256(Path(cfg['solute_xyz']).read_bytes()).hexdigest())
+    else:
+        raise ValueError('give solute_dir, solute_smiles or solute_xyz')
+    set_solute_multiplicity(mol, cfg.get('solute_multiplicity'))
+    record = dict(source, charge=float(mol.get_charge()), multiplicity=int(mol.get_multiplicity()))
     stem = Path(out) / 'solute_ff' / 'solute'
-    if not stem.with_suffix('.xml').exists():
-        if cfg.get('solute_smiles'):
-            mol = vlx.Molecule.read_smiles(cfg['solute_smiles'])
-        elif cfg.get('solute_xyz'):
-            mol = vlx.Molecule.read_xyz_file(cfg['solute_xyz'])
-            mol.set_charge(cfg.get('solute_charge', 0))
-        else:
-            raise ValueError('give solute_dir, solute_smiles or solute_xyz')
-        mol.set_multiplicity(1)
-        stem.parent.mkdir(parents=True, exist_ok=True)
-        ff = vlx.MMForceFieldGenerator()
-        ff.create_topology(mol)                  # GAFF2 + RESP (HF/6-31G*), as in the notebook
-        ff.write_openmm_files(str(stem), T.SOLUTE_RESNAME)
+    record_file = stem.parent / 'solute_input.json'
+    if stem.with_suffix('.xml').exists():
+        if record_file.exists() and json.loads(record_file.read_text()) != record:
+            raise ValueError(f'{stem.parent} was generated for {record_file.read_text().strip()}, not for '
+                             f'{json.dumps(record)}: remove it or use another output folder')
+        return stem.with_suffix('.pdb'), stem.with_suffix('.xml')
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    ff = vlx.MMForceFieldGenerator()
+    ff.create_topology(mol)                  # GAFF2 + RESP (HF/6-31G*, UHF if open-shell), as in the notebook
+    ff.write_openmm_files(str(stem), T.SOLUTE_RESNAME)
+    record_file.write_text(json.dumps(record, indent=1))
     return stem.with_suffix('.pdb'), stem.with_suffix('.xml')
 
 
