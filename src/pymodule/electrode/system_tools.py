@@ -718,6 +718,12 @@ def adsorption_free_energy(surface_dir, mid_dir, temperature=298.15, delta_nm=1.
             raise ValueError(f'{name} folder has restraint leg {meta.get("restraint", {}).get("leg")!r}')
         if res.get('electrode_ion_corrections', 'none').split()[0] not in ('none', 'unavailable'):
             raise ValueError(f'{name} leg used ion corrections {res.get("electrode_ion_corrections")!r}')
+    # both legs must come from the same FEP driver (e.g. never a 3-stage leg with a 4-stage leg)
+    sha_s, sha_m = ((res.get('fep_driver') or {}).get('sha256') for res in (rs, rm))
+    if sha_s and sha_m and sha_s != sha_m:
+        raise ValueError(f'legs ran with different FEP drivers (SHA-256 {sha_s[:12]}... vs {sha_m[:12]}...)')
+    if not (sha_s and sha_m):
+        unverified.append('FEP driver SHA-256 (not recorded in both legs)')
     r = ms['restraint']
     kt = KB_KJ_MOL_K * temperature
     l_s = window_length(r['lo_nm'], r['hi_nm'], r['k_kj_mol_nm2'], temperature)
@@ -1212,8 +1218,8 @@ def check_gsc_sigma(system, max_sigma_nm=0.6):
     """Refuse an FEP window whose Gaussian soft-core force carries a placeholder sigma (review
     2026-11-18). OpenMM's amber14 SPC/E water H has sigma = 1 nm with epsilon 0; harmless for
     LJ, but a VeloxChem build whose GSC term copies NonbondedForce sigma then gives every
-    water H a huge soft-core repulsion (zero overlap). The old 3-stage driver replaced such
-    sigmas by 0.1 nm. Returns the number of GSC forces checked."""
+    water H a huge soft-core repulsion (zero overlap). The SolvationFEP driver uses 0.1 nm for
+    every epsilon-zero particle (gsc_placeholder_sigma). Returns the number of GSC forces checked."""
     n = 0
     for f in system.getForces():
         if not isinstance(f, mm.CustomNonbondedForce) or f.getNumPerParticleParameters() != 1:
@@ -1237,10 +1243,9 @@ FEP_DRIVER_SHA_ENV = 'ELECTRODE_FEP_DRIVER_SHA256'     # required SHA-256 of the
 def fep_driver_base():
     """The SolvationFepDriver class to subclass, its source file and SHA-256 (review 2026-11-18).
 
-    Default: the installed veloxchem.SolvationFepDriver. With ELECTRODE_FEP_DRIVER set, that
-    file is loaded as a module of the veloxchem package instead (tests use the pinned
-    production driver, third_party/veloxchem/solvationfepdriver.py). With
-    ELECTRODE_FEP_DRIVER_SHA256 set, any other driver source is refused."""
+    Default: the installed veloxchem.SolvationFepDriver (the 4-stage SolvationFEP driver on this
+    branch). With ELECTRODE_FEP_DRIVER set, that file is loaded as a module of the veloxchem
+    package instead. With ELECTRODE_FEP_DRIVER_SHA256 set, any other driver source is refused."""
     import hashlib
     import importlib.util
     import inspect
@@ -1294,6 +1299,8 @@ def electrode_fep_driver(expected_solute=None, carbon=None, mobility='frozen', p
                         raise RuntimeError('z-NPT FEP windows need exactly one z-only anisotropic barostat')
                 elif baro:
                     raise RuntimeError('electrode FEP windows must run at fixed volume')
+                for b in baro:    # Monte Carlo volume moves must use the thermostat temperature
+                    b.setDefaultTemperature(float(self.temperature) * unit.kelvin)
                 if carbon is not None and mobility == 'frozen' and any(
                         system.getParticleMass(i)._value != 0 for i in carbon):
                     raise RuntimeError('graphite is no longer frozen in an FEP window')
@@ -1304,17 +1311,24 @@ def electrode_fep_driver(expected_solute=None, carbon=None, mobility='frozen', p
                 # record how many soft-core forces were actually inspected (review v2 follow-up)
                 self.electrode_gsc_checked = getattr(self, 'electrode_gsc_checked', {})
                 self.electrode_gsc_checked.setdefault(int(self.stage), []).append(n_gsc)
-                factor = 1.0 - float(lam) if self.stage == 1 else 0.0
+                # The solute's field charges follow its NonbondedForce charges in this window
+                # ((1 - lambda) q in stage 1, 0 in stage 2). The SolvationFEP driver already
+                # scales a field it recognises, so this is then a no-op; it also covers drivers
+                # that do not scale the field.
+                nb = nonbonded_force(system)
                 for f in system.getForces():
                     if isinstance(f, mm.CustomExternalForce) and f.getName() == FIELD_FORCE_NAME:
                         for k in range(f.getNumParticles()):
                             p, prm = f.getParticleParameters(k)
                             if p in solute_set:
-                                f.setParticleParameters(k, p, [float(prm[0]) * factor])
+                                q = nb.getParticleParameters(p)[0].value_in_unit(unit.elementary_charge)
+                                f.setParticleParameters(k, p, [q])
             return systems, topology, positions
 
         def _create_vacuum_systems(self, lambdas):
-            if self.solvent_name == 'omm_system_xml':
+            # The SolvationFEP driver cuts the vacuum-leg solute out of system.xml (the same terms
+            # in both legs) and only compares solute.xml with it; older drivers use solute.xml
+            if self.solvent_name == 'omm_system_xml' and not hasattr(base, '_extract_vacuum_system'):
                 self.solvent_name = 'omm_files'
                 try:
                     return super()._create_vacuum_systems(lambdas)
@@ -1330,13 +1344,18 @@ def electrode_fep_driver(expected_solute=None, carbon=None, mobility='frozen', p
 
 
 def fep_window_systems(driver, lambdas):
-    """driver._create_solvated_systems(lambdas) outside a full run, for checks. Some VeloxChem
-    builds validate against an endpoint signature that only a full run sets; try with it
-    unset, and raise RuntimeError('driver internals differ ...') if that is not enough.
-    The production 3-stage driver (third_party/veloxchem, a84e9f76...) sets _active_ion_mode
-    in compute_solvation_from_openmm_files before building windows; outside a run it is unset.
-    Slab legs always run with ion corrections 'none' (ion_correction_settings), so the check
-    sets that same value (review 2026-11-18, v2)."""
+    """driver._create_solvated_systems(lambdas) outside a full run, for checks.
+
+    The SolvationFEP driver audits system.xml before a run (_check_system_xml: forces acting on
+    the solute, applied fields to scale with the charges, solute.xml against the solute in
+    system.xml); this is done here too, so the windows are those of a run.
+    Other drivers: some validate against an endpoint signature that only a full run sets; try
+    with it unset, and raise RuntimeError('driver internals differ ...') if that is not enough.
+    The old 3-stage driver sets _active_ion_mode in compute_solvation_from_openmm_files before
+    building windows; slab legs run with ion corrections 'none', so the check sets that value."""
+    if getattr(driver, 'solvent_name', None) == 'omm_system_xml' and hasattr(driver, '_check_system_xml'):
+        driver._check_system_xml()
+        return driver._create_solvated_systems(lambdas)
     if getattr(driver, '_active_ion_mode', None) is None:
         driver._active_ion_mode = 'none'
     try:
@@ -1396,9 +1415,10 @@ def run_fep(folder, **settings):
         if not hasattr(driver, k):
             raise AttributeError(f'SolvationFepDriver has no attribute {k!r}')
         setattr(driver, k, v)
-    # Ion corrections (VeloxChem builds that have them): their presets are for a solute in
-    # homogeneous bulk water in a cubic box. Slab systems: none (adsorption comes from two
-    # legs in the same box instead). Bulk reference in SPC/E: auto with water_model='spce'.
+    # Ion corrections (drivers that have them): their presets are for a solute in homogeneous
+    # bulk water in a cubic box. Slab systems: none (adsorption comes from two legs in the same
+    # box instead). Bulk reference in SPC/E: auto with water_model='spce'. The SolvationFEP
+    # driver applies none (raw PME result), recorded as 'unavailable'.
     kwargs, applied = ion_correction_settings(driver, meta, settings)
     cwd = os.getcwd()
     os.chdir(folder)
@@ -1408,6 +1428,11 @@ def run_fep(folder, **settings):
             system_xml='system.xml', other_xml_files=[], **kwargs)
     finally:
         os.chdir(cwd)
+    if results.get('uncertainty') is None:
+        # The stages are independent simulations: their MBAR uncertainties add in quadrature
+        stages = [v for k, v in results.items() if k.startswith('Stage ') and isinstance(v, dict)]
+        if stages and all('Uncertainty' in v for v in stages):
+            results['uncertainty'] = float(np.sqrt(sum(float(v['Uncertainty']) ** 2 for v in stages)))
     results['electrode_ion_corrections'] = applied
     results['fep_driver'] = getattr(driver, 'electrode_driver_info', None)    # source file + SHA-256
     results['fep_target_temperature_K'] = float(getattr(driver, 'temperature', float('nan')))

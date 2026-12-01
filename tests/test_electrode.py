@@ -2,7 +2,7 @@
 
 The checks live in tests/electrode_checks/ as scripts (they share state between steps) and
 run here in a subprocess. FEP-driver checks must all execute: --require-fep turns a skipped
-FEP check into a failure (the branch ships the 3-stage production driver).
+FEP check into a failure (the branch ships the 4-stage SolvationFEP driver).
 """
 import subprocess
 import sys

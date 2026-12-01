@@ -23,9 +23,10 @@ Adsorption of a (charged) solute = two FEPs in the same slab box, the solute hel
 flat-bottom window on its height above the top layer: restraint {'leg': 'surface'} and
 {'leg': 'mid'}; then
     python build_system.py --adsorption runs/surface runs/mid
-gives K_ads and dG_ads (system_tools.adsorption_free_energy). Slab runs use the driver's
-ion_corrections='none'; the bulk reference (system='bulk_reference': solute in a cubic water
-box) uses 'auto' with SPC/E.
+gives K_ads and dG_ads (system_tools.adsorption_free_energy). The SolvationFEP driver applies
+no ion corrections (raw PME result), so the bulk reference (system='bulk_reference': solute
+in a cubic water box) is uncorrected too; drivers with ion_corrections use 'none' for slab
+runs and 'auto' with SPC/E for the bulk reference.
 
 Differences from the notebook: no barostat (fixed volume; a barostat with a field is
 wrong on GPU), and no absolute-position restraint (the solute is placed at height_nm).
@@ -104,10 +105,9 @@ CONFIG = dict(
             # one rigid molecule at z = 0 and the field energy is checked under z scaling.
             pressure_coupling=None, pressure_bar=1.0, barostat_frequency=25, nvt_ps=1000.0,
             hpht=None,                 # e.g. {'ps': 4000, 'pressure_bar': 1000, 'temperature_k': 500}
-            # FEP windows after z-NPT MD: 'fixed' = fixed volume at the last MD box (exact for
-            # VeloxChem's MBAR re-evaluation, which restores positions but not the box), or
-            # 'z' = keep the z barostat in every window, as the water_4V sweeps did (each
-            # snapshot is then re-evaluated in the window's starting box)
+            # FEP windows after z-NPT MD: 'fixed' = fixed volume at the last MD box, or 'z' =
+            # keep the z barostat in every window, as the water_4V sweeps did. Both are exact:
+            # the SolvationFEP driver re-evaluates each snapshot in its own box
             fep_windows='fixed'),
     # 7. FEP (SolvationFepDriver settings)
     fep=dict(run=False, num_steps=50000, num_snapshots=500, save_trajectory_xtc=True,

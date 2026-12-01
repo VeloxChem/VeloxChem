@@ -1,7 +1,8 @@
 """Self-checks for the system layer on top of the graphite (CPU). Run:
 python tests/test_system.py [--fep] [--require-fep]   (--fep: tiny end-to-end FEP, ~10 min;
-    --require-fep: a skipped FEP-driver check is a failure. Production driver:
-    ELECTRODE_FEP_DRIVER=../../third_party/veloxchem/solvationfepdriver.py)
+    --require-fep: a skipped FEP-driver check is a failure. The driver is the installed
+    veloxchem.SolvationFepDriver (4-stage SolvationFEP driver) unless ELECTRODE_FEP_DRIVER
+    names another solvationfepdriver.py)
 """
 import json
 import math
@@ -166,9 +167,8 @@ def test_wu_aluru_build():
 # ---- FEP-driver checks and skips (review 2026-11-18, v2)
 # A check may be skipped ONLY for a known, deliberately unsupported driver: the GSC guard
 # (unsafe placeholder sigma) or a driver whose internals differ. Any other RuntimeError is a
-# failure. --require-fep turns every skip into a failure (use it with the production driver:
-# ELECTRODE_FEP_DRIVER=third_party/veloxchem/solvationfepdriver.py). Skips are counted and
-# reported at the end, with the driver file and SHA-256.
+# failure. --require-fep turns every skip into a failure (use it with the branch's driver).
+# Skips are counted and reported at the end, with the driver file and SHA-256.
 SKIPPED = []
 _UNSUPPORTED = ('placeholder sigma reached the soft-core term', 'driver internals differ')
 
@@ -213,6 +213,10 @@ def test_fep_driver(es):
     check('solute field charge scaled 1, 0.5, 0 with lambda', np.allclose(qs, [q0, 0.5 * q0, 0.0]),
           str(np.round(qs, 4)))
     check('environment field charge unchanged', len({round(field_q(sy, w_atom), 8) for sy in systems}) == 1)
+    if hasattr(d, '_charge_coupled_forces'):
+        names = [systems[0].getForce(i).getName() for i, _ in d._charge_coupled_forces]
+        check('driver recognises the field as charge-coupled (scaled with the solute charges)',
+              names == [FIELD_FORCE_NAME], str(names))
     # the GSC placeholder guard must have inspected a soft-core force in every window of the
     # stages that use one (stage 1 and 2); a count of 0 means the guard checked nothing
     d.stage = 2
@@ -223,7 +227,7 @@ def test_fep_driver(es):
               f'forces per window: stage 1 {g.get(1)}, stage 2 {g.get(2)}')
     d.stage = 3
     vac, vtop, _ = d._create_vacuum_systems([0.0])
-    check('vacuum legs build from solute.xml', vac[0].getNumParticles() == len(es.indices['solute']))
+    check('vacuum leg holds the solute alone', vac[0].getNumParticles() == len(es.indices['solute']))
     return tmp
 
 
@@ -339,10 +343,17 @@ def test_tiny_fep(folder):
           f"{info.get('source_file')} {info.get('sha256')}")
     import veloxchem as vlx  # noqa: F401
     d = electrode_fep_driver()
-    if hasattr(d, 'lambdas_stage1'):
-        check('driver: old 3-stage lambda schedule and GSC placeholder sigma 0.1 nm',
-              list(d.lambdas_stage1)[:3] == [0.0, 0.05, 0.1] and abs(d.gsc_placeholder_sigma.value_in_unit(unit.nanometer) - 0.1) < 1e-12,
-              f'{d.lambdas_stage1}, {d.gsc_placeholder_sigma}')
+    if hasattr(d, 'lambdas_stage4'):
+        check('driver: 4-stage cycle and GSC placeholder sigma 0.1 nm',
+              all(len(getattr(d, f'lambdas_stage{s}')) >= 2 for s in (1, 2, 3, 4)) and
+              abs(d.gsc_placeholder_sigma.value_in_unit(unit.nanometer) - 0.1) < 1e-12,
+              f'stage 4 {d.lambdas_stage4}, {d.gsc_placeholder_sigma}')
+    stages = [res.get(f'Stage {s}') for s in (1, 2, 3, 4)]
+    if all(isinstance(st, dict) for st in stages):
+        check('FEP result: free energy = stage 1 + stage 2 - stage 3 - stage 4, uncertainty recorded',
+              abs(res['free_energy'] - (stages[0]['Delta_f'] + stages[1]['Delta_f'] - stages[2]['Delta_f']
+                                        - stages[3]['Delta_f'])) < 1e-6 and np.isfinite(res['uncertainty']),
+              f"uncertainty {res['uncertainty']:.2f} kJ/mol")
 
 
 def test_build_functionalised(m):
@@ -487,6 +498,12 @@ def test_adsorption_legs():
           f"K {a['K_ads_nm']:.3g} nm, dG(1 nm) {a['dG_ads_kj_mol']:.2f} kJ/mol")
     with raises('legs with different restraints refused'):
         adsorption_free_energy(legs['mid'][0], legs['surface'][0])
+    for leg, sha in (('surface', 'a' * 64), ('mid', 'b' * 64)):
+        (legs[leg][0] / 'fep_results.json').write_text(json.dumps(
+            dict(free_energy=-1500.0, uncertainty=1.0, electrode_ion_corrections='none (slab system)',
+                 fep_driver=dict(sha256=sha))))
+    with raises('legs from different FEP drivers refused'):
+        adsorption_free_energy(legs['surface'][0], legs['mid'][0])
     # bulk reference: cubic box, no graphite, no field
     ref = build_reference(SOLUTE / 'solute.pdb', SOLUTE / 'solute.xml', box_nm=3.2, seed=2)
     b = ref.metadata
