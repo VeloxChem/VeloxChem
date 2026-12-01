@@ -77,6 +77,8 @@ class SolvationFepDriver:
         - temperature: The temperature for the simulation.
         - pressure: The pressure for the simulation.
         - timestep: The timestep for the simulation.
+        - integrator: The Langevin integrator, 'langevin_middle' (LangevinMiddleIntegrator, default) or 'langevin' (LangevinIntegrator).
+        - friction: The friction coefficient of the Langevin integrator.
         - num_equil_steps: The number of steps for the equilibration.
         - num_steps: The number of steps for the simulation.
         - num_snapshots: The number of snapshots to save.
@@ -144,6 +146,8 @@ class SolvationFepDriver:
         self.kT = (unit.AVOGADRO_CONSTANT_NA * unit.BOLTZMANN_CONSTANT_kB * (self.temperature * unit.kelvin)).in_units_of(unit.kilojoule_per_mole)
         self.pressure = 1 * unit.atmospheres
         self.timestep = 2.0 * unit.femtoseconds
+        self.integrator = 'langevin_middle'  # or 'langevin'
+        self.friction = 1.0 / unit.picoseconds
         self.num_em_steps = 0  # no limit
         self.num_equil_steps = 5000  # 10 ps
         self.num_steps = 500000  # 1 ns
@@ -385,6 +389,7 @@ class SolvationFepDriver:
         self.ostream.print_line(f"Temperature: {self.temperature}")
         self.ostream.print_line(f"Pressure: {self.pressure}")
         self.ostream.print_line(f"Timestep: {self.timestep}")
+        self.ostream.print_line(f"Integrator: {self._integrator_class().__name__}, friction {self.friction}")
         self.ostream.print_line(f"Non-Bonded Cutoff: {self.cutoff}")
         self.ostream.print_line("Thermodynamic Ensemble: NPT")
         simulation_time = self.num_steps * self.timestep.value_in_unit(unit.nanoseconds)
@@ -676,6 +681,17 @@ class SolvationFepDriver:
 
         return vacuum_systems, topology, positions
 
+    def _integrator_class(self):
+        """
+        Returns the OpenMM integrator class selected by self.integrator.
+        """
+
+        integrators = {'langevin': mm.LangevinIntegrator, 'langevin_middle': mm.LangevinMiddleIntegrator}
+        name = str(self.integrator).lower()
+        assert_msg_critical(name in integrators,
+                            "SolvationFepDriver: integrator must be 'langevin' or 'langevin_middle'")
+        return integrators[name]
+
     def _gsc_sigma(self, sigma, epsilon):
         """
         Returns the sigma of a particle in the Gaussian softcore potential.
@@ -794,7 +810,7 @@ class SolvationFepDriver:
         Run the simulation using OpenMM. Return simulated time in ns and real elapsed time in seconds.
         """
 
-        integrator = mm.LangevinIntegrator(self.temperature * unit.kelvin, 1.0 / unit.picoseconds, self.timestep)
+        integrator = self._integrator_class()(self.temperature * unit.kelvin, self.friction, self.timestep)
         simulation = app.Simulation(topology, system, integrator, platform=self._create_platform())
         simulation.context.setPositions(positions)
 
