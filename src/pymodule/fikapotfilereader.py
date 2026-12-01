@@ -54,9 +54,22 @@ class FikaPotfileReader:
     residue index groups the atoms into residues: consecutive lines with the
     same index form one residue, and each residue needs its own index.
     Coordinates are in the unit given by the ``units`` entry (angstrom by
-    default) and are converted to bohr. Polarizabilities must be isotropic
-    (equal diagonal and zero off-diagonal components); an anisotropic tensor
-    is an error.
+    default) and are converted to bohr.
+
+    A charge template lists every atom of the residue, in order, as
+
+        element q residue_name
+
+    A polarizability line is
+
+        element xx xy xz yy yz zz residue_name [atom_index]
+
+    Without the atom index, the template lists every atom of the residue in
+    order. With the 1-based atom index, which every line of the template
+    must then give, the template lists a subset in increasing order; the
+    element must match that atom, and the atoms not listed are not
+    polarizable. Polarizabilities must be isotropic (equal diagonal and zero
+    off-diagonal components); an anisotropic tensor is an error.
 
     :param comm:
         The MPI communicator: the master rank reads the file and broadcasts
@@ -215,14 +228,9 @@ class FikaPotfileReader:
                     raise ValueError(
                         f'{source}: polarizable residue {name} has no ' +
                         'polarizabilities')
-                if len(pol) != count:
-                    missing_pols = count - len(pol)
-                    for _ in range(missing_pols):
-                        pol.append(6 * [0.0])
-                alphas = {
-                    i: (p[0] + p[3] + p[5]) / 3.0
-                    for i, p in enumerate(pol)
-                }
+                alphas = self._template_alphas(name, pol,
+                                               residues[first]['elements'],
+                                               source)
             fields[name] = (f'potfile_{len(fields)}', polarizable, q, alphas)
 
         system = FikaClassicalSystem()
@@ -273,10 +281,25 @@ class FikaPotfileReader:
         polarizabilities = {}
         for number, line in enumerate(lines, start=1):
             fields = line.split()
-            if len(fields) != 8:
+            if len(fields) not in (8, 9):
                 raise ValueError(
                     f'{source}: polarizability line {number}: needs ' +
-                    'element, six tensor components and residue')
+                    'element, six tensor components and residue, ' +
+                    'optionally followed by the atom index')
+            atom = None
+            element = None
+            if len(fields) == 9:
+                try:
+                    atom = int(fields[8])
+                except ValueError:
+                    raise ValueError(
+                        f'{source}: polarizability line {number}: invalid ' +
+                        f"atom index '{fields[8]}'")
+                element = chemical_element_identifier(fields[0].upper())
+                if element <= 0:
+                    raise ValueError(
+                        f'{source}: polarizability line {number}: unknown ' +
+                        f"element '{fields[0]}'")
             try:
                 values = [float(x) for x in fields[1:7]]
             except ValueError:
@@ -300,5 +323,63 @@ class FikaPotfileReader:
                     f'polarizability of {fields[0]} in residue {fields[7]}; ' +
                     'the fika embedding needs isotropic polarizabilities ' +
                     '(xx = yy = zz, xy = xz = yz = 0)')
-            polarizabilities.setdefault(fields[7], []).append(values)
+            polarizabilities.setdefault(fields[7], []).append({
+                'number': number,
+                'symbol': fields[0],
+                'element': element,
+                'atom': atom,
+                'alpha': (xx + yy + zz) / 3.0,
+            })
         return polarizabilities
+
+    def _template_alphas(self, name, lines, elements, source):
+        """
+        Returns the polarizabilities of a residue template as
+        {0-based atom: isotropic alpha}.
+
+        :param name:
+            The residue name.
+        :param lines:
+            The parsed polarizability lines of the residue name.
+        :param elements:
+            The elements of the first residue with this name.
+        :param source:
+            The name of the potential file, for error messages.
+        """
+
+        count = len(elements)
+        indexed = [line['atom'] is not None for line in lines]
+
+        if not any(indexed):
+            if len(lines) != count:
+                raise ValueError(
+                    f'{source}: residue {name} has {count} atoms, but ' +
+                    f'{len(lines)} polarizabilities; list every atom, or ' +
+                    'give the atom index (1-based) after the residue name')
+            return {i: line['alpha'] for i, line in enumerate(lines)}
+
+        if not all(indexed):
+            raise ValueError(
+                f'{source}: residue {name}: either all or none of its ' +
+                'polarizability lines give an atom index')
+
+        alphas = {}
+        previous = 0
+        for line in lines:
+            atom = line['atom']
+            prefix = f'{source}: polarizability line {line["number"]}: '
+            if atom < 1 or atom > count:
+                raise ValueError(
+                    prefix + f'atom index {atom} outside 1..{count} of ' +
+                    f'residue {name}')
+            if atom <= previous:
+                raise ValueError(
+                    prefix + f'atom indices of residue {name} must ' +
+                    'increase')
+            if line['element'] != elements[atom - 1]:
+                raise ValueError(
+                    prefix + f'atom {atom} of residue {name} is not ' +
+                    f'{line["symbol"]}')
+            alphas[atom - 1] = line['alpha']
+            previous = atom
+        return alphas

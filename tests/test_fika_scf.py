@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 import pytest
 
-from veloxchem.veloxchemlib import mpi_master
+from veloxchem.veloxchemlib import mpi_master, bohr_in_angstrom
 from veloxchem.errorhandler import VeloxChemError
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
@@ -750,6 +750,73 @@ class TestFikaScf:
                                match='line 1: anisotropic polarizability of '
                                'O in residue HOH_pe'):
                 scf_drv.compute(molecule, basis)
+
+    def test_potfile_polarizabilities_with_atom_index(self):
+
+        from veloxchem.fikapotfilereader import FikaPotfileReader
+
+        def read(polarizabilities):
+            text = '\n'.join([
+                '@environment',
+                'units: angstrom',
+                'xyz:',
+                'O  3.000000  0.000000  0.000000  HOH_pe  1  O',
+                'H  3.757000  0.000000  0.586000  HOH_pe  1  H1',
+                'H  2.243000  0.000000  0.586000  HOH_pe  1  H2',
+                'O  6.000000  0.000000  0.000000  HOH_pe  2  O',
+                'H  6.757000  0.000000  0.586000  HOH_pe  2  H1',
+                'H  5.243000  0.000000  0.586000  HOH_pe  2  H2',
+                '@end',
+                '@charges',
+                'O  -0.66900000  HOH_pe',
+                'H   0.33450000  HOH_pe',
+                'H   0.33450000  HOH_pe',
+                '@end',
+                '@polarizabilities',
+            ] + polarizabilities + ['@end']) + '\n'
+            return FikaPotfileReader().read({'type': 'string', 'text': text})
+
+        oxygen = 'O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe'
+        hydrogen = 'H  0.5  0.0  0.0  0.5  0.0  0.5  HOH_pe'
+        no_hydrogen = 'H  0.0  0.0  0.0  0.0  0.0  0.0  HOH_pe'
+
+        # One indexed line for the oxygen gives the sites of a full list
+        # with zero hydrogen polarizabilities.
+        full = read([oxygen, no_hydrogen, no_hydrogen])
+        indexed = read([oxygen + '  1'])
+        positions, alphas, owners = fika_polarizable_sites(indexed)
+        full_positions, full_alphas, full_owners = fika_polarizable_sites(full)
+        assert np.array_equal(positions, full_positions)
+        assert alphas == full_alphas == pytest.approx([9.718, 9.718])
+        assert owners == full_owners == [0, 1]
+
+        # Indices 1 and 3 give sites on the oxygen and the second hydrogen
+        # of each water.
+        positions, alphas, owners = fika_polarizable_sites(
+            read([oxygen + '  1', hydrogen + '  3']))
+        expected = np.array([[3.0, 0.0, 0.0], [2.243, 0.0, 0.586],
+                             [6.0, 0.0, 0.0], [5.243, 0.0, 0.586]])
+        assert np.allclose(positions, expected / bohr_in_angstrom())
+        assert alphas == pytest.approx([9.718, 0.5, 9.718, 0.5])
+        assert owners == [0, 0, 1, 1]
+
+        errors = [
+            ([oxygen], 'residue HOH_pe has 3 atoms, but 1 polarizabilities'),
+            ([oxygen, no_hydrogen, no_hydrogen, no_hydrogen],
+             'residue HOH_pe has 3 atoms, but 4 polarizabilities'),
+            ([oxygen + '  1', hydrogen],
+             'residue HOH_pe: either all or none of its polarizability '
+             'lines give an atom index'),
+            ([hydrogen + '  1'], 'line 1: atom 1 of residue HOH_pe is not H'),
+            ([oxygen + '  4'], 'line 1: atom index 4 outside 1..3'),
+            ([oxygen + '  0'], 'line 1: atom index 0 outside 1..3'),
+            ([hydrogen + '  3', oxygen + '  1'],
+             'line 2: atom indices of residue HOH_pe must increase'),
+            ([oxygen + '  one'], "line 1: invalid atom index 'one'"),
+        ]
+        for polarizabilities, message in errors:
+            with pytest.raises(ValueError, match=message):
+                read(polarizabilities)
 
     @pytest.mark.parametrize('ri', [False, True])
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
