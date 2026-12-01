@@ -1,6 +1,8 @@
+from mpi4py import MPI
 import pytest
 
 from veloxchem.veloxchemlib import mpi_master
+from veloxchem.errorhandler import VeloxChemError
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
@@ -113,3 +115,36 @@ class TestCpcmSolvation:
         }[ri],
                                          1.0e-8,
                                          ri=ri)
+
+    @pytest.mark.parametrize('solvation_model, ref_solv_energy', [
+        (None, None),
+        ('cpcm', -0.006377887472649914),
+    ])
+    def test_get_solvation_energy(self, solvation_model, ref_solv_energy):
+
+        mol = Molecule.read_xyz_string("""3
+        xyz
+        O   0.0000000   0.0000000   0.0000000
+        H   0.0000000   0.7600000   0.5900000
+        H   0.0000000  -0.7600000   0.5900000
+        """)
+        bas = MolecularBasis.read(mol, 'sto-3g', ostream=None)
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.solvation_model = solvation_model
+        scf_drv.ostream.mute()
+
+        if MPI.COMM_WORLD.Get_size() == 1:
+            # NOTE: pytest.raises is only valid in serial
+            with pytest.raises(VeloxChemError, match='SCF not converged'):
+                scf_drv.get_solvation_energy()
+
+        scf_drv.compute(mol, bas)
+
+        solv_energy = scf_drv.get_solvation_energy()
+
+        if scf_drv.rank == mpi_master() and ref_solv_energy is not None:
+            assert solv_energy == scf_drv.cpcm_drv.cpcm_epol
+            assert abs(ref_solv_energy - solv_energy) < 1.0e-6
+        else:
+            assert solv_energy is None

@@ -4931,22 +4931,27 @@ class ScfDriver:
         SCF calculation with an implicit solvation model.
 
         :return:
-            The solvation energy in Hartree.
+            The solvation energy in Hartree on the master rank; None on the
+            other ranks, or when solvation_model is None.
         """
 
         # check if converged
         assert_msg_critical(
             self._is_converged, 'SCF driver: SCF not converged, cannot get solvation energy.')
 
-        # check if a solvation model is defined
-        if self.solvation_model is not None:
-            if self._cpcm:
-                if self._smd:
-                    return self.smd_energy
-                else:
-                    return self.cpcm_drv.cpcm_epol
+        # the SCF sets smd_energy and cpcm_epol only on the master rank
+        if self.rank != mpi_master():
+            return None
+
+        if self.solvation_model is None:
+            return None
+
+        if self._smd:
+            return self.smd_energy
+        elif self._cpcm:
+            return self.cpcm_drv.cpcm_epol
         else:
-            return 0
+            return None
 
     def show_cpcm_grid(self, molecule):
         """
