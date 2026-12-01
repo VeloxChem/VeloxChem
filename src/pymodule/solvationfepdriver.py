@@ -188,6 +188,10 @@ class SolvationFepDriver:
         # Applied-field forces of a pre-built system: (force index, charge parameter index)
         self._charge_coupled_forces = []
 
+        # Solute atoms (names, elements) and unscaled charges of the first endpoint built in a run
+        self._endpoint_signature = None
+        self._endpoint_charges = None
+
         # Storage for potential energies across stages
         self.u_kn_matrices = []
         self.stage = 1
@@ -408,6 +412,8 @@ class SolvationFepDriver:
         self.ostream.print_blank()
 
         self.overlap_diagnostics = []
+        self._endpoint_signature = None
+        self._endpoint_charges = None
 
         # Run the simulations
         self.ostream.print_info("Starting solvated simulation (Stage 1)...\n")
@@ -441,6 +447,11 @@ class SolvationFepDriver:
                    for i in range(4)}
 
         delta_f['free_energy'] = final_free_energy
+
+        # The stages are independent simulations: their uncertainties add in quadrature
+        delta_f['uncertainty'] = float(np.sqrt(sum(delta_f[f'Stage {i+1}']['Uncertainty']**2 for i in range(4))))
+        self.ostream.print_line(f"Uncertainty of the final free energy: {delta_f['uncertainty']:.4f} kJ/mol")
+        self.ostream.flush()
 
         self.final_free_energy = final_free_energy
 
@@ -538,6 +549,7 @@ class SolvationFepDriver:
             positions = pdb.positions
             with open(self.system_xml, 'r') as f:
                 base_system = mm.XmlSerializer.deserialize(f.read())
+            self._align_barostat_temperature(base_system)
 
         # Reading the system from files
         elif self.solvent_name == 'omm_files':
@@ -573,7 +585,7 @@ class SolvationFepDriver:
             sys_arguments = [topology, self.nonbondedMethod, self.cutoff, self.constraints]
 
         solvated_systems = []
-        for lambda_val in lambdas:
+        for lambda_index, lambda_val in enumerate(lambdas):
             if self.solvent_name == 'omm_system_xml':
                 solvated_system = copy.deepcopy(base_system)
             else:
@@ -582,6 +594,10 @@ class SolvationFepDriver:
 
             # Define alchemical regions
             alchemical_region, chemical_region = self._get_alchemical_region(topology)
+
+            # The unscaled endpoint, checked before any scaling
+            if lambda_index == 0:
+                self._validate_endpoint(solvated_system, topology, positions, alchemical_region)
 
             # Custom nonbonded force (Gaussian Softcore)
             gsc_force = self._get_gaussian_softcore_force(lambda_val)
@@ -650,13 +666,18 @@ class SolvationFepDriver:
             positions = pdb.positions
 
         vacuum_systems = []
-        for lambda_val in lambdas:
+        for lambda_index, lambda_val in enumerate(lambdas):
             if self.solvent_name == 'gro_files':
                 vacuum_system = forcefield_solute.createSystem(nonbondedMethod=app.NoCutoff, constraints=self.constraints)
             elif self.solvent_name == 'omm_system_xml':
                 vacuum_system = copy.deepcopy(template_system)
             else:
                 vacuum_system = forcefield_solute.createSystem(topology, nonbondedMethod=app.NoCutoff, constraints=self.constraints)
+
+            # The unscaled endpoint (the whole vacuum system is the solute), checked before any scaling
+            if lambda_index == 0:
+                self._validate_endpoint(vacuum_system, topology, positions,
+                                        list(range(vacuum_system.getNumParticles())), vacuum=True)
 
             gsc_force = self._get_gaussian_softcore_force(lambda_val)
 
@@ -680,6 +701,75 @@ class SolvationFepDriver:
             vacuum_systems.append(vacuum_system)
 
         return vacuum_systems, topology, positions
+
+    def _validate_endpoint(self, system, topology, positions, region, vacuum=False):
+        """
+        Checks an unscaled endpoint before the alchemical scaling: system, topology and coordinates
+        have the same number of atoms, the solute selection is valid, and the solute's atom names,
+        elements and charges are the same in every endpoint of the run (solvated and vacuum legs).
+
+        :param region:
+            The solute's particle indices.
+        :param vacuum:
+            True for the vacuum leg.
+        """
+
+        atoms = list(topology.atoms())
+        num_particles = system.getNumParticles()
+        assert_msg_critical(len(atoms) == num_particles and len(positions) == num_particles,
+                            'SolvationFepDriver: system, topology and coordinates have different numbers of atoms')
+        assert_msg_critical(len(region) > 0 and len(set(region)) == len(region) and
+                            all(0 <= i < num_particles for i in region),
+                            'SolvationFepDriver: invalid or empty solute selection')
+        nonbonded = [force for force in system.getForces() if isinstance(force, mm.NonbondedForce)]
+        assert_msg_critical(len(nonbonded) == 1 and nonbonded[0].getNumParticles() == num_particles,
+                            'SolvationFepDriver: the system needs one NonbondedForce with one entry per atom')
+
+        signature = tuple((atoms[i].name, atoms[i].element.symbol if atoms[i].element else None) for i in region)
+        charges = np.array([nonbonded[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                            for i in region])
+        assert_msg_critical(np.all(np.isfinite(charges)), 'SolvationFepDriver: the solute has non-finite charges')
+
+        if self._endpoint_signature is None:
+            self._endpoint_signature = signature
+            self._endpoint_charges = charges
+            return
+
+        leg = 'vacuum' if vacuum else 'solvated'
+        assert_msg_critical(signature == self._endpoint_signature,
+                            f'SolvationFepDriver: the solute atoms (names, elements or order) of the {leg} leg ' +
+                            'differ from those of the solvated leg')
+        deviation = np.max(np.abs(charges - self._endpoint_charges))
+        assert_msg_critical(deviation <= 1e-6,
+                            f'SolvationFepDriver: the solute charges of the {leg} leg differ from those of the ' +
+                            f'solvated leg (largest difference {deviation:.2e} e)')
+
+    @staticmethod
+    def _barostat_types():
+        """
+        Returns the OpenMM Monte Carlo barostat classes.
+        """
+
+        names = ('MonteCarloBarostat', 'MonteCarloAnisotropicBarostat', 'MonteCarloMembraneBarostat',
+                 'MonteCarloFlexibleBarostat')
+        return tuple(getattr(mm, name) for name in names if hasattr(mm, name))
+
+    def _align_barostat_temperature(self, system):
+        """
+        Sets the Monte Carlo barostats of a pre-built system to the simulation temperature: their
+        volume moves must use the thermostat temperature.
+        """
+
+        for force in system.getForces():
+            if isinstance(force, self._barostat_types()):
+                previous = force.getDefaultTemperature()
+                if hasattr(previous, 'value_in_unit'):
+                    previous = previous.value_in_unit(unit.kelvin)
+                if abs(float(previous) - self.temperature) > 1e-6:
+                    force.setDefaultTemperature(self.temperature * unit.kelvin)
+                    self.ostream.print_info(f'{type(force).__name__}: temperature set from {float(previous)} K ' +
+                                            f'to the simulation temperature {self.temperature} K.')
+                    self.ostream.flush()
 
     def _integrator_class(self):
         """

@@ -1299,8 +1299,12 @@ def electrode_fep_driver(expected_solute=None, carbon=None, mobility='frozen', p
                         raise RuntimeError('z-NPT FEP windows need exactly one z-only anisotropic barostat')
                 elif baro:
                     raise RuntimeError('electrode FEP windows must run at fixed volume')
-                for b in baro:    # Monte Carlo volume moves must use the thermostat temperature
-                    b.setDefaultTemperature(float(self.temperature) * unit.kelvin)
+                for b in baro:    # the driver sets Monte Carlo volume moves to the thermostat temperature
+                    t = b.getDefaultTemperature()
+                    t = t.value_in_unit(unit.kelvin) if hasattr(t, 'value_in_unit') else float(t)
+                    if abs(t - float(self.temperature)) > 1e-6:
+                        raise RuntimeError(f'barostat temperature {t} K differs from the FEP temperature '
+                                           f'{self.temperature} K')
                 if carbon is not None and mobility == 'frozen' and any(
                         system.getParticleMass(i)._value != 0 for i in carbon):
                     raise RuntimeError('graphite is no longer frozen in an FEP window')
