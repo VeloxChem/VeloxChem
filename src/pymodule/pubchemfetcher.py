@@ -37,7 +37,25 @@ import json
 import re
 
 
-def get_data_from_name(mol_name, verbose=False, timeout=10):
+def _get_fault_message(error):
+    """
+    Gets PubChem's explanation of a failed request.
+
+    :param error:
+        The HTTPError of the failed request.
+
+    :return:
+        The message in the "Fault" entry of PubChem's reply, or the HTTP
+        reason when the reply has none.
+    """
+
+    try:
+        return json.loads(error.read())['Fault']['Message']
+    except (OSError, ValueError, KeyError, TypeError):
+        return error.reason
+
+
+def get_data_from_name(mol_name, verbose=True, timeout=10):
     """
     Accesses the PubChem database to retrieve data for a given molecule name.
 
@@ -50,7 +68,8 @@ def get_data_from_name(mol_name, verbose=False, timeout=10):
     :param mol_name:
         Molecule name string.
     :param verbose:
-        The information printout level.
+        If True, prints the PubChem record that the name was resolved to, a
+        reminder to check it, and the PubChem reference.
     :param timeout:
         Timeout in seconds for the PubChem request.
 
@@ -63,10 +82,10 @@ def get_data_from_name(mol_name, verbose=False, timeout=10):
     """
 
     # sanity checks
+    if not mol_name.strip():
+        raise ValueError("Compound name cannot be empty.")
     if not re.match(r'^[a-zA-Z0-9 \-(),\.]+$', mol_name):
         raise ValueError("Compound name contains invalid characters.")
-    if not mol_name:
-        raise ValueError("Compound name cannot be empty.")
     if len(mol_name) > 100:
         raise ValueError("Compound name is too long.")
     mol_name = mol_name.strip()
@@ -87,27 +106,34 @@ def get_data_from_name(mol_name, verbose=False, timeout=10):
             sleep(0.2)
 
             if verbose:
-                print(f"Reading {mol_name} from PubChem...\n")
-                print("Reference: " + get_pubchem_reference() + "\n")
-                print("Please double-check the compound since names may" +
-                      " refer to more than one record.\n")
+                print(f"Reading {title} (CID {cid}) from PubChem " +
+                      f"({get_pubchem_short_reference()})...\n")
+                records = data['PropertyTable']['Properties']
+                if len(records) > 1:
+                    print(f"The name matches {len(records)} records; the " +
+                          "first is used. Others: " +
+                          ", ".join(f"{r['Title']} (CID {r['CID']})"
+                                    for r in records[1:]) + "\n")
+                print("Please check that this is the intended compound, " +
+                      "e.g. the stereoisomer or charge state.\n")
 
             return smiles_str, title, cid
 
-    except TimeoutError as e:
-        raise TimeoutError(
-            f"PubChem request timed out (timeout={timeout} s): {url}. "
-            "Consider using a larger timeout.") from e
+    except TimeoutError:
+        print(f"PubChem request timed out (timeout={timeout} s). " +
+              "Try again later, or pass a larger timeout.")
 
     except HTTPError as e:
-        print(f"HTTP Error: {e.code}. The compound may not exist.")
+        print(f"HTTP Error: {e.code} ({_get_fault_message(e)}). " +
+              "Check the spelling, or use Molecule.read_smiles with a " +
+              "SMILES string.")
 
     except URLError as e:
         if isinstance(e.reason, TimeoutError):
-            raise TimeoutError(
-                f"PubChem request timed out (timeout={timeout} s): {url}. "
-                "Consider using a larger timeout.") from e
-        print(f"URL Error: {e.reason}.")
+            print(f"PubChem request timed out (timeout={timeout} s). " +
+                  "Try again later, or pass a larger timeout.")
+        else:
+            print(f"URL Error: {e.reason}. Check the network connection.")
 
 
 def get_all_conformer_IDs(mol_name, timeout=10):
@@ -124,10 +150,10 @@ def get_all_conformer_IDs(mol_name, timeout=10):
     """
 
     # sanity checks
+    if not mol_name.strip():
+        raise ValueError("Compound name cannot be empty.")
     if not re.match(r'^[a-zA-Z0-9 \-(),\.]+$', mol_name):
         raise ValueError("Compound name contains invalid characters.")
-    if not mol_name:
-        raise ValueError("Compound name cannot be empty.")
     if len(mol_name) > 100:
         raise ValueError("Compound name is too long.")
     mol_name = mol_name.strip()
@@ -142,32 +168,33 @@ def get_all_conformer_IDs(mol_name, timeout=10):
             data = json.loads(page.read())
             conformerID_list = data['InformationList']['Information'][0][
                 'ConformerID']
+            cid = data['InformationList']['Information'][0]['CID']
 
             # avoid frequent request
             sleep(0.2)
 
-            print(f"Reading {mol_name} from PubChem...\n")
-            print("Reference: " + get_pubchem_reference() + "\n")
-            print("Please double-check the compound since names may" +
-                  " refer to more than one record.\n")
+            print(f"Reading CID {cid} from PubChem " +
+                  f"({get_pubchem_short_reference()})...\n")
+            print("Please check that this is the intended compound, " +
+                  "e.g. the stereoisomer or charge state.\n")
 
             return conformerID_list
 
-    except TimeoutError as e:
-        raise TimeoutError(
-            f"PubChem request timed out (timeout={timeout} s): {url_conID}. "
-            "Consider using a larger timeout.") from e
+    except TimeoutError:
+        print(f"PubChem request timed out (timeout={timeout} s). " +
+              "Try again later, or pass a larger timeout.")
 
     except HTTPError as e:
-        print(f"HTTP Error: {e.code}. " +
-              "The compound may not have conformers, or it may not exist.")
+        print(f"HTTP Error: {e.code} ({_get_fault_message(e)}). " +
+              "If no CID was found, check the spelling; if no conformers " +
+              "were found, use Molecule.read_name instead.")
 
     except URLError as e:
         if isinstance(e.reason, TimeoutError):
-            raise TimeoutError(
-                f"PubChem request timed out (timeout={timeout} s): {url_conID}. "
-                "Consider using a larger timeout.") from e
-        print(f"URL Error: {e.reason}")
+            print(f"PubChem request timed out (timeout={timeout} s). " +
+                  "Try again later, or pass a larger timeout.")
+        else:
+            print(f"URL Error: {e.reason}. Check the network connection.")
 
 
 def get_conformer_data(conformer_ID, timeout=30):
@@ -223,21 +250,20 @@ def get_conformer_data(conformer_ID, timeout=30):
 
             return xyz
 
-    except TimeoutError as e:
-        raise TimeoutError(
-            f"PubChem request timed out (timeout={timeout} s): {url}. "
-            "Consider using a larger timeout.") from e
+    except TimeoutError:
+        print(f"PubChem request timed out (timeout={timeout} s). " +
+              "Try again later, or pass a larger timeout.")
 
     except HTTPError as e:
-        print(f"HTTP Error: {e.code}. " +
-              "The compound may not have conformers, or it may not exist.")
+        print(f"HTTP Error: {e.code} ({_get_fault_message(e)}). " +
+              "Check the conformer ID.")
 
     except URLError as e:
         if isinstance(e.reason, TimeoutError):
-            raise TimeoutError(
-                f"PubChem request timed out (timeout={timeout} s): {url}. "
-                "Consider using a larger timeout.") from e
-        print(f"URL Error: {e.reason}")
+            print(f"PubChem request timed out (timeout={timeout} s). " +
+                  "Try again later, or pass a larger timeout.")
+        else:
+            print(f"URL Error: {e.reason}. Check the network connection.")
 
 
 def index_to_element(indices):
@@ -285,6 +311,18 @@ def get_pubchem_reference():
     pubchem_ref += ' Nucleic Acids Res., 2025, 53, D1516-D1525.'
 
     return pubchem_ref
+
+
+def get_pubchem_short_reference():
+    """
+    Gets PubChem reference in short form (journal only), for printing next to
+    the compound that was read.
+
+    :return:
+        The reference in short form.
+    """
+
+    return 'Nucleic Acids Res., 2025, 53, D1516-D1525'
 
 
 def get_pubchem_sketcher_reference():

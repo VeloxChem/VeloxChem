@@ -2071,48 +2071,59 @@ def _Molecule_contains_water_molecule(self):
 
 
 @staticmethod
-def _Molecule_read_name(mol_name, verbose=False, timeout=10):
+def _Molecule_read_name(mol_name, verbose=True, timeout=10):
     """
     Reads molecule from its name as a string using PubChem data.
 
     :param mol_name:
         The molecule name string.
     :param verbose:
-        The information printout level.
+        If True, prints the PubChem record that the name was resolved to, a
+        reminder to check it, and the PubChem reference.
     :param timeout:
         Timeout in seconds for the PubChem request.
 
     :return:
-        The molecule.
+        The molecule, or None if the PubChem search was not successful (the
+        reason is printed).
     """
 
     smiles_str = Molecule.name_to_smiles(mol_name,
                                          verbose=verbose,
                                          timeout=timeout)
+    if smiles_str is None:
+        return None
+
     mol = Molecule.read_smiles(smiles_str)
 
     return mol
 
 
 @staticmethod
-def _Molecule_name_to_smiles(mol_name, verbose=False, timeout=10):
+def _Molecule_name_to_smiles(mol_name, verbose=True, timeout=10):
     """
     Returns SMILES-string for a given molecule name using PubChem data.
 
     :param mol_name:
         The molecule name string.
     :param verbose:
-        The information printout level.
+        If True, prints the PubChem record that the name was resolved to, a
+        reminder to check it, and the PubChem reference.
     :param timeout:
         Timeout in seconds for the PubChem request.
 
     :return smiles_str:
-        The SMILES-string of the molecule
+        The SMILES-string of the molecule, or None if the PubChem search was
+        not successful (the reason is printed).
     """
 
-    smiles_str, title, cid = get_data_from_name(mol_name,
-                                                verbose=verbose,
-                                                timeout=timeout)
+    pubchem_data = get_data_from_name(mol_name,
+                                      verbose=verbose,
+                                      timeout=timeout)
+    if pubchem_data is None:
+        return None
+
+    smiles_str, title, cid = pubchem_data
 
     return smiles_str
 
@@ -2129,10 +2140,14 @@ def _Molecule_name_to_xyz(mol_name, timeout=30):
         Timeout in seconds for the PubChem request.
 
     :return xyz:
-        xyz-string of molecule
+        xyz-string of molecule, or None if the PubChem search was not
+        successful (the reason is printed).
     """
 
     conformerID_list = get_all_conformer_IDs(mol_name, timeout=timeout)
+    if conformerID_list is None:
+        return None
+
     conformer_ID = conformerID_list[0]
     xyz = get_conformer_data(conformer_ID, timeout=timeout)
 
@@ -2151,10 +2166,14 @@ def _Molecule_get_all_conformer_data(mol_name, timeout=30):
         Timeout in seconds for the PubChem request.
 
     :return all_conformer_info:
-        The coordinates for all of the conformers of the molecule.
+        The coordinates for all of the conformers of the molecule, or None if
+        the PubChem search was not successful (the reason is printed).
     """
 
     conformerID_list = get_all_conformer_IDs(mol_name, timeout=timeout)
+    if conformerID_list is None:
+        return None
+
     all_conformer_info = {}
     for key in conformerID_list:
         all_conformer_info.update(
