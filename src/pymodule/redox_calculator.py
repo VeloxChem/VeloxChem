@@ -362,6 +362,7 @@ class RedoxProfile:
     --------------------
     M            : neutral reference state
     M_ox         : one-electron oxidised  (M+)
+    M_ox2        : two-electron oxidised (M++), optional
     M_red        : one-electron reduced   (M-)
     MH_plus      : protonated, charge +1  (MH+)
     MH_rad       : protonated neutral radical (MH-)
@@ -371,6 +372,7 @@ class RedoxProfile:
     Derived scalars  (None if the required states were not computed)
     ----------------------------------------------------------------
     E_ox         : M -> M+       oxidation potential (V vs SHE)
+    E_ox2        : M+ -> M++     sequential second oxidation potential (V vs SHE)
     E_red        : M -> M-       reduction potential (V vs SHE)
     E_pcet_red   : M -> MH-      PCET reduction      (V vs SHE)
     E_pcet_ox    : M -> M_dep-   PCET oxidation      (V vs SHE)
@@ -399,6 +401,8 @@ class RedoxProfile:
     pKa_MH_rad:  Optional[float] = None
     pKa_M:       Optional[float] = None
     pKa_M_plus:  Optional[float] = None
+    M_ox2:       Optional[GibbsResult] = None
+    E_ox2:       Optional[float] = None
 
     def apply_solvation(
         self,
@@ -453,7 +457,7 @@ class RedoxProfile:
 
         # Update g_total for every state that has the named solvation entry
         state_attrs = (
-            "M", "M_ox", "M_red", "MH_plus", "MH_rad",
+            "M", "M_ox", "M_ox2", "M_red", "MH_plus", "MH_rad",
             "M_deprot", "M_deprot_rad",
         )
         for attr in state_attrs:
@@ -470,6 +474,15 @@ class RedoxProfile:
                 )
 
         # Recompute all derived quantities from the updated g_total values
+        new.E_ox2 = None
+        if new.M_ox2 and new.M_ox:
+            a, b = new.M_ox2, new.M_ox
+            ga, gb = a.g_total, b.g_total
+            if a.mm_corr_available != b.mm_corr_available:
+                if a.mm_corr_available: ga -= a.g_corr
+                else: gb -= b.g_corr
+            new.E_ox2 = calc.reduction_potential(g_ox=ga, g_red=gb)
+
         new.E_ox = new.E_red = new.E_pcet_red = new.E_pcet_ox = None
         new.pKa_MH_plus = new.pKa_MH_rad = new.pKa_M = new.pKa_M_plus = None
 
@@ -694,7 +707,7 @@ def register_profile_records(profile: RedoxProfile, records: list[dict]) -> None
     can be skipped correctly.
     """
     for attr in (
-        "M", "M_ox", "M_red",
+        "M", "M_ox", "M_ox2", "M_red",
         "MH_plus", "MH_rad",
         "M_deprot", "M_deprot_rad",
     ):
@@ -1677,6 +1690,7 @@ class RedoxCalculator:
         conformer_explicit_langevin_friction_ps: float = 1.0,
         conformer_explicit_timestep_fs: float = 0.5,
         from_neutral_geometry: bool = False,
+        second_oxidation: bool = False,
 
     ) -> None:
         self.output_folder = output_folder
@@ -1707,6 +1721,7 @@ class RedoxCalculator:
         self.sp_dispersion = sp_dispersion
         self.rerun_spin_density = rerun_spin_density
         self.from_neutral_geometry = bool(from_neutral_geometry)
+        self.second_oxidation = bool(second_oxidation)
 
         # OpenMM conformer-dynamics solvent model.  The large-conformer branch
         # defaults to explicit CSPC/E water.  Set conformer_dynamics_solvent=
@@ -1917,6 +1932,7 @@ class RedoxCalculator:
         vertical_fallback_xyz: Optional[str] = None,
         vertical_fallback_g_corr: Optional[float] = None,
         vertical_fallback_corr_available: bool = True,
+        starting_xyz: Optional[str] = None,
     ) -> Optional[GibbsResult]:
 
         charge = int(mol_obj.get_charge())
@@ -1951,7 +1967,7 @@ class RedoxCalculator:
         # available, replace such a result with the vertical fallback.
         if (
             existing is not None
-            and label in ("M+", "M-")
+            and label in ("M+", "M-", "M++")
             and existing.is_fragmented
             and not existing.used_vertical_fallback
             and vertical_fallback_xyz
@@ -2008,13 +2024,14 @@ class RedoxCalculator:
 
             return existing
 
+        seed_xyz = starting_xyz or vertical_fallback_xyz
         if (
             self.from_neutral_geometry
-            and label in ("M+", "M-")
-            and vertical_fallback_xyz
+            and label in ("M+", "M-", "M++")
+            and seed_xyz
         ):
             _status("%s: skipping conformer search, optimising from neutral geometry", label)
-            seed = vlx.Molecule.read_xyz_string(vertical_fallback_xyz)
+            seed = vlx.Molecule.read_xyz_string(seed_xyz)
             seed.set_charge(charge)
             seed.set_multiplicity(mult)
         else:
@@ -3446,13 +3463,13 @@ class RedoxCalculator:
                     label, reason, n_comp_in, n_comp_opt,
                 )
 
-                if label in ("M+", "M-") and vertical_fallback_xyz:
+                if label in ("M+", "M-", "M++") and vertical_fallback_xyz:
                     vertical_fallback_reason = reason
                     used_vertical_fallback = True
                     final_xyz = vertical_fallback_xyz
                     _status(
                         "  [%s] VERTICAL FALLBACK: %s detected during charged-state "
-                        "optimisation; using the optimised neutral geometry for the "
+                        "optimisation; using the optimised fallback geometry for the "
                         "charged-state single-points.",
                         label,
                         reason,
@@ -3694,6 +3711,7 @@ class RedoxCalculator:
         input_data,
         file_tag: str = "",
         row_index: Optional[int] = None,
+        second_oxidation: Optional[bool] = None,
     ) -> RedoxProfile:
         """
         Compute the complete redox / pKa profile for a molecule.
@@ -3714,6 +3732,7 @@ class RedoxCalculator:
                 f"(q={mol_obj.get_charge()}, m={mol_obj.get_multiplicity()})"
             )
 
+        do_second = self.second_oxidation if second_oxidation is None else second_oxidation
         init_charge = int(mol_obj.get_charge())
         init_xyz = _xyz_block(mol_obj)
         profile = RedoxProfile()
@@ -3733,21 +3752,28 @@ class RedoxCalculator:
         log.info("Using file tag %s for formula %s", run_tag, run_formula)
 
         # ---- neutral, oxidised, reduced --------------------------------
-        for attr, lbl, dq in [
+        et_states = [
             ("M",    "M",  0),
             ("M_ox", "M+", 1),
             ("M_red","M-", -1),
-        ]:
+        ]
+        if do_second:
+            et_states.insert(2, ("M_ox2", "M++", 2))
+        for attr, lbl, dq in et_states:
+            if attr == "M_ox2" and profile.M_ox is None:
+                log.warning("Skipping second oxidation: first oxidation failed.")
+                continue
             _status("\n========== START ET state %s (%s) ==========" , lbl, attr)
             m_tmp = vlx.Molecule.read_xyz_string(init_xyz)
             m_tmp.set_charge(init_charge + dq)
             m_tmp.set_multiplicity(_valid_multiplicity(m_tmp, init_charge + dq))
 
-            neutral_res = profile.M if attr in ("M_ox", "M_red") else None
+            neutral_res = profile.M_ox if attr == "M_ox2" else (profile.M if attr in ("M_ox", "M_red") else None)
             res = self._get_or_compute_et_state(
                 m_tmp,
                 lbl,
                 file_tag=run_tag,
+                starting_xyz=profile.M.geometry_xyz if profile.M is not None else None,
                 vertical_fallback_xyz=(
                     neutral_res.geometry_xyz if neutral_res is not None else None
                 ),
@@ -3829,6 +3855,10 @@ class RedoxCalculator:
             return g_a, g_b
 
         # ---- reduction potentials --------------------------------------
+        if profile.M_ox2 and profile.M_ox:
+            g_ox2, g_ox = _normalise_pair(profile.M_ox2, profile.M_ox)
+            if g_ox2 is not None:
+                profile.E_ox2 = self.reduction_potential(g_ox=g_ox2, g_red=g_ox)
         if profile.M:
             if profile.M_ox:
                 g_ox, g_M = _normalise_pair(profile.M_ox, profile.M)
@@ -3948,6 +3978,7 @@ class RedoxCalculator:
 
         # ---- reduction potentials --------------------------------------
         pot_entries = [
+            ("E_ox2",      "M+ -> M++        (second ET oxidation)", ("M_ox2", "M_ox")),
             ("E_ox",       "M  ->  M+         (ET oxidation)",   ("M_ox",        "M")),
             ("E_red",      "M  ->  M-         (ET reduction)",   ("M",           "M_red")),
             ("E_pcet_red", "M  ->  MH         (PCET reduction)", ("M",           "MH_rad")),
@@ -3966,7 +3997,7 @@ class RedoxCalculator:
         # ---- per-state warnings ----------------------------------------
         _print0("")
         for attr in (
-            "M", "M_ox", "M_red", "MH_plus", "MH_rad",
+            "M", "M_ox", "M_ox2", "M_red", "MH_plus", "MH_rad",
             "M_deprot", "M_deprot_rad",
         ):
             res: Optional[GibbsResult] = getattr(profile, attr)
@@ -3976,7 +4007,7 @@ class RedoxCalculator:
                         f"  [WARNING] {attr}: fragmentation/rearrangement "
                         f"({res.vertical_fallback_reason}) occurred during "
                         "optimisation. The reported ET potential uses a VERTICAL "
-                        "FALLBACK at the optimised neutral geometry; it is not an "
+                        "FALLBACK at the optimised fallback geometry; it is not an "
                         "adiabatic potential."
                     )
                 else:
@@ -4203,6 +4234,18 @@ def _is_isomorphic(
     return False
 
 
+def _csv_bool(value, default: bool = False) -> bool:
+    """Parse optional CSV boolean; reject misspellings rather than silently changing workflow."""
+    if pd.isna(value) or str(value).strip() == "":
+        return default
+    token = str(value).strip().lower()
+    if token in {"true", "yes", "1", "1.0", "on"}:
+        return True
+    if token in {"false", "no", "0", "0.0", "off"}:
+        return False
+    raise ValueError(f"Invalid CSV boolean: {value!r}")
+
+
 def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
     """
     Process a DataFrame of molecules using exact all-atom connectivity
@@ -4223,6 +4266,12 @@ def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
             str(row.get("force_run", "False")).lower() in ("true", "1", "yes")
         )
 
+        import copy
+        row_calc = copy.copy(calc)
+        row_calc.second_oxidation = _csv_bool(row.get("second_oxidation"), calc.second_oxidation)
+        row_calc.from_neutral_geometry = _csv_bool(row.get("from_neutral_geometry"), calc.from_neutral_geometry)
+        if isinstance(calc, pKaCalculator) and row_calc.second_oxidation:
+            raise ValueError("second_oxidation requires RedoxCalculator, not pKaCalculator")
         reason = "[FORCE]" if force_run else "[NEW]"
 
         try:
@@ -4236,7 +4285,12 @@ def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
         # already_done = molecule_already_done(mol, records, ("M",))
         #
         # 2) Skip only if M, M+, and M- all exist:
-        already_done = molecule_already_done(mol, records, ("M", "M+", "M-"))
+        required = ("M", "M+", "M-", "M++") if row_calc.second_oxidation else ("M", "M+", "M-")
+        # Match charge as well as connectivity; different initial charges can share a graph.
+        state_map = existing_states_for_molecule(mol, records)
+        offsets = {"M": 0, "M+": 1, "M-": -1, "M++": 2}
+        already_done = all(any(r["charge"] == charge + offsets[lbl]
+                               for r in state_map.get(lbl, [])) for lbl in required)
 
         if already_done and not force_run:
             log.info("Skip (already completed): %.40s", smiles)
@@ -4251,7 +4305,7 @@ def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
         )
 
         try:
-            profile = calc.run(mol)
+            profile = row_calc.run(mol)
             if profile is not None and profile.M is not None:
                 register_profile_records(profile, records)
             else:
@@ -4280,7 +4334,8 @@ def monitor_csv(
     max_iterations   : int or None -- stop after N polls (None = run forever).
 
     CSV format: must have a ``smiles`` column; optional ``charge`` (int,
-    default 0) and ``force_run`` (bool, default False) columns.
+    default 0), ``force_run``, ``second_oxidation`` and
+    ``from_neutral_geometry`` columns. Blank optional flags inherit calculator defaults.
     """
     last_hash: Optional[str] = None
     iteration = 0
