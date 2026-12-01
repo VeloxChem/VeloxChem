@@ -137,7 +137,7 @@ getVacuumElectricPermittivityInSI()
 }
 
 double
-getAtomicUnitOfElectricPolarizibilityInSI()
+getAtomicUnitOfElectricPolarizabilityInSI()
 {
     // the atomic unit of electric polarizability: 1.648 777 274 36 e-41 [C^2 m^2 J^-1]
 

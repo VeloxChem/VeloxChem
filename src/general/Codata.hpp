@@ -117,7 +117,7 @@ double getVacuumElectricPermittivityInSI();
 
  @return the atomic unit of the electric polarizability.
  */
-double getAtomicUnitOfElectricPolarizibilityInSI();
+double getAtomicUnitOfElectricPolarizabilityInSI();
 
 /**
  Gets Avogadro constant.
