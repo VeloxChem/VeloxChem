@@ -1420,6 +1420,68 @@ class TestMolecule:
         mol = Molecule.read_smiles('CCO.C1CCCC1.c1ccccc1')
         assert mol.number_of_atoms() == 36
 
+    def test_align_principal_axes(self):
+
+        tol = 1.0e-10
+
+        # CHFClBr, a chiral molecule without symmetry
+        mol = Molecule.read_molecule_string(
+            """C   0.1   0.2  -0.1
+               H   0.0   0.0   1.1
+               F   1.3   0.1  -0.5
+               Cl -0.8   1.5  -0.7
+               Br -0.9  -1.6  -0.6""", 'angstrom')
+
+        def signed_volume(coords):
+            return np.linalg.det(coords[1:4] - coords[0])
+
+        ref_dist = mol.get_distance_matrix_in_angstrom()
+        ref_volume = signed_volume(mol.get_coordinates_in_bohr())
+
+        mol._align_principal_axes()
+        coords = mol.get_coordinates_in_bohr()
+
+        assert np.allclose(mol.center_of_mass_in_bohr(), np.zeros(3), tol,
+                           tol, False)
+        assert np.allclose(mol.get_distance_matrix_in_angstrom(), ref_dist,
+                           tol, tol, False)
+        # a proper rotation keeps the handedness
+        assert abs(signed_volume(coords) - ref_volume) < tol
+
+        imoms, axes = mol.moments_of_inertia(principal_axes=True)
+        assert imoms[0] < imoms[1] < imoms[2]
+        assert np.allclose(np.abs(axes), np.eye(3), tol, tol, False)
+
+    def test_read_smiles_aligns_principal_axes(self):
+
+        pytest.importorskip('rdkit')
+
+        # UFF leaves linear and planar molecules flat to about 1e-4 bohr
+        tol = 1.0e-3
+
+        mol = Molecule.read_smiles('[Ne]')
+        assert np.max(np.abs(mol.get_coordinates_in_bohr())) < tol
+
+        mol = Molecule.read_smiles('O=C=O')
+        coords = mol.get_coordinates_in_bohr()
+        assert np.max(np.abs(coords[:, 1:])) < tol
+        assert np.max(np.abs(coords[:, 0])) > 1.0
+
+        mol = Molecule.read_smiles('c1ccc2ccccc2c1')
+        coords = mol.get_coordinates_in_bohr()
+        extent = np.max(coords, axis=0) - np.min(coords, axis=0)
+        assert extent[0] > extent[1] > 1.0
+        assert extent[2] < tol
+
+        mol = Molecule.read_smiles('CCCCCC')
+        imoms, axes = mol.moments_of_inertia(principal_axes=True)
+        assert np.allclose(np.abs(axes), np.eye(3), tol, tol, False)
+
+        # every component is aligned and they are placed along x
+        mol = Molecule.read_smiles('c1ccccc1.c1ccccc1')
+        coords = mol.get_coordinates_in_bohr()
+        assert np.max(np.abs(coords[:, 2])) < tol
+
     def test_read_smiles_with_reorder_hydrogens(self):
 
         pytest.importorskip('rdkit')

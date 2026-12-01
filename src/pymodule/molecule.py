@@ -140,6 +140,12 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
     """
     Reads molecule from SMILES string.
 
+    The generated coordinates of each component are aligned with its
+    principal axes of inertia, the axis of the smallest moment along x and of
+    the largest along z. The default view of py3Dmol, used by show, looks
+    along the z axis with x horizontal, and then shows the longest extent of
+    the molecule across the view and a planar molecule face on.
+
     :param smiles_str:
         The SMILES string.
     :param reorder_hydrogens:
@@ -159,6 +165,11 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
             for sub_smiles_str in smiles_str.split('.')
         ]
         sub_mols = [Molecule.read_xyz_string(xyz) for xyz in sub_xyzs]
+
+        # each component is aligned on its own; the loop below only translates
+        # the components, placing them side by side along x
+        for sub_mol in sub_mols:
+            sub_mol._align_principal_axes()
 
         mol = sub_mols[0]
         for sub_mol in sub_mols[1:]:
@@ -183,6 +194,7 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
                                      optimize=True,
                                      reorder_hydrogens=reorder_hydrogens)
         mol = Molecule.read_xyz_string(xyz)
+        mol._align_principal_axes()
 
     mol_chg = Molecule.smiles_formal_charge(smiles_str)
     mol.set_charge(mol_chg)
@@ -1722,6 +1734,41 @@ def _Molecule_is_linear(self):
         return False
 
 
+def _Molecule_align_principal_axes(self):
+    """
+    Moves the center of mass to the origin and rotates the molecule so that
+    its principal axes of inertia, in the order of increasing moment, lie
+    along x, y and z.
+
+    The axis of the smallest moment runs along the longest extent of the
+    molecule and the axis of the largest moment along the shortest one. A
+    linear molecule therefore lies on the x axis, a planar molecule in the xy
+    plane, and an atom sits at the origin.
+    """
+
+    coords = self.get_coordinates_in_bohr()
+    center_of_mass = self.center_of_mass_in_bohr()
+
+    # rows of Ivecs are the principal axes in the order of increasing moment;
+    # within a degenerate moment (linear, symmetric and spherical tops, an
+    # atom) numpy.linalg.eigh still returns orthonormal axes
+    Ivals, Ivecs = self.moments_of_inertia(principal_axes=True)
+
+    # NOTE: the z axis is built as the cross product of x and y, not taken
+    # from Ivecs. The sign of each eigenvector is arbitrary, and a matrix of
+    # determinant -1 would reflect the molecule and turn a chiral molecule
+    # into its enantiomer.
+    x_axis = Ivecs[0]
+    y_axis = Ivecs[1]
+    z_axis = np.cross(x_axis, y_axis)
+    rotation_mat = np.array([x_axis, y_axis, z_axis])
+
+    new_coords = np.matmul(coords - center_of_mass, rotation_mat.T)
+
+    for i in range(self.number_of_atoms()):
+        self.set_atom_coordinates(i, new_coords[i])
+
+
 def _Molecule_get_aufbau_alpha_occupation(self, n_mo, basis=None):
     """
     Gets occupation numbers for alpha spin based on the aufbau principle.
@@ -2248,6 +2295,7 @@ Molecule.get_xyz_string = _Molecule_get_xyz_string
 Molecule.write_xyz_file = _Molecule_write_xyz_file
 Molecule.moments_of_inertia = _Molecule_moments_of_inertia
 Molecule.is_linear = _Molecule_is_linear
+Molecule._align_principal_axes = _Molecule_align_principal_axes
 Molecule.get_aufbau_alpha_occupation = _Molecule_get_aufbau_alpha_occupation
 Molecule.get_aufbau_beta_occupation = _Molecule_get_aufbau_beta_occupation
 Molecule.get_aufbau_occupation = _Molecule_get_aufbau_occupation
