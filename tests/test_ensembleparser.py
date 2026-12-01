@@ -165,6 +165,36 @@ class TestEnsembleParser:
                 ]
                 assert "@polarizabilities\n" in pot_text
 
+    def test_pspc_pe_potfile_round_trip(self, tmp_path):
+        from veloxchem.veloxchemlib import (bohr_in_angstrom,
+                                            fika_classical_charges,
+                                            fika_polarizable_sites)
+
+        ens_parser = EnsembleParser()
+        ens_parser.ostream.mute()
+        snapshot = ens_parser.structures(
+            pdb_file=make_simple_tip3_pdb(tmp_path),
+            qm_region="resname LIG",
+            pe_cutoff=3.0,
+        )[0]
+
+        writer = EmbeddingPotfileWriter()
+        writer.ostream.mute()
+        writer.set_env_models(pe_model="PSPC")
+        text = writer.render_potfile(snapshot)
+
+        system = FikaPotfileReader().read({"type": "string", "text": text})
+        assert system.number_of_residues(True) == 1
+        assert fika_classical_charges(system)[0] == [-0.669, 0.3345, 0.3345]
+
+        # The hydrogens are written with zero polarizabilities, so the
+        # oxygen is the only polarizable site.
+        positions, alphas, owners = fika_polarizable_sites(system)
+        assert np.allclose(positions,
+                           np.array([[2.0, 0.0, 0.0]]) / bohr_in_angstrom())
+        assert alphas == pytest.approx([9.72])
+        assert owners == [0]
+
     def test_tip3_npe_only_pot_files(self, tmp_path):
         from veloxchem.veloxchemlib import mpi_master
 
