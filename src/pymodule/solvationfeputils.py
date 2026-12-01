@@ -637,9 +637,11 @@ def _classify_force(force, system, solute_indices, positions, charges, in_variab
     if isinstance(force, mm.CustomExternalForce):
         if not in_variable:
             particle_terms = {force.getParticleParameters(k)[0]: k for k in range(force.getNumParticles())}
-            if solute <= set(particle_terms):
+            # A field force may leave out uncharged atoms: they count as a zero parameter
+            if all(a in particle_terms or abs(q) < 1e-6 for a, q in zip(solute_indices, charges)):
                 for p in range(force.getNumPerParticleParameters()):
-                    values = np.array([force.getParticleParameters(particle_terms[a])[1][p] for a in solute_indices])
+                    values = np.array([force.getParticleParameters(particle_terms[a])[1][p] if a in particle_terms
+                                       else 0.0 for a in solute_indices])
                     if np.allclose(values, charges, rtol=0.0, atol=1e-6):
                         return {'category': 'charge-coupled', 'parameter': p,
                                 'detail': f'per-particle parameter "{force.getPerParticleParameterName(p)}" equals '
