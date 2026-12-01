@@ -76,7 +76,7 @@ class EnsembleDriver:
     Instance variables:
         - pe_models: Dictionary of available PE models (e.g., SEP, PSPC, CP3).
         - npe_models: Dictionary of available NPE models (e.g., tip3p, ff19sb).
-        - pe_model: Selected PE model dictctionary.
+        - pe_model: Selected PE model dictionary.
         - npe_model: Selected NPE model dictionary.
         - grid_level: The accuracy level of DFT grid.
         - xcfun: The XC functional.

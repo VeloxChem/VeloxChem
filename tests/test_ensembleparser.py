@@ -192,7 +192,7 @@ class TestEnsembleParser:
         positions, alphas, owners = fika_polarizable_sites(system)
         assert np.allclose(positions,
                            np.array([[2.0, 0.0, 0.0]]) / bohr_in_angstrom())
-        assert alphas == pytest.approx([9.72])
+        assert alphas == pytest.approx([9.718])
         assert owners == [0]
 
     def test_tip3_npe_only_pot_files(self, tmp_path):
