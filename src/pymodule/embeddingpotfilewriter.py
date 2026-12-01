@@ -284,7 +284,15 @@ class EmbeddingPotfileWriter:
             self,
             pe_model: str | list[str] | tuple[str, ...] | None = None,
             npe_model: str | list[str] | tuple[str, ...] | None = None):
-        """Select the PE and/or NPE parameter models used for writing."""
+        """
+        Select the PE and/or NPE parameter models used for writing.
+
+        The parameters of several models are merged. An atom of a residue
+        defined by more than one model must have the same parameters in
+        each; otherwise a ValueError is raised. SEP and PSPC both define
+        water (WAT, HOH, SOL) with different parameters, so they cannot be
+        combined.
+        """
         if pe_model is None and npe_model is None:
             raise ValueError(
                 "At least one of pe_model or npe_model must be provided.")

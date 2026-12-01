@@ -74,7 +74,7 @@ class EnsembleDriver:
         The output stream.
 
     Instance variables:
-        - pe_models: Dictionary of available PE models (e.g., SEP, CP3).
+        - pe_models: Dictionary of available PE models (e.g., SEP, PSPC, CP3).
         - npe_models: Dictionary of available NPE models (e.g., tip3p, ff19sb).
         - pe_model: Selected PE model dictctionary.
         - npe_model: Selected NPE model dictionary.
@@ -93,12 +93,15 @@ class EnsembleDriver:
         """
         Initializes the ensemble driver.
 
-        PE (SEP/CP3) and NPE (TIP3P/ff19sb) parameter tables are read from the
-        ``database/environment_parameters`` directory.
+        PE (SEP/PSPC/CP3) and NPE (TIP3P/ff19sb) parameter tables are read
+        from the ``database/environment_parameters`` directory.
 
         See this reference, Figure 4, for a summary of
         an overview of SEP/CP3 parametrizations:
         https://doi.org/10.1021/acs.jctc.5c01719
+
+        PSPC is the polarizable SPC water model of Ahlstrom et al.:
+        https://doi.org/10.1080/00268978900102361
         """
         if comm is None:
             comm = MPI.COMM_WORLD
@@ -719,8 +722,8 @@ class EnsembleDriver:
             (by default the radii of default_fika_switching in fikaembedding)
             on the permanent-charge and induced-dipole interactions of pairs of
             different residues, and needs isotropic PE polarizabilities (those
-            of the SEP and CP3 models are); an anisotropic polarizability in a
-            potfile is an error.
+            of the SEP, PSPC and CP3 models are); an anisotropic
+            polarizability in a potfile is an error.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
         :param pe_options: (dict)

@@ -121,8 +121,8 @@ class EmbeddingParser(TrajectoryParserBase):
         :param filename:
             Output potential-file path.
         :param pe_model:
-            PE model name or sequence of names, such as ``"SEP"`` or
-            ``["CP3", "SEP"]``.
+            PE model name or sequence of names, such as ``"SEP"``,
+            ``"PSPC"`` or ``["CP3", "SEP"]``.
         :param npe_model:
             NPE model name or sequence of names, such as ``"tip3p"`` or
             ``["ff19sb", "tip3p"]``.
