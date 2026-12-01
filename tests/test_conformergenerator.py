@@ -3,6 +3,7 @@ from mpi4py import MPI
 import pytest
 
 from veloxchem.conformergenerator import ConformerGenerator
+from veloxchem.errorhandler import VeloxChemError
 from veloxchem.molecule import Molecule
 
 pytest.importorskip("openmm")
@@ -118,6 +119,23 @@ class TestConformerGenerator:
             else:
                 for suffix in ['.xml', '.pdb']:
                     top_fpath.with_suffix(suffix).unlink()
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason="pytest.raises only valid in serial")
+    def test_freeze_atoms_checked_before_resp(self):
+
+        molecule = Molecule.read_smiles('CCO')
+        natoms = molecule.number_of_atoms()
+
+        # resp_charges stays True: the check comes before the RESP charges
+        for freeze_atoms in ([0], [natoms + 1], [1.0], [True]):
+            conf = ConformerGenerator()
+            conf.ostream.mute()
+            conf.freeze_atoms = freeze_atoms
+            with pytest.raises(VeloxChemError,
+                               match=('freeze_atoms must hold 1-based atom '
+                                      f'indices from 1 to {natoms}')):
+                conf.generate(molecule)
 
     def test_conformergenerator_with_macrocycle(self):
 

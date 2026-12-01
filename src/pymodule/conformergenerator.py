@@ -76,7 +76,7 @@ class ConformerGenerator:
         - partial_charges: The partial charges of the molecule.
         - resp_charges: If RESP charges should be computed when partial_charges is not set.
         - resp_charges_driver: The RESP charges driver.
-        - freeze_atoms: The list of atom indices to freeze during optimization and rotatable bond detection.
+        - freeze_atoms: The list of atom indices (1-based) to freeze during optimization and rotatable bond detection.
         - save_xyz_files: If the selected conformers should be saved as xyz files.
         - save_path: The folder for saving the xyz files.
         - em_tolerance: The tolerance for energy minimization.
@@ -136,7 +136,7 @@ class ConformerGenerator:
         self.partial_charges = None
         self.resp_charges = True
         self.resp_charges_driver = RespChargesDriver()
-        self.freeze_atoms = None  # list of atom indices to freeze during optimization and rotatable bond detection
+        self.freeze_atoms = None  # list of atom indices (1-based) to freeze during optimization and rotatable bond detection
 
         self.save_xyz_files = False
         self.save_path = None
@@ -1173,6 +1173,19 @@ class ConformerGenerator:
         # sanity check
         if self.implicit_solvent_model is not None:
             self.use_gromacs_files = False
+
+        # The rotatable-bond filter compares freeze_atoms with 1-based bond
+        # indices, and _minimize_energy subtracts 1 for OpenMM. The indices
+        # are checked here, before the RESP charges are computed.
+        if self.freeze_atoms is not None:
+            natoms = molecule.number_of_atoms()
+            for atom_idx in self.freeze_atoms:
+                assert_msg_critical(
+                    isinstance(atom_idx, (int, np.integer)) and
+                    not isinstance(atom_idx, bool) and
+                    1 <= atom_idx <= natoms,
+                    'ConformerGenerator: freeze_atoms must hold 1-based ' +
+                    f'atom indices from 1 to {natoms}; got {atom_idx!r}')
 
         conf_gen_t0 = time.time()
 
