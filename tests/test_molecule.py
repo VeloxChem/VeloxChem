@@ -1561,6 +1561,16 @@ class TestMolecule:
                         bohr_in_angstrom())
         assert np.min(dist_in_bohr[between_components]) > 10.0 - 1.0e-8
 
+    def test_read_smiles_finds_no_bonds_between_large_atoms(self):
+
+        pytest.importorskip('rdkit')
+
+        # get_connectivity_matrix takes Cs-Cs and Rb-Rb within about 12.0 and
+        # 10.8 bohr as bonded, more than the 10 bohr gap between components
+        for smiles in ['[Cs+].[Cs+].[O-2]', '[Rb+].[Rb+]', '[Ba+2].[Ba+2]']:
+            mol = Molecule.read_smiles(smiles)
+            assert not np.any(mol.get_connectivity_matrix())
+
     def test_read_smiles_with_reorder_hydrogens(self):
 
         pytest.importorskip('rdkit')

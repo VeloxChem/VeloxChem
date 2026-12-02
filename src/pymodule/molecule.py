@@ -209,10 +209,22 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
             center_b = sub_mol.center_of_mass_in_bohr()
             coords_b = sub_mol.get_coordinates_in_bohr()
 
+            # NOTE: get_connectivity_matrix takes atoms within 1.3 times the
+            # sum of their covalent radii as bonded, which exceeds 10 bohr for
+            # large atoms (12.0 bohr for Cs-Cs). The gap of 10 bohr along x is
+            # widened beyond that distance for the largest radius on each
+            # side, so that no bond is found between components. The H-H
+            # distance of get_connectivity_matrix (1.8 times the sum of the
+            # radii) is below 10 bohr.
+            largest_bond_in_bohr = 1.3 * (
+                np.max(mol.covalent_radii_to_numpy()) +
+                np.max(sub_mol.covalent_radii_to_numpy()))
+            gap_in_bohr = max(10.0, largest_bond_in_bohr + 1.0)
+
             translate = center_a - center_b
             translate[0] += np.max(coords_a[:, 0]) - center_a[0]
             translate[0] += center_b[0] - np.min(coords_b[:, 0])
-            translate[0] += 10.0  # add a space of 10 Bohr
+            translate[0] += gap_in_bohr
 
             for idx in range(coords_b.shape[0]):
                 sub_mol.set_atom_coordinates(idx, coords_b[idx] + translate)
