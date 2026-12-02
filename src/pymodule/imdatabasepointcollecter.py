@@ -124,6 +124,9 @@ class IMDatabasePointCollecter:
         - consider_locality: False -->  This key_word allows the constraint optimization part to allow more constraints to be considered to keep the optimized
                                         molecule closer to the current molecule. This might lead to more contamination of the interpolation database, should be
                                         used when system is not improving without stricter locality constraints!
+
+        - constrain_rotatable_bonds: Freeze one dihedral per detected rotatable bond during point-correlation
+                                     optimization, including locality retries. Default: False.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -276,6 +279,7 @@ class IMDatabasePointCollecter:
         self.dynamics_settings_interpolation_run = None
         self.sampled_molecules = None
         self.consider_locality = False
+        self.constrain_rotatable_bonds = False
 
         self.opt_mols_org_mol_swap = {}
 
@@ -2802,44 +2806,12 @@ class IMDatabasePointCollecter:
                             constraints.append(dih)
 
                     main_constraint_list.extend(constraints)
-                    full_z = (
-                        self.root_z_matrix[state_to_optim]["bonds"]
-                        + self.root_z_matrix[state_to_optim]["angles"]
-                        + self.root_z_matrix[state_to_optim]["dihedrals"]
-                        + self.root_z_matrix[state_to_optim]["impropers"]
-                    )
-
-                    coord_to_idx = {
-                        tuple(int(x) for x in coord): idx
-                        for idx, coord in enumerate(full_z)
-                    }
-
+                    z_matrix = self.root_z_matrix[state_to_optim]
                     b_matrix = self.impes_drivers[state_to_optim].impes_coordinate.b_matrix
-
-                    if len(main_constraint_list) > 2:
-
-                        constraint_mask = []
-                        active_rows = []
-                        for pos, coord in enumerate(main_constraint_list):
-                            coord = tuple(int(x) for x in coord)
-                            if coord not in coord_to_idx:
-                                continue
-                            row = b_matrix[coord_to_idx[coord], :]
-                            if np.linalg.norm(row) <= 1.0e-12:
-                                continue
-                            # Always keep the primary constraint.
-                            if pos == 0:
-                                constraint_mask.append(coord)
-                                active_rows.append(row)
-                                continue
-                            B_active = np.asarray(active_rows, dtype=np.float64)
-                            eta, _, _ = self.candidate_independence_eta(B_active, row)
-                            if eta > 0.3:
-                                constraint_mask.append(coord)
-                                active_rows.append(row)
-
-                    else:
-                        constraint_mask = main_constraint_list.copy()
+                    rotatable_bonds = self.impes_drivers[state_to_optim].symmetry_information[5]
+                    constraint_mask = self._filter_optimization_constraints(
+                        main_constraint_list, z_matrix, b_matrix,
+                        rotatable_bonds, filter_small=False)
                     self.ostream.print_blank()
                     self.ostream.print_info("Selected constraints for the optimization: ")
                     self.ostream.print_line(f"Filtered constraints: {constraint_mask}")
@@ -2908,32 +2880,9 @@ class IMDatabasePointCollecter:
                                 break
 
                             guarded_constraints = list(dict.fromkeys(main_constraint_list + fallback_constraints[:increasing_DOFs]))
-                            # determine constraint coupling:
-                            masks = []
-
-                            for coord_idx, coord in enumerate(self.root_z_matrix[state_to_optim]['bonds'] + self.root_z_matrix[state_to_optim]['angles'] + self.root_z_matrix[state_to_optim]['dihedrals'] + self.root_z_matrix[state_to_optim]['impropers']):
-                                if coord in guarded_constraints:
-                                    masks.append(coord_idx)
-
-                            constraint_mask = []
-                            active_rows = []
-                            for pos, coord in enumerate(guarded_constraints):
-                                coord = tuple(int(x) for x in coord)
-                                if coord not in coord_to_idx:
-                                    continue
-                                row = b_matrix[coord_to_idx[coord], :]
-                                if np.linalg.norm(row) <= 1.0e-12:
-                                    continue
-                                # Always keep the primary constraint.
-                                if pos == 0:
-                                    constraint_mask.append(coord)
-                                    active_rows.append(row)
-                                    continue
-                                B_active = np.asarray(active_rows, dtype=np.float64)
-                                eta, _, _ = self.candidate_independence_eta(B_active, row)
-                                if eta > 0.3:
-                                    constraint_mask.append(coord)
-                                    active_rows.append(row)
+                            constraint_mask = self._filter_optimization_constraints(
+                                guarded_constraints, z_matrix, b_matrix,
+                                rotatable_bonds)
 
                             if isinstance(drivers[0], ScfRestrictedDriver) or isinstance(drivers[0], ScfUnrestrictedDriver):
                                 current_basis = MolecularBasis.read(molecule, current_basis.get_main_basis_label())
@@ -3044,6 +2993,69 @@ class IMDatabasePointCollecter:
                 self.add_point(state_specific_molecules, self.non_core_symmetry_groups)
                 self.last_point_added = self.point_checker - 1
                 self.point_checker = 0
+
+    def _filter_optimization_constraints(self, constraints, z_matrix, b_matrix,
+                                         rotatable_bonds, filter_small=True):
+        """Filter optional constraints while retaining requested rotor locks.
+
+        Rotor locks use one valid proper dihedral per central bond, preferring
+        an already selected coordinate. They bypass the independence heuristic
+        and are included before optional coordinates in both optimization paths.
+        All coordinate and bond indices are zero-based.
+        """
+        if not self.constrain_rotatable_bonds and not filter_small and len(constraints) <= 2:
+            return constraints.copy()
+
+        full_z = (z_matrix['bonds'] + z_matrix['angles']
+                  + z_matrix['dihedrals'] + z_matrix['impropers'])
+        coord_to_idx = {tuple(int(x) for x in coord): idx
+                        for idx, coord in enumerate(full_z)}
+        constraints = [tuple(int(x) for x in coord) for coord in constraints]
+        constraint_mask = []
+        active_rows = []
+
+        if self.constrain_rotatable_bonds:
+            dihedrals = [tuple(int(x) for x in dih) for dih in z_matrix['dihedrals']]
+            candidates = list(dict.fromkeys(
+                [coord for coord in constraints if coord in dihedrals] + dihedrals))
+            bonds = dict.fromkeys(tuple(sorted(int(x) for x in bond))
+                                  for bond in rotatable_bonds)
+            for bond in bonds:
+                for dih in candidates:
+                    if tuple(sorted(dih[1:3])) != bond:
+                        continue
+                    row = b_matrix[coord_to_idx[dih], :]
+                    if np.isfinite(row).all() and np.linalg.norm(row) > 1.0e-12:
+                        constraint_mask.append(dih)
+                        active_rows.append(row)
+                        break
+                else:
+                    raise ValueError(
+                        'Cannot constrain rotatable bond '
+                        f'{bond} (zero-based): no valid dihedral in the Z-matrix.')
+
+        for pos, coord in enumerate(constraints):
+            if self.constrain_rotatable_bonds and coord in constraint_mask:
+                continue
+            if coord not in coord_to_idx:
+                continue
+            row = b_matrix[coord_to_idx[coord], :]
+            if self.constrain_rotatable_bonds and not np.isfinite(row).all():
+                continue
+            if np.linalg.norm(row) <= 1.0e-12:
+                continue
+            # Always keep the primary constraint.
+            if pos == 0:
+                constraint_mask.append(coord)
+                active_rows.append(row)
+                continue
+            eta, _, _ = self.candidate_independence_eta(
+                np.asarray(active_rows, dtype=np.float64), row)
+            if eta > 0.3:
+                constraint_mask.append(coord)
+                active_rows.append(row)
+
+        return constraint_mask
 
     def normalize_constraint_rows(self, Bc, eps=1e-14):
         """
