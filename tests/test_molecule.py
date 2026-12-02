@@ -1482,6 +1482,85 @@ class TestMolecule:
         coords = mol.get_coordinates_in_bohr()
         assert np.max(np.abs(coords[:, 2])) < tol
 
+    def test_smiles_to_xyz_embeds_again_when_bonds_differ(self, monkeypatch):
+
+        pytest.importorskip('rdkit')
+        from rdkit.Chem import AllChem
+
+        embed_calls = []
+        original_embed = AllChem.EmbedMolecule
+
+        def counting_embed(*args, **kwargs):
+            embed_calls.append(1)
+            return original_embed(*args, **kwargs)
+
+        # the first geometry is taken to have no bonds, the second is checked
+        # with the real connectivity
+        conn_calls = []
+        original_conn = Molecule.get_connectivity_matrix
+
+        def first_without_bonds(mol, *args, **kwargs):
+            conn_calls.append(1)
+            conn = original_conn(mol, *args, **kwargs)
+            if len(conn_calls) == 1:
+                return np.zeros_like(conn)
+            return conn
+
+        monkeypatch.setattr(AllChem, 'EmbedMolecule', counting_embed)
+        monkeypatch.setattr(Molecule, 'get_connectivity_matrix',
+                            first_without_bonds)
+
+        xyz = Molecule.smiles_to_xyz('CCO')
+
+        assert len(embed_calls) == 2
+        assert int(xyz.splitlines()[0]) == 9
+
+    def test_smiles_to_xyz_warns_when_no_geometry_has_the_smiles_bonds(
+            self, monkeypatch, capsys):
+
+        pytest.importorskip('rdkit')
+        from rdkit.Chem import AllChem
+
+        embed_calls = []
+        original_embed = AllChem.EmbedMolecule
+
+        def counting_embed(*args, **kwargs):
+            embed_calls.append(1)
+            return original_embed(*args, **kwargs)
+
+        original_conn = Molecule.get_connectivity_matrix
+
+        def without_bonds(mol, *args, **kwargs):
+            return np.zeros_like(original_conn(mol, *args, **kwargs))
+
+        monkeypatch.setattr(AllChem, 'EmbedMolecule', counting_embed)
+        monkeypatch.setattr(Molecule, 'get_connectivity_matrix', without_bonds)
+
+        xyz = Molecule.smiles_to_xyz('CCO')
+
+        assert len(embed_calls) == 10
+        assert int(xyz.splitlines()[0]) == 9
+        assert 'bonds found from the atom distances differ' in (
+            capsys.readouterr().out)
+
+    def test_read_smiles_keeps_components_apart(self):
+
+        pytest.importorskip('rdkit')
+
+        smiles_list = ['CCCCCCCCCC', 'c1ccccc1', 'O']
+        mol = Molecule.read_smiles('.'.join(smiles_list))
+
+        sizes = [
+            Molecule.read_smiles(smiles).number_of_atoms()
+            for smiles in smiles_list
+        ]
+        component = np.repeat(np.arange(len(sizes)), sizes)
+        between_components = component[:, None] != component[None, :]
+
+        dist_in_bohr = (mol.get_distance_matrix_in_angstrom() /
+                        bohr_in_angstrom())
+        assert np.min(dist_in_bohr[between_components]) > 10.0 - 1.0e-8
+
     def test_read_smiles_with_reorder_hydrogens(self):
 
         pytest.importorskip('rdkit')

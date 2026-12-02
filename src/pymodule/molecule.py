@@ -76,6 +76,11 @@ def _Molecule_smiles_to_xyz(smiles_str,
     """
     Converts SMILES string to xyz string.
 
+    The molecule is embedded up to 10 times, until the bonds found from the
+    atom distances (Molecule.get_connectivity_matrix) are the bonds of the
+    SMILES string. If no geometry passes, a warning is printed and the last
+    geometry is returned.
+
     :param smiles_str:
         The SMILES string.
     :param optimize:
@@ -96,12 +101,37 @@ def _Molecule_smiles_to_xyz(smiles_str,
 
         mol_bare = Chem.MolFromSmiles(smiles_str)
         mol_full = Chem.AddHs(mol_bare)
+        bonds_from_smiles = Chem.GetAdjacencyMatrix(mol_full)
 
         use_random_coords = (mol_full.GetNumConformers() == 0)
-        AllChem.EmbedMolecule(mol_full, useRandomCoords=use_random_coords)
 
-        if optimize:
-            AllChem.UFFOptimizeMolecule(mol_full)
+        # NOTE: an embedded and UFF-optimized geometry can have atom distances
+        # that do not match the bonds of the SMILES string, for example two
+        # hydrogens 0.6 Angstrom apart. UFFOptimizeMolecule does not report
+        # this: it returns 1 (not converged within maxIters) for good
+        # geometries as well. A geometry is accepted only when
+        # get_connectivity_matrix finds the bonds of the SMILES string;
+        # otherwise the molecule is embedded again.
+        # For some SMILES no attempt passes, for example SF6 and cisplatin,
+        # where UFF has no atom type for the central atom.
+        max_attempts = 10
+        for _ in range(max_attempts):
+            AllChem.EmbedMolecule(mol_full, useRandomCoords=use_random_coords)
+
+            if optimize:
+                AllChem.UFFOptimizeMolecule(mol_full)
+
+            bonds_from_geometry = Molecule.read_xyz_string(
+                Chem.MolToXYZBlock(mol_full)).get_connectivity_matrix()
+            if np.array_equal(bonds_from_geometry, bonds_from_smiles):
+                break
+        else:
+            warn_msg = '* Warning * Molecule.smiles_to_xyz: '
+            warn_msg += f'In {max_attempts} generated geometries of '
+            warn_msg += f'{smiles_str}, the bonds found from the atom '
+            warn_msg += 'distances differ from the bonds of the SMILES string. '
+            warn_msg += 'The last geometry is returned; check it before use.\n'
+            print(warn_msg)
 
         if hydrogen:
             if reorder_hydrogens:
