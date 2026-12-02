@@ -8,9 +8,12 @@ dependencies:
   - cxx-compiler
   - eigen
   - libboost-headers
-  - mpich
   - mpi4py
   - numpy
+
+  # choose MPI backend
+  - openmpi
+  # - mpich
 
   # choose NumPy backend
   # option 1: use OpenBLAS with OpenMP
@@ -24,7 +27,7 @@ dependencies:
   - setuptools
   - wheel
   - pybind11-global
-  - python>=3.10
+  - python>=3.11
   - psutil
   - pytest
   - pytest-cov
@@ -34,7 +37,8 @@ dependencies:
   - rdkit
   - dftd4-python
   - geometric
-  - libxc>=7.0.0
+  - networkx
+  - libxc=7.*=cpu_*
   - clang-format
   - yapf
   - toml

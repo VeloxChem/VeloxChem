@@ -14,7 +14,7 @@ from veloxchem.lreigensolver import LinearResponseEigenSolver
 class TestNTO:
 
     def run_nto(self, inpfile, xcfun_label, ref_eig_vals, ref_nto_lambdas,
-                ref_nto_cube_vals, ref_dens_cube_vals, flag):
+                ref_nto_cube_vals, ref_dens_cube_vals, flag, ri):
 
         task = MpiTask([str(inpfile), None])
         task.input_dict['scf']['checkpoint_file'] = None
@@ -25,9 +25,15 @@ class TestNTO:
         # run SCF
 
         scf_drv = ScfRestrictedDriver(task.mpi_comm, task.ostream)
+        scf_drv.ri = ri
         scf_drv.update_settings(task.input_dict['scf'],
                                 task.input_dict['method_settings'])
         scf_results = scf_drv.compute(task.molecule, task.ao_basis)
+
+        if scf_drv.rank == mpi_master():
+            if ri:
+                assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+                assert not scf_results['ri_fallback']
 
         # run TDA/RPA
 
@@ -118,7 +124,8 @@ class TestNTO:
 
         task.mpi_comm.barrier()
 
-    def test_nto_tda(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_nto_tda(self, ri):
 
         here = Path(__file__).parent
         inpfile = here / 'data' / 'c2h4.inp'
@@ -229,10 +236,21 @@ class TestNTO:
         dens_cube_vals = np.array([float(x) for x in raw_vals.split()])
         dens_cube_vals = dens_cube_vals.reshape(nstates * 2, -1)
 
-        self.run_nto(inpfile, xcfun_label, eig_vals, nto_lambdas, nto_cube_vals,
-                     dens_cube_vals, 'tda')
+        eig_vals = {
+            False: eig_vals,
+            True: np.array(
+                [0.31645072, 0.34675141, 0.34866307, 0.35832620, 0.38625852])
+        }[ri]
+        nto_lambdas = {
+            False: nto_lambdas,
+            True: np.array([0.939996, 0.657976, 0.998597, 0.660069, 0.611129])
+        }[ri]
 
-    def test_nto_rpa(self):
+        self.run_nto(inpfile, xcfun_label, eig_vals, nto_lambdas, nto_cube_vals,
+                     dens_cube_vals, 'tda', ri)
+
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_nto_rpa(self, ri):
 
         here = Path(__file__).parent
         inpfile = here / 'data' / 'c2h4.inp'
@@ -299,49 +317,55 @@ class TestNTO:
         nto_cube_vals = nto_cube_vals.reshape(nstates * 2, -1)
 
         raw_vals = """
-           -2.90190e-05  -2.90190e-05  -1.28491e-04
-           -5.62718e-05  -5.62718e-05  -4.15115e-04
-           -7.67176e-05  -7.67176e-05  -1.81100e-04
-           -1.00246e-04  -1.00246e-04  -4.45388e-04
-            3.38531e-05   3.38531e-05   2.42054e-04
-            6.48336e-05   6.48336e-05   2.64405e-04
-            9.49380e-05   9.49380e-05   8.65055e-04
-            1.20815e-04   1.20815e-04   8.44361e-04
-           -2.55384e-03  -2.55384e-03  -2.82839e-03
-           -2.45412e-03  -2.45412e-03  -2.70607e-03
-           -5.04742e-03  -5.04742e-03  -5.92456e-03
-           -4.84917e-03  -4.84917e-03  -5.65868e-03
-            7.37806e-05   7.37806e-05   6.50915e-04
-            7.71850e-05   7.71850e-05   6.20781e-04
-            1.20455e-04   1.20455e-04   1.12571e-03
-            1.20853e-04   1.20853e-04   1.06480e-03
-           -9.35000e-04  -9.35000e-04  -1.16864e-03
-           -8.97194e-04  -8.97194e-04  -1.11320e-03
-           -3.57282e-03  -3.57282e-03  -4.43632e-03
-           -3.43012e-03  -3.43012e-03  -4.22891e-03
-            3.16751e-04   3.16751e-04   5.19480e-04
-            2.89827e-04   2.89827e-04   4.56550e-04
-            2.67603e-04   2.67603e-04   4.29115e-04
-            2.45298e-04   2.45298e-04   3.77157e-04
-           -9.15314e-04  -9.15314e-04  -1.14688e-03
-           -8.78782e-04  -8.78782e-04  -1.09781e-03
-           -3.51135e-03  -3.51135e-03  -4.36264e-03
-           -3.37155e-03  -3.37155e-03  -4.16365e-03
-            5.56773e-04   5.56773e-04   6.75673e-04
-            2.13204e-03   2.13204e-03   2.55907e-03
-            5.34839e-04   5.34839e-04   6.54947e-04
-            2.04606e-03   2.04606e-03   2.44922e-03
-           -1.00391e-02  -1.00391e-02  -1.06531e-02
-           -9.55977e-03  -9.55977e-03  -1.00809e-02
-           -1.19952e-02  -1.19952e-02  -1.31019e-02
-           -1.14461e-02  -1.14461e-02  -1.24258e-02
-            1.06293e-05   1.06293e-05   7.21569e-05
-            1.22848e-05   1.22848e-05   8.65397e-05
-            1.85298e-05   1.85298e-05   1.51190e-04
-            1.98236e-05   1.98236e-05   1.62052e-04
+           -3.35570e-05  -3.35570e-05  -1.33164e-04
+           -6.07085e-05  -6.07085e-05  -4.19794e-04
+           -8.20392e-05  -8.20392e-05  -1.86769e-04
+           -1.05433e-04  -1.05433e-04  -4.51006e-04
+            3.40825e-05   3.40825e-05   2.42299e-04
+            6.57064e-05   6.57064e-05   2.65142e-04
+            9.51895e-05   9.51895e-05   8.65511e-04
+            1.21713e-04   1.21713e-04   8.45312e-04
+           -3.77084e-03  -3.77084e-03  -4.08159e-03
+           -3.62323e-03  -3.62323e-03  -3.90656e-03
+           -6.33175e-03  -6.33175e-03  -7.26709e-03
+           -6.08338e-03  -6.08338e-03  -6.94465e-03
+            1.31389e-04   1.31389e-04   1.09898e-03
+            1.37728e-04   1.37728e-04   1.04756e-03
+            1.79111e-04   1.79111e-04   1.59020e-03
+            1.82197e-04   1.82197e-04   1.50684e-03
+           -9.49515e-04  -9.49515e-04  -1.18370e-03
+           -9.11150e-04  -9.11150e-04  -1.12763e-03
+           -3.58714e-03  -3.58714e-03  -4.45118e-03
+           -3.44389e-03  -3.44389e-03  -4.24317e-03
+            3.21831e-04   3.21831e-04   5.24195e-04
+            2.94810e-04   2.94810e-04   4.61158e-04
+            2.73609e-04   2.73609e-04   4.34776e-04
+            2.51164e-04   2.51164e-04   3.82673e-04
+           -9.16014e-04  -9.16014e-04  -1.14762e-03
+           -8.79538e-04  -8.79538e-04  -1.09865e-03
+           -3.51219e-03  -3.51219e-03  -4.36354e-03
+           -3.37244e-03  -3.37244e-03  -4.16464e-03
+            5.56947e-04   5.56947e-04   6.75874e-04
+            2.13242e-03   2.13242e-03   2.55947e-03
+            5.35293e-04   5.35293e-04   6.55505e-04
+            2.04670e-03   2.04670e-03   2.44995e-03
+           -1.00476e-02  -1.00476e-02  -1.06617e-02
+           -9.56803e-03  -9.56803e-03  -1.00893e-02
+           -1.20040e-02  -1.20040e-02  -1.31109e-02
+           -1.14546e-02  -1.14546e-02  -1.24345e-02
+            1.07926e-05   1.07926e-05   7.26602e-05
+            1.24438e-05   1.24438e-05   8.70269e-05
+            1.90627e-05   1.90627e-05   1.52390e-04
+            2.03445e-05   2.03445e-05   1.63212e-04
         """
         dens_cube_vals = np.array([float(x) for x in raw_vals.split()])
         dens_cube_vals = dens_cube_vals.reshape(nstates * 2, -1)
 
+        eig_vals = {
+            False: eig_vals,
+            True: np.array(
+                [0.30466279, 0.30538645, 0.31769222, 0.33178816, 0.35266409])
+        }[ri]
+
         self.run_nto(inpfile, xcfun_label, eig_vals, nto_lambdas, nto_cube_vals,
-                     dens_cube_vals, 'rpa')
+                     dens_cube_vals, 'rpa', ri)

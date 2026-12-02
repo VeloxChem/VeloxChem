@@ -11,8 +11,19 @@ from veloxchem.rixsdriver import RixsDriver
 @pytest.mark.solvers
 class TestRIXS:
 
-    def run_rixs(self, xcfun_label, basis_label, ref_xsection, ncore, nstates,
-                 ncorestates=None, nvir=None, nvalence=None, tda=False, cutoff_ene=None):
+    def run_rixs(self,
+                 xcfun_label,
+                 basis_label,
+                 ref_xsection,
+                 ncore,
+                 nstates,
+                 ncorestates=None,
+                 nvir=None,
+                 nvalence=None,
+                 tda=False,
+                 cutoff_ene=None,
+                 *,
+                 ri):
 
         xyz_string = """3
         xyz
@@ -25,10 +36,16 @@ class TestRIXS:
         bas = MolecularBasis.read(mol, basis_label, ostream=None)
 
         scf_drv = ScfRestrictedDriver()
+        scf_drv.ri = ri
         scf_drv.ostream.mute()
         scf_drv.xcfun = xcfun_label
         scf_drv.conv_thresh = 1e-8
         scf_results = scf_drv.compute(mol, bas)
+
+        if scf_drv.rank == mpi_master():
+            if ri:
+                assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+                assert not scf_results['ri_fallback']
 
         rixs_drv = RixsDriver()
         rixs_drv.ostream.mute()
@@ -56,18 +73,29 @@ class TestRIXS:
             assert np.allclose(ref_xsection, rixs_res['cross_sections'][:,0],
                                rtol=1e-5, atol=1e-8)
 
-    def test_hf_svp_rpa_rsa(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_hf_svp_rpa_rsa(self, ri):
 
         ref_xsection = np.array([
-            17793.089879968, 1230.117099682, 48.724646624, 733.623643582,
-            35.287774695, 40.832683493, 0.106152313, 103.187106313, 0.247740469,
-            2.045706565, 0.047730756, 0.033434253, 3.891997487, 75.929243099,
-            3.905579709, 4.827752013
+            17811.632987086, 1229.758519817, 48.681891774, 733.254590340,
+            35.062883474, 40.828959002, 0.105766349, 104.758173889,
+            0.269747285, 2.187183719, 0.044225456, 0.033239693,
+            3.890917736, 75.817596511, 3.899221697, 4.796194695
         ])
 
-        self.run_rixs('hf', 'def2-svp', ref_xsection, 1, 20, ncorestates=2, nvir=16, nvalence=1, tda=False)
+        self.run_rixs('hf',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=2,
+                      nvir=16,
+                      nvalence=1,
+                      tda=False,
+                      ri=ri)
 
-    def test_hf_svp_tda_rsa(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_hf_svp_tda_rsa(self, ri):
 
         ref_xsection = np.array([
             18466.533352055, 1272.812377437, 50.42744885, 768.626586751,
@@ -76,20 +104,40 @@ class TestRIXS:
             4.254749669, 5.275604059
         ])
 
-        self.run_rixs('hf', 'def2-svp', ref_xsection, 1, 20, ncorestates=2, nvir=16, nvalence=1, tda=True)
+        self.run_rixs('hf',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=2,
+                      nvir=16,
+                      nvalence=1,
+                      tda=True,
+                      ri=ri)
 
-    def test_b3lyp_svp_rpa_rsa(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_b3lyp_svp_rpa_rsa(self, ri):
 
         ref_xsection = np.array([
-            5555.404035122, 29.495579839, 0.486437651, 4.647466241, 0.358806671,
-            0.004783713, 0.050625028, 0.408792947, 0.056138218, 0.117741899,
-            0.135671787, 0.000000121, 0.00033592, 3.671544966, 1.92188494,
-            2.48548873
+            5558.473364257, 29.490542895, 0.486049704, 4.629266414, 0.363044685,
+            0.004777157, 0.051060100, 0.440354664, 0.051898838, 0.106438494,
+            0.133616609, 0.000000149, 0.000335247, 3.649828944, 1.915088149,
+            2.465981090
         ])
 
-        self.run_rixs('b3lyp', 'def2-svp', ref_xsection, 1, 20, ncorestates=2, nvir=16, nvalence=1, tda=False)
+        self.run_rixs('b3lyp',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=2,
+                      nvir=16,
+                      nvalence=1,
+                      tda=False,
+                      ri=ri)
 
-    def test_b3lyp_svp_tda_rsa(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_b3lyp_svp_tda_rsa(self, ri):
 
         ref_xsection = np.array([
             5792.840577899, 30.579097754, 0.502282504, 5.272993513, 0.47202898,
@@ -98,21 +146,39 @@ class TestRIXS:
             2.702091265
         ])
 
-        self.run_rixs('b3lyp', 'def2-svp', ref_xsection, 1, 20, ncorestates=2, nvir=16, nvalence=1, tda=True)
+        self.run_rixs('b3lyp',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=2,
+                      nvir=16,
+                      nvalence=1,
+                      tda=True,
+                      ri=ri)
 
-    def test_hf_svp_rpa_2s(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_hf_svp_rpa_2s(self, ri):
 
         ref_xsection = np.array([
-            18244.015365242, 1293.685311641, 6818.799975572, 1027.568339993,
-            11762.311658725, 374.78336501, 50.417074025, 783.298480117,
-            65.952379858, 241.303347781, 26.121923673, 58.828983154,
-            166.19060267, 603.121079685, 74.825211603, 0.708703218,
-            51.227812446, 43.190650184, 58.917940084, 83.487470476
+            18244.555308374, 1293.746642124, 6818.769734878, 1027.656605437,
+            11762.205117774, 374.813155636, 50.422314315, 783.286460299,
+            65.956114162, 241.283720267, 26.124851954, 58.892406450,
+            166.088961687, 603.195221475, 74.821212081, 0.718789606,
+            51.308249625, 43.198426438, 58.966168215, 83.452659794
         ])
 
-        self.run_rixs('hf', 'def2-svp', ref_xsection, 1, 20, ncorestates=4, tda=False)
+        self.run_rixs('hf',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=4,
+                      tda=False,
+                      ri=ri)
 
-    def test_hf_svp_tda_2s(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_hf_svp_tda_2s(self, ri):
 
         ref_xsection = np.array([
             18282.708141936, 1296.440100667, 6785.96485048, 1018.264720384,
@@ -122,21 +188,37 @@ class TestRIXS:
             59.501431469, 44.226334207, 62.956362303, 83.197727132
         ])
 
-        self.run_rixs('hf', 'def2-svp', ref_xsection, 1, 20, ncorestates=4, tda=True)
+        self.run_rixs('hf',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=4,
+                      tda=True,
+                      ri=ri)
 
-    def test_b3lyp_svp_rpa_2s(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_b3lyp_svp_rpa_2s(self, ri):
 
         ref_xsection = np.array([
-            5419.18617506, 29.653929176, 2022.630087752, 50.15631254,
-            3601.586702326, 15.477390187, 0.513680457, 4.382418983, 1.939015588,
-            3.367438139, 134.703296992, 0.538659948, 2.631649603, 0.008582586,
-            7.465709298, 4.980095871, 0.690127094, 0.003739568, 0.427996885,
-            0.003540102
+            5419.408540219, 29.654485681, 2022.737567512, 50.138868853,
+            3601.703649966, 15.488104351, 0.513719573, 4.381978513, 1.945222941,
+            3.365520699, 134.695043955, 0.540695855, 2.625666460, 0.008474128,
+            7.481248883, 4.981706022, 0.690424900, 0.003741214, 0.428471086,
+            0.003525553
         ])
 
-        self.run_rixs('b3lyp', 'def2-svp', ref_xsection, 1, 20, ncorestates=4, tda=False)
+        self.run_rixs('b3lyp',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=4,
+                      tda=False,
+                      ri=ri)
 
-    def test_b3lyp_svp_tda_2s(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_b3lyp_svp_tda_2s(self, ri):
 
         ref_xsection = np.array([
             5451.525464935, 29.795911911, 2015.46273501, 55.197006007,
@@ -146,14 +228,38 @@ class TestRIXS:
             0.004104707
         ])
 
-        self.run_rixs('b3lyp', 'def2-svp', ref_xsection, 1, 20, ncorestates=4, tda=True)
+        self.run_rixs('b3lyp',
+                      'def2-svp',
+                      ref_xsection,
+                      1,
+                      20,
+                      ncorestates=4,
+                      tda=True,
+                      ri=ri)
 
-    def test_hf_svp_rpa_fulldiag(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_hf_svp_rpa_fulldiag(self, ri):
 
-        ref_xsection = np.array([
-            22977.685596678, 868.830525985, 8780.263141343, 920.421671971,
-            14842.733521127, 277.510132332, 6.064776563, 846.587889712,
-            106.15909942
-        ])
+        ref_xsection = {
+            False: np.array([
+                23060.546141723, 872.799710229, 8798.472214577, 921.838965056,
+                14909.152754469, 278.367031877, 6.099015095, 858.837996761,
+                106.762584488
+            ]),
+            True: np.array([
+                23056.445238880, 872.333231374, 8797.069750012, 921.316561542,
+                14907.194703067, 278.236649711, 6.099264658, 858.639676859,
+                106.775162706
+            ])
+        }[ri]
 
-        self.run_rixs('hf', '6-31G*', ref_xsection, 1, 57, nvir=13, nvalence=4, tda=False, cutoff_ene=31.5 / hartree_in_ev())
+        self.run_rixs('hf',
+                      '6-31G*',
+                      ref_xsection,
+                      1,
+                      57,
+                      nvir=13,
+                      nvalence=4,
+                      tda=False,
+                      cutoff_ene=31.5 / hartree_in_ev(),
+                      ri=ri)
