@@ -169,6 +169,9 @@ class IMForceFieldGenerator:
         - consider_locality: False -->  This key_word allows the constraint optimization part to allow more constraints to be considered to keep the optimized
                                         molecule closer to the current molecule. This might lead to more contamination of the interpolation database, should be
                                         used when system is not improving without stricter locality constraints!
+
+        - constrain_rotatable_bonds: Freeze one dihedral per detected rotatable bond during point-correlation
+                                     optimization, including locality retries. Default: False.
     """
 
     def __init__(self, ground_state_driver, roots_to_follow=None, comm=None, ostream=None):
@@ -265,6 +268,7 @@ class IMForceFieldGenerator:
         self.tc_weight_mode = "multiplicative"  # "additive_rhee"
         self.use_mass_weight = True  # set True as it is standard in the YM scheme --> small differences
         self.consider_locality = False
+        self.constrain_rotatable_bonds = False
 
         self.eq_bond_length = None
         self.eq_bond_length_irc_bonds = None
@@ -1239,6 +1243,7 @@ class IMForceFieldGenerator:
             im_database_driver.platform = self.open_mm_platform
             im_database_driver.all_rot_bonds = self.all_rotatable_bonds
             im_database_driver.consider_locality = self.consider_locality
+            im_database_driver.constrain_rotatable_bonds = self.constrain_rotatable_bonds
 
             # set optimization features in the construction run
             im_database_driver.identfy_relevant_int_coordinates = (self.identfy_relevant_int_coordinates, self.use_minimized_structures[1])
