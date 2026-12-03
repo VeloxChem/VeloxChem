@@ -447,14 +447,13 @@ class RespChargesDriver(EspChargesDriver):
 
         connectivity = np.full((n_atoms, n_atoms), False, dtype='bool')
 
-        # connect atoms with distances close to sum of covalent radii with
-        # tolerance of 0.4 Angstrom
+        # connect atoms closer than the sum of their covalent radii plus
+        # 0.4 Angstrom (J. Comput. Chem., 1991, 12, 891-898)
         tolerance = 0.4 / bohr_in_angstrom()
         for i in range(n_atoms):
             for j in range(i + 1, n_atoms):
                 r_ij = np.linalg.norm(coords[i] - coords[j])
-                if abs(r_ij - covalent_radii[i] -
-                       covalent_radii[j]) < tolerance:
+                if r_ij < covalent_radii[i] + covalent_radii[j] + tolerance:
                     connectivity[i, j] = True
                     connectivity[j, i] = True
 
