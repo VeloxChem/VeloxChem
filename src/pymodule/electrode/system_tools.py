@@ -118,14 +118,30 @@ SPECIES = {
                                    '(inputs/electrolyte/make_hso4.py, HSO4_provenance.json)',
                             note='Same recipe as the solutes; not fitted to any H2SO4 solution '
                                  'property (check the bulk density against experiment).'),
+    # P first: the anion centre for slot counting (anion_center = first atom).
+    'HPO4_gaff2_resp': dict(smiles='P(=O)([O-])([O-])O', resname='HPO',
+                            atom_names=['P', 'O1', 'O2', 'O3', 'O4', 'H'],
+                            ffxml=str(ELECTROLYTE_INPUTS / 'HPO4.xml'), status='computed',
+                            source='GAFF2 + RESP HF/6-31G* at the B3LYP-D3/def2-TZVP C-PCM geometry '
+                                   '(inputs/electrolyte/make_phosphate.py, HPO4_provenance.json)',
+                            note='Same recipe as the solutes; not fitted to any phosphate solution '
+                                 'property (bulk_check.py: density, K+ pairing, clustering).'),
+    'PO4_gaff2_resp': dict(smiles='P(=O)([O-])([O-])[O-]', resname='PO4',
+                           atom_names=['P', 'O1', 'O2', 'O3', 'O4'],
+                           ffxml=str(ELECTROLYTE_INPUTS / 'PO4.xml'), status='computed',
+                           source='GAFF2 + RESP HF/6-31G* at the B3LYP-D3/def2-TZVP C-PCM geometry '
+                                  '(inputs/electrolyte/make_phosphate.py, PO4_provenance.json)',
+                           note='Full -3 charge next to 2.5 M K+: may over-pair or cluster '
+                                '(bulk_check.py); scaled charges would be a separate variant.'),
 }
 
 # Counterion name (as VeloxChem's SolvationBuilder names it) -> species key. The molecular
 # ones (H3O, HSO4) are supplied to the packer by make_packer; the acid neutralises with its
 # own ions, so a charged solute in H2SO4 gets HSO4- (and a rounding excess H3O+/HSO4-).
 COUNTERION_SPECIES = {'K': 'K_jc_spce', 'Na': 'Na_jc_spce', 'Cl': 'Cl_jc_spce',
-                      'H3O': 'H3O_bonthuis2016', 'HSO4': 'HSO4_gaff2_resp'}
-MOLECULAR_COUNTERIONS = ('H3O', 'HSO4')
+                      'H3O': 'H3O_bonthuis2016', 'HSO4': 'HSO4_gaff2_resp', 'OH': 'OH_bonthuis2016'}
+MOLECULAR_COUNTERIONS = ('H3O', 'HSO4', 'OH')   # OH: neutralises the phosphate buffer's rounding
+PHOSPHATE_SPECIES = ('HPO4_gaff2_resp', 'PO4_gaff2_resp')
 
 
 # =========================================================== solute placement
@@ -366,6 +382,50 @@ def h2so4_mixture(molality, water='water_spce', cation='H3O_bonthuis2016', anion
     return [water, cation, anion], [55.508 - m, m, m]
 
 
+# pH 12.3 potassium phosphate buffer (user 2026-11-27): 22.3 g K2HPO4 + 26.5 g K3PO4 (written
+# "K3HPO4"; assumed K3PO4) in 250 ml -> 0.512 M HPO4 2-, 0.499 M PO4 3-, 2.52 M K+.
+# The solution density is not measured: ~1.17 kg/l estimated (apparent molar volumes, from
+# memory), so ~0.972 kg water per litre. OH- at pH 12.3 ~0.02 mol/l (activity ignored).
+PHOSPHATE_BUFFER_MOLAR = dict(HPO4=0.512, PO4=0.499, OH=0.020)   # superseded (assumed 250 ml solution)
+# Correction 2026-12-02 (user, via the electric-field session): 250 ml is the WATER added, salt is
+# K3PO4. Molalities straight from the recipe, n / 0.2493 kg water (25 C), anhydrous salts assumed:
+# K2HPO4 22.3 g / 174.18 = 0.12803 mol, K3PO4 26.5 g / 212.27 = 0.12484 mol; OH- kept at ~0.02.
+# The old molar route gave 0.526/0.512/0.021 mol/kg (2.3 % too concentrated). If the salts were
+# hydrates (K2HPO4.3H2O, K3PO4.H2O/.7H2O) the concentrations drop by up to ~25 %: still open.
+PHOSPHATE_BUFFER_MOLALITY = dict(HPO4=22.3 / 174.18 / 0.2493, PO4=26.5 / 212.27 / 0.2493, OH=0.020)
+PHOSPHATE_BUFFER_DENSITY_KG_L = 1.17
+# K+ - O(phosphate) LJ sigma widened by this (nm) in every build with HPO4/PO4 (NBFIX-style, as
+# Yoo & Aksimentiev). Chosen from bulk_fix.sh 2026-12-01: 0 aggregates, 0.02 passes, 0.04 passes
+# with weaker pairing, charge scaling 0.75 also passes. Set to 0/None to switch off.
+PHOSPHATE_K_O_DSIGMA_NM = 0.02
+_SALT_KG_MOL = dict(HPO4=0.17418, PO4=0.21227, OH=0.05611)   # K2HPO4, K3PO4, KOH
+
+
+def phosphate_buffer_molality(molar=None, density_kg_l=PHOSPHATE_BUFFER_DENSITY_KG_L):
+    """Default: the recipe molalities (salts dissolved in 250 ml water; no density needed).
+    With molar given: mol/l of solution -> mol per kg of water (salt mass taken off)."""
+    if molar is None:
+        return dict(PHOSPHATE_BUFFER_MOLALITY)
+    molar = dict(molar)
+    water_kg = density_kg_l - sum(c * _SALT_KG_MOL[k] for k, c in molar.items())
+    return {k: c / water_kg for k, c in molar.items()}
+
+
+def phosphate_mixture(molality=None, water='water_spce', hpo4='HPO4_gaff2_resp',
+                      po4='PO4_gaff2_resp', hydroxide='OH_bonthuis2016', cation='K_jc_spce'):
+    """Species keys and molecular proportions for the K-phosphate buffer: water : HPO4 2- :
+    PO4 3- : OH- : K+ = 55.51 : m_HPO4 : m_PO4 : m_OH : (2 m_HPO4 + 3 m_PO4 + m_OH).
+    molality: {'HPO4': ., 'PO4': ., 'OH': .} in mol/kg water (default: the pH 12.3 buffer).
+    The integer counts must stay neutral: phosphate_counts() checks a given water count."""
+    m = phosphate_buffer_molality() if molality is None else dict(molality)
+    mk = 2 * m['HPO4'] + 3 * m['PO4'] + m.get('OH', 0.0)
+    keys, props = [water, hpo4, po4], [55.508, m['HPO4'], m['PO4']]
+    if m.get('OH', 0.0) > 0:
+        keys.append(hydroxide)
+        props.append(m['OH'])
+    return keys + [cation], props + [mk]
+
+
 def molarity_to_molality(molarity, solution_density_kg_l, molar_mass_kg_mol=0.098079):
     """mol/l of solution -> mol/kg of water (H2SO4 molar mass by default)."""
     return molarity / (solution_density_kg_l - molarity * molar_mass_kg_mol)
@@ -379,7 +439,7 @@ def packer_kwargs(species, packer_options=None):
     liquid density at the default 1.8 A clash distance (it forbids H-bond contacts); 1.5 A
     packs 3 M H2SO4 at 1280 kg/m^3, and minimisation removes the close contacts."""
     kw = {}
-    if set(species) & {COUNTERION_SPECIES[n] for n in MOLECULAR_COUNTERIONS}:
+    if set(species) & ({COUNTERION_SPECIES['H3O'], COUNTERION_SPECIES['HSO4']} | set(PHOSPHATE_SPECIES)):
         kw['threshold'] = ACID_PACKING_THRESHOLD
     kw.update(packer_options or {})
     return kw
@@ -391,6 +451,10 @@ def set_counterions(packer, counterion, species):
     keys = set(species)
     if {COUNTERION_SPECIES['H3O'], COUNTERION_SPECIES['HSO4']} <= keys:
         packer.pcharge, packer.ncharge = 'H3O', 'HSO4'
+    elif keys & set(PHOSPHATE_SPECIES):
+        # K-phosphate buffer: the mixture is neutral but the integer counts are rounded; the
+        # leftover (and a charged solute) is neutralised with K+ or OH- (pH-consistent; no Cl-).
+        packer.pcharge, packer.ncharge = 'K', 'OH'
     elif counterion in ('K', 'Na'):
         packer.pcharge = counterion
     elif counterion == 'Cl':
@@ -447,6 +511,82 @@ def add_ion_pair_sigma_scaling(system, cations, anions, scale, cutoff, switch=No
     f.setForceGroup(FORCE_GROUPS['ion_pair'])
     system.addForce(f)
     return f
+
+
+PHOSPHATE_ION_RESNAMES = ('K', 'HPO', 'PO4', 'OHM')
+
+
+def scale_ion_charges(system, topology, scale, resnames=PHOSPHATE_ION_RESNAMES):
+    """Electronic-continuum-correction style: multiply every charge in the given residues by
+    scale (NonbondedForce charges, intramolecular exception charge products by scale^2, and
+    the uniform-field force's q). Neutrality is kept because all ions are scaled alike.
+    Returns the number of particles scaled."""
+    nb = nonbonded_force(system)
+    sel = {a.index for r in topology.residues() if r.name in resnames for a in r.atoms()}
+    for i in sel:
+        q, sig, eps = nb.getParticleParameters(i)
+        nb.setParticleParameters(i, q * scale, sig, eps)
+    for k in range(nb.getNumExceptions()):
+        i, j, qq, sig, eps = nb.getExceptionParameters(k)
+        if i in sel and j in sel:
+            nb.setExceptionParameters(k, i, j, qq * scale * scale, sig, eps)
+    for f in system.getForces():
+        if f.getName() == FIELD_FORCE_NAME:
+            for k in range(f.getNumParticles()):
+                i, (q,) = f.getParticleParameters(k)
+                if i in sel:
+                    f.setParticleParameters(k, i, [q * scale])
+    return len(sel)
+
+
+def add_pair_sigma_shift(system, group1, group2, dsigma_nm, cutoff, switch=None,
+                         name='K-O(phosphate) sigma shift'):
+    """NBFIX-style pair correction (as Yoo & Aksimentiev for cation-phosphate overbinding):
+    the LJ between group1 and group2 uses sigma_LB + dsigma (eps unchanged). Added on top of
+    NonbondedForce as LJ(sigma_LB + dsigma) - LJ(sigma_LB) within the cutoff."""
+    nb = nonbonded_force(system)
+    f = mm.CustomNonbondedForce(
+        '4*e*((sg/r)^12-(sg/r)^6) - 4*e*((sl/r)^12-(sl/r)^6);'
+        'sg = sl + dsig; sl = 0.5*(sig1+sig2); e = sqrt(eps1*eps2)')
+    f.setName(name)
+    f.addGlobalParameter('dsig', float(dsigma_nm))
+    f.addPerParticleParameter('sig')
+    f.addPerParticleParameter('eps')
+    for i in range(system.getNumParticles()):
+        _, sig, eps = nb.getParticleParameters(i)
+        f.addParticle([sig.value_in_unit(mm.unit.nanometer), eps.value_in_unit(mm.unit.kilojoule_per_mole)])
+    for k in range(nb.getNumExceptions()):
+        i, j = nb.getExceptionParameters(k)[:2]
+        f.addExclusion(i, j)
+    f.addInteractionGroup(list(group1), list(group2))
+    f.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
+    f.setCutoffDistance(cutoff)
+    if switch:
+        f.setUseSwitchingFunction(True)
+        f.setSwitchingDistance(switch)
+    f.setUseLongRangeCorrection(False)
+    f.setForceGroup(FORCE_GROUPS['ion_pair'])
+    system.addForce(f)
+    return f
+
+
+def apply_phosphate_ion_fix(es, charge_scale=None, k_o_dsigma_nm=None, cutoff_nm=1.0, switch_nm=0.9):
+    """The two candidate fixes for K+/phosphate over-pairing (bulk_check.py variants).
+    charge_scale: scale K+, HPO4, PO4, OH- charges (solute untouched).
+    k_o_dsigma_nm: widen sigma between K+ and the phosphate O atoms (charges untouched)."""
+    top, system = es.topology, es.system
+    info = {}
+    if charge_scale is not None and charge_scale != 1.0:
+        info['charge_scaled_particles'] = scale_ion_charges(system, top, charge_scale)
+        info['charge_scale'] = charge_scale
+    if k_o_dsigma_nm:
+        k = [a.index for r in top.residues() if r.name == 'K' for a in r.atoms()]
+        o = [a.index for r in top.residues() if r.name in ('HPO', 'PO4')
+             for a in r.atoms() if a.element.symbol == 'O']
+        add_pair_sigma_shift(system, k, o, k_o_dsigma_nm, cutoff_nm * NM, switch_nm * NM)
+        info.update(k_o_dsigma_nm=k_o_dsigma_nm, n_K=len(k), n_O_phosphate=len(o))
+    es.metadata.setdefault('ion_fix', {}).update(info)
+    return info
 
 
 
@@ -1087,6 +1227,18 @@ def assemble_from_packer(packer, graphite, solute_top, solute_xml, species, *, f
                         'the paper needed sigma_+- = 1.5*sqrt(sigma_+ sigma_-) for Smith-Dang Na+ and '
                         'never fitted K+; cation-OH- association is unvalidated '
                         '(set cation_anion_sigma_scale, ideally fitted to KOH activity data).')
+    phosphate_fix = None
+    if any(k in PHOSPHATE_SPECIES for k, *_ in blocks) and PHOSPHATE_K_O_DSIGMA_NM:
+        k_ids = [at.index for r in top.residues() if r.name == 'K' for at in r.atoms()]
+        o_ids = [at.index for r in top.residues() if r.name in ('HPO', 'PO4')
+                 for at in r.atoms() if at.element.symbol == 'O']
+        if k_ids and o_ids:
+            add_pair_sigma_shift(system, k_ids, o_ids, PHOSPHATE_K_O_DSIGMA_NM, cutoff_nm * NM,
+                                 switch_nm * NM if switch_nm else None)
+            phosphate_fix = dict(k_o_dsigma_nm=PHOSPHATE_K_O_DSIGMA_NM, n_K=len(k_ids),
+                                 n_O_phosphate=len(o_ids),
+                                 reason='bulk check 2026-12-01: full-charge LB buffer aggregates '
+                                        '(largest cluster 0.89); +0.02 nm passes (0.09, 3.1 K/PO4)')
     if 'hydroxide:bonthuis2016' in hydroxides:
         warnings.append('Bonthuis 2016 OH- was fitted with geometric sigma combination; OpenMM '
                         'averages sigma (OH- O / water O 0.3488 vs 0.3473 nm).')
@@ -1146,6 +1298,7 @@ def assemble_from_packer(packer, graphite, solute_top, solute_xml, species, *, f
                               '(z = Lz - t/2) cathode-like.'),
         force_groups=FORCE_GROUPS,
         cation_anion_sigma_scale=cation_anion_sigma_scale,
+        phosphate_ion_fix=phosphate_fix,
         nonbonded=dict(cutoff_nm=cutoff_nm, switch_nm=switch_nm,
                        dispersion_correction=dispersion_correction,
                        ewald_tolerance=ewald_tolerance, rigid_water=True, constraints='HBonds'),

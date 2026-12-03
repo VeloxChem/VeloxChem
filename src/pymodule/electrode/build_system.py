@@ -69,7 +69,13 @@ CONFIG = dict(
     counterion='K',                # added only to neutralise a charged solute / surface
                                    # (an acid electrolyte neutralises with its own H3O+/HSO4-)
     box_z_nm=7.0,
-    liquid_density=997.0,          # kg/m3; calibrate once per campaign (calibrate=True)
+    # lateral box from the solute (as run_interface_sweep.py --padding-nm in interface_water_voltage_4V):
+    # side = solute diameter + 2 * padding_nm, rounded UP to whole graphite cells; replaces
+    # graphite.lateral_nm (and bulk_box_nm for the bulk reference). None: use lateral_nm as given.
+    # padding_diameter_nm: use this diameter instead of the solute's own (one box for several species).
+    padding_nm=None,
+    padding_diameter_nm=None,
+    liquid_density=997.0,         # kg/m3; calibrate once per campaign (calibrate=True)
     calibrate=False,
     height_nm=0.40,                # solute COM above the top carbon layer
     solute_xy_nm=None,             # lateral position (default: box centre)
@@ -84,11 +90,21 @@ CONFIG = dict(
     # the chain up, and the tilt, ring height (observables, pre-FEP MD) use these atoms.
     # None: the plane of all heavy atoms, placed by the COM (planar molecules).
     plane_atoms=None,
+    # solute atom indices (xyz order) that mark the 'bay' edge for orientation['bay'] (edge-on
+    # starts: 'up' = these atoms' edge points into the liquid). None: the N atoms (phenanthroline
+    # bay). 14a: the CH2-COO- arm, because its two imidazole N sit on the long axis.
+    bay_atoms=None,
     seed=1,
     # adsorption legs: None (no restraint), or a flat-bottom window on the solute COM height h
     # above the top layer, on in every FEP window:
     #   {'leg': 'surface', 'h_min': 0.0, 'h_max': 0.8, 'k': 2000}   (nm, kJ/mol/nm^2)
     #   {'leg': 'mid', 'half_width': 0.15, 'k': 2000}               (placed and held mid-liquid)
+    # 'release_after_prep': True (desorption runs, z-NPT only): the window holds the solute
+    # during minimisation and the nvt_ps preparation, then its k is set to 0 and the production
+    # MD (observables frame 0 on) is free; no FEP.
+    # oxidise_after_prep={'solute_dir': ...} (with release_after_prep): at the release the solute's
+    # nonbonded parameters switch to that force field (vertical oxidation on the surface, 14a -> 14a_ox)
+    # and the counterion(s) nearest the liquid mid-plane are switched off to keep the box neutral.
     restraint=None,
     liquid_density_from=None,      # calibration.json of a calibration run: overrides liquid_density
     calibration=dict(bulk_box_nm=4.0, bulk_equil_ps=200, bulk_frames=100, bulk_stride=250,
@@ -164,6 +180,41 @@ def solute_files(cfg, out):
     return stem.with_suffix('.pdb'), stem.with_suffix('.xml')
 
 
+def solute_diameter_nm(solute_pdb):
+    """2 x the largest atom distance from the (unweighted) centroid, H included: the same measure
+    as run_interface_sweep.py in interface_water_voltage_4V."""
+    from openmm.app import PDBFile
+    xyz = np.asarray(PDBFile(str(solute_pdb)).getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+    return 2.0 * float(np.linalg.norm(xyz - xyz.mean(axis=0), axis=1).max())
+
+
+def apply_padding(cfg, solute_pdb, bulk):
+    """padding_nm set: lateral box (or the bulk cube) = diameter + 2 * padding, whole graphite
+    cells, rounded up. Changes cfg in place; returns the record for metadata (None if unset)."""
+    pad = cfg.get('padding_nm')
+    if pad is None:
+        return None
+    if pad < 0:
+        raise ValueError('padding_nm must be >= 0')
+    diameter = cfg.get('padding_diameter_nm') or solute_diameter_nm(solute_pdb)
+    side = diameter + 2.0 * pad
+    rec = dict(padding_nm=pad, diameter_nm=round(diameter, 4),
+               diameter_source='padding_diameter_nm' if cfg.get('padding_diameter_nm') else 'solute')
+    if bulk:
+        cfg['bulk_box_nm'] = side
+        rec['bulk_box_nm'] = side
+    else:
+        from .graphite.graphite import padded_lateral_nm
+        g = dict(cfg['graphite'])
+        rec['lateral_nm_requested'] = g.get('lateral_nm')
+        g['lateral_nm'] = padded_lateral_nm(side, side, orientation=g.get('orientation', 'armchair_x'))
+        cfg['graphite'] = g
+        rec['lateral_nm'] = [round(v, 5) for v in g['lateral_nm']]
+    print(f"padding {pad} nm around a {diameter:.3f} nm solute: "
+          + (f"bulk box {side:.3f} nm" if bulk else f"lateral box {rec['lateral_nm']} nm"))
+    return rec
+
+
 def make_graphite(cfg):
     """Step 2: the carbon electrode, with its optional surface features."""
     gb = GraphiteBuilder(**cfg['graphite'])
@@ -192,9 +243,12 @@ def solute_orientation(cfg, solute_pdb, solute_xml):
         x = T.plane_frame(xyz, mass, cfg.get('plane_atoms'))
         if flip:
             x[:, 1:] *= -1
-        n_atoms = [i for i, e in enumerate(labels) if e == 'N']
+        n_atoms = list(cfg.get('bay_atoms') or [i for i, e in enumerate(labels) if e == 'N'])
         if not n_atoms:
-            raise ValueError("orientation 'bay' needs N atoms in the solute")
+            raise ValueError("orientation 'bay' needs N atoms (or bay_atoms) in the solute")
+        if abs(x[n_atoms, 1].mean()) < 0.05:
+            raise ValueError(f"orientation 'bay': the bay atoms sit on the long axis (y = "
+                             f"{x[n_atoms, 1].mean():+.3f} nm); give bay_atoms off the axis")
         if (x[n_atoms, 1].mean() > 0) != (o['bay'] == 'up'):   # +tilt about x sends +y up
             tilt = -tilt
     if not tilt and not spin:
@@ -217,7 +271,9 @@ def electrolyte(cfg):
         return T.h2so4_mixture(e['H2SO4'])
     if set(e) == {'species', 'proportions'}:
         return list(e['species']), list(e['proportions'])
-    raise ValueError("electrolyte: None, {'KOH': molality}, {'H2SO4': molality} or "
+    if set(e) == {'phosphate'}:                 # None: the pH 12.3 buffer; or {'HPO4':, 'PO4':, 'OH':} mol/kg
+        return T.phosphate_mixture(e['phosphate'])
+    raise ValueError("electrolyte: None, {'KOH': molality}, {'H2SO4': molality}, {'phosphate': None|dict} or "
                      "{'species': [...], 'proportions': [...]}")
 
 
@@ -231,7 +287,9 @@ def leg_window(cfg, graphite):
         return cfg['height_nm'], dict(leg='surface', lo=float(r.get('h_min', 0.0)),
                                       hi=float(r.get('h_max', 0.8)), k=k)
     if r['leg'] == 'mid':
-        h_mid = 0.5 * (cfg['box_z_nm'] - graphite.thickness)
+        # restraint.h_center (nm above the top layer) moves the window off the mid-plane
+        # (2026-12-01 mid-height control: the mid leg must not depend on where in the bulk it sits)
+        h_mid = float(r['h_center']) if r.get('h_center') is not None else 0.5 * (cfg['box_z_nm'] - graphite.thickness)
         w = float(r.get('half_width', 0.15))
         return h_mid, dict(leg='mid', lo=h_mid - w, hi=h_mid + w, k=k)
     raise ValueError("restraint leg must be 'surface' or 'mid'")
@@ -331,6 +389,9 @@ class MDOutput:
                    temperature_K=2 * kin / (self.dof * 0.00831446261815324),
                    box_x_nm=box[0], box_y_nm=box[1], box_z_nm=box[2], box_voltage_V=self.E * box[2],
                    solute_com_z_nm=float(com[2] % box[2]),
+                   # unwrapped lateral COM (2026-11-26: sliding / 2D diffusion on the surface); the
+                   # context positions are continuous, so displacements need no unwrapping
+                   solute_com_x_nm=float(com[0]), solute_com_y_nm=float(com[1]),
                    plane_tilt_to_z_deg=float(np.degrees(np.arccos(min(1.0, abs(n[2]))))),
                    plane_reorientation_deg=float(np.degrees(np.arccos(min(1.0, abs(n @ self.normal0))))))
         if len(self.top):
@@ -473,7 +534,8 @@ def equilibrate_z_npt(sim, md, out, seed=1, temperature=298.15):
     sim.context.setTime(0.0)
     lz = sim.context.getState().getPeriodicBoxVectors()[2][2].value_in_unit(unit.nanometer)
     log.update(pressure_bar=p0, barostat_frequency=baro.getFrequency(), box_z_after_preparation_nm=lz)
-    print(f'z-NPT preparation done: box z {lz:.3f} nm; production at {p0:g} bar, z free', flush=True)
+    print(f'z-NPT preparation done: box z {lz:.3f} nm; ' + (f'production at {p0:g} bar, z free' if baro.getFrequency()
+          else 'barostat_frequency 0: production at FIXED VOLUME'), flush=True)
     return log
 
 
@@ -482,7 +544,12 @@ def ghost_solute(es):
     builder needs a solute, so a neutral one is built and then switched off: zero charges
     and LJ epsilon (NonbondedForce particles and its exceptions), removed from the field
     force. It keeps its mass and bonded terms, so it is an intact molecule that interacts
-    with nothing (it still counts in the kinetic degrees of freedom)."""
+    with nothing (it still counts in the kinetic degrees of freedom).
+
+    A charged solute (2026-11-27, electrolyte-only calibration run 'calib'): the |q| monovalent
+    ions of the opposite sign nearest the liquid mid-plane (cell z; slab centred on 0) are switched
+    off as well (charge, LJ epsilon, mass 0, field force), as oxidise() does, so the box stays
+    neutral and the electrolyte keeps the cation:anion ratio of the salt (KOH: K+ = OH-)."""
     import openmm as mm
     nb = T.nonbonded_force(es.system)
     sol = set(es.indices.get('solute') or [])
@@ -491,8 +558,29 @@ def ghost_solute(es):
         q, sig, eps = nb.getParticleParameters(i)
         q0 += q.value_in_unit(mm.unit.elementary_charge)
         nb.setParticleParameters(i, 0.0, sig, 0.0)
+    ions = []
     if abs(q0) > 1e-6:
-        raise ValueError(f'ghost_solute: use a neutral solute (charge {q0:+.3f} e)')
+        n = int(round(abs(q0)))
+        if abs(abs(q0) - n) > 1e-3:
+            raise ValueError(f'ghost_solute: solute charge {q0:+.4f} e is not an integer')
+        pool = list(es.indices.get('cation' if q0 < 0 else 'anion') or [])
+        pool = [i for i in pool if abs(nb.getParticleParameters(i)[0].value_in_unit(mm.unit.elementary_charge)
+                                       + np.sign(q0)) < 1e-3]          # monovalent, opposite sign
+        if len(pool) < n:
+            raise ValueError(f'ghost_solute: solute charge {q0:+.0f} e but only {len(pool)} counter-ions')
+        x = np.asarray(es.positions, float)
+        lz = float(es.metadata['box_nm'][2])
+        zc = np.mod(x[pool, 2], lz)
+        ions = [int(pool[k]) for k in np.argsort(np.abs(zc - 0.5 * lz))[:n]]
+        for i in ions:
+            q, sig, eps = nb.getParticleParameters(i)
+            nb.setParticleParameters(i, 0.0, sig, 0.0)
+            es.system.setParticleMass(i, 0.0)
+    total = sum(nb.getParticleParameters(i)[0].value_in_unit(mm.unit.elementary_charge)
+                for i in range(es.system.getNumParticles()))
+    if abs(total) > 1e-4:
+        raise ValueError(f'ghost_solute: box charge {total:+.4f} e after switching off')
+    sol_or_ion = sol | set(ions)
     n_ex = 0
     for k in range(nb.getNumExceptions()):
         i, j, qq, sig, eps = nb.getExceptionParameters(k)
@@ -502,10 +590,12 @@ def ghost_solute(es):
         if isinstance(f, mm.CustomExternalForce) and f.getName() == T.FIELD_FORCE_NAME:
             for k in range(f.getNumParticles()):
                 i, par = f.getParticleParameters(k)
-                if i in sol:
+                if i in sol_or_ion:
                     f.setParticleParameters(k, i, [0.0])
-    es.metadata['ghost_solute'] = dict(n_atoms=len(sol), exceptions_zeroed=n_ex)
-    print(f'ghost solute: {len(sol)} atoms, {n_ex} exceptions switched off (pure-liquid reference)')
+    es.metadata['ghost_solute'] = dict(n_atoms=len(sol), exceptions_zeroed=n_ex, solute_charge_e=round(q0, 4),
+                                       ghost_counterions=ions)
+    print(f'ghost solute: {len(sol)} atoms, {n_ex} exceptions switched off (pure-liquid reference)'
+          + (f'; solute charge {q0:+.0f} e, counter-ion(s) {ions} switched off too' if ions else ''))
     return es
 
 
@@ -540,12 +630,215 @@ def ghost_counterions(es):
     return es
 
 
+def charge_slab(es, cfg):
+    """Symmetric constant-charge electrode (cfg charged_slab = {'e_per_face': n}; 2026-12-01
+    fixed-charge reference for the uniform-field model). The two OUTER carbon layers (top_layer,
+    bottom_layer) each carry +n e (or -n e for n < 0), spread evenly over their atoms; the inner
+    layers stay neutral. By symmetry the field inside the slab is zero, so both faces are the same
+    kind of electrode (anode-like for n > 0) with sigma = n / area, and no applied field is used.
+
+    Neutrality: 2|n| monovalent liquid ions of the same sign as the slab charge, those nearest the
+    liquid mid-plane, are switched off (charge, LJ epsilon, mass 0), as ghost_solute does; the
+    liquid then holds 2n excess counter-charge, which goes to the two double layers. Raise the
+    electrolyte molality by the same number of ion pairs (make_configs) so the bulk stays at the
+    target concentration. Intra-slab 1-4 Coulomb pairs stay excluded (their charge products are
+    left at 0: a constant of order q_C^2, no force on the liquid)."""
+    import openmm as mm
+    spec = cfg['charged_slab']
+    n = int(spec['e_per_face'])
+    if n == 0:
+        return es
+    if float(cfg.get('field_V_per_nm') or 0.0) != 0.0:
+        raise ValueError('charged_slab: use field_V_per_nm 0 (the slab charge replaces the field)')
+    nb = T.nonbonded_force(es.system)
+    faces = {'top_layer': list(es.indices['top_layer']), 'bottom_layer': list(es.indices['bottom_layer'])}
+    q_c = n / len(faces['top_layer'])
+    if len(faces['bottom_layer']) != len(faces['top_layer']):
+        raise ValueError('charged_slab: top and bottom layers differ in size')
+    for idx in faces.values():
+        for i in idx:
+            q, sig, eps = nb.getParticleParameters(i)
+            if abs(q.value_in_unit(mm.unit.elementary_charge)) > 1e-12:
+                raise ValueError('charged_slab: carbon already charged')
+            nb.setParticleParameters(i, q_c, sig, eps)
+    # switch off 2|n| ions with the slab's sign (cations for a positive slab)
+    pool = list(es.indices.get('cation' if n > 0 else 'anion') or [])
+    sign = 1.0 if n > 0 else -1.0
+    pool = [i for i in pool if abs(nb.getParticleParameters(i)[0].value_in_unit(mm.unit.elementary_charge) - sign) < 1e-3]
+    need = 2 * abs(n)
+    if len(pool) < need:
+        raise ValueError(f'charged_slab: need {need} ions to switch off, only {len(pool)}')
+    x = np.asarray(es.positions, float)
+    lz = float(es.metadata['box_nm'][2])
+    zc = np.mod(x[pool, 2], lz)
+    ions = [int(pool[k]) for k in np.argsort(np.abs(zc - 0.5 * lz))[:need]]
+    for i in ions:
+        q, sig, eps = nb.getParticleParameters(i)
+        nb.setParticleParameters(i, 0.0, sig, 0.0)
+        es.system.setParticleMass(i, 0.0)
+    for f in es.system.getForces():
+        if isinstance(f, mm.CustomExternalForce) and f.getName() == T.FIELD_FORCE_NAME:
+            for k in range(f.getNumParticles()):
+                i, par = f.getParticleParameters(k)
+                if i in ions:
+                    f.setParticleParameters(k, i, [0.0])
+    total = sum(nb.getParticleParameters(i)[0].value_in_unit(mm.unit.elementary_charge)
+                for i in range(es.system.getNumParticles()))
+    if abs(total) > 1e-4:
+        raise ValueError(f'charged_slab: box charge {total:+.4f} e')
+    area = float(es.metadata['box_nm'][0] * es.metadata['box_nm'][1])
+    sigma = n / area * 16.0218
+    es.metadata['charged_slab'] = dict(e_per_face=n, q_per_carbon_e=q_c, atoms_per_face=len(faces['top_layer']),
+                                       sigma_uC_cm2=sigma, ghost_ions=ions,
+                                       note='outer layers charged equally; inner layers neutral; no field')
+    print(f'charged slab: {n:+d} e on each outer layer ({q_c:+.5f} e per carbon, sigma {sigma:+.3f} uC/cm2 per face); '
+          f'{need} liquid ions switched off for neutrality', flush=True)
+    return es
+
+
+WINDOW_FORCE_NAME = 'solute height window'
+
+
+def release_window(es, sim):
+    """Desorption runs (restraint.release_after_prep): switch the surface window off (k = 0)
+    after the restrained preparation, in the running context and in es.system (so system.xml
+    records it). The force stays in place with k = 0, so force indices do not change."""
+    done = 0
+    for system, ctx in ((sim.system, sim.context), (es.system, None)):
+        forces = [f for f in system.getForces() if f.getName() == WINDOW_FORCE_NAME]
+        if len(forces) != 1:
+            raise RuntimeError(f'release_after_prep: expected one {WINDOW_FORCE_NAME!r} force, found {len(forces)}')
+        f = forces[0]
+        groups, (k, lo, hi) = f.getBondParameters(0)
+        f.setBondParameters(0, groups, [0.0, lo, hi])
+        if ctx is not None:
+            f.updateParametersInContext(ctx)
+            done += 1
+    e = sim.context.getState(getEnergy=True, groups={T.FORCE_GROUPS['restraint']}).getPotentialEnergy()
+    e = e.value_in_unit(unit.kilojoule_per_mole)
+    if done != 1 or abs(e) > 1e-6:
+        raise RuntimeError(f'release_after_prep: window not released (restraint energy {e:g} kJ/mol)')
+    print(f'surface window released (k {k:g} -> 0) after the preparation: production MD is unrestrained', flush=True)
+    return dict(released_after='z-NPT preparation (nvt_ps at fixed volume)', k_before=float(k),
+                lo_nm=float(lo), hi_nm=float(hi))
+
+
+def solute_nonbonded(solute_dir):
+    """Per-atom (q e, sigma nm, epsilon kJ/mol) and element of the solute force field in
+    solute_dir (solute.pdb + solute.xml), in pdb atom order."""
+    from openmm import app
+    d = Path(solute_dir)
+    pdb = app.PDBFile(str(d / 'solute.pdb'))
+    solo = app.ForceField(str(d / 'solute.xml')).createSystem(pdb.topology, nonbondedMethod=app.NoCutoff)
+    nb = T.nonbonded_force(solo)      # keep solo referenced: a force of a freed System reads as empty
+    par = [nb.getParticleParameters(i) for i in range(nb.getNumParticles())]
+    return ([(q.value_in_unit(unit.elementary_charge), s.value_in_unit(unit.nanometer),
+              e.value_in_unit(unit.kilojoule_per_mole)) for q, s, e in par],
+            [a.element.symbol for a in pdb.topology.atoms()])
+
+
+def oxidise(es, sim, ox):
+    """Vertical oxidation on the surface (cfg oxidise_after_prep = {'solute_dir': ...}; oxidation
+    run, 2026-11-25, user: 14a is oxidised on the surface, then see whether and how it moves away).
+
+    At the end of the restrained preparation the solute's nonbonded parameters (charges, LJ and
+    the scaled 1-4 pairs) switch to those of the force field in ox['solute_dir'] (14a -> 14a_ox,
+    -3 -> -2) while water, ions and double layer are still arranged for the old state. Bonded
+    terms stay those of the old solute (same atoms and connectivity; 14a vs 14a_ox DFT bond
+    lengths differ by 0.01 A rms, at most 0.04 A). The electron goes to the electrode, which this model
+    cannot charge, so the box is kept neutral by switching off the counterion(s) nearest the
+    liquid mid-plane, far from both double layers: charge and LJ epsilon 0, field term 0, mass 0
+    (it stays put and interacts with nothing), as ghost_counterions does. Applied to the running
+    context (reinitialised, state preserved) and to es.system (system.xml)."""
+    import openmm as mm
+    new, elements = solute_nonbonded(ox['solute_dir'])
+    sol = list(es.indices['solute'])
+    atoms = list(es.topology.atoms())
+    if len(new) != len(sol) or [atoms[i].element.symbol for i in sol] != elements:
+        raise ValueError(f"oxidise: {ox['solute_dir']} does not match the solute atoms (count or order)")
+    nb0 = T.nonbonded_force(es.system)
+    old = {i: tuple(v.value_in_unit(u) for v, u in zip(nb0.getParticleParameters(i), (
+        unit.elementary_charge, unit.nanometer, unit.kilojoule_per_mole))) for i in sol}
+    newp = dict(zip(sol, new))
+    dq = sum(v[0] for v in new) - sum(v[0] for v in old.values())
+    n_ghost = int(round(dq))
+    if abs(dq - n_ghost) > 1e-3 or n_ghost < 1:
+        raise ValueError(f'oxidise: charge change {dq:+.4f} e; expected a positive integer (oxidation)')
+    # scale factors of the solute's 1-4 pairs, measured from the existing exceptions
+    sset = set(sol)
+    qs, es_ = [], []
+    for k in range(nb0.getNumExceptions()):
+        i, j, qq, sg, ep = nb0.getExceptionParameters(k)
+        if i in sset and j in sset:
+            qq, ep = qq.value_in_unit(unit.elementary_charge ** 2), ep.value_in_unit(unit.kilojoule_per_mole)
+            if qq != 0.0 and old[i][0] * old[j][0] != 0.0:
+                qs.append(qq / (old[i][0] * old[j][0]))
+            if ep != 0.0 and old[i][2] * old[j][2] > 0.0:
+                es_.append(ep / np.sqrt(old[i][2] * old[j][2]))
+    q14, e14 = float(np.median(qs)), float(np.median(es_))
+    if np.ptp(qs) > 1e-4 or np.ptp(es_) > 1e-4:
+        raise ValueError(f'oxidise: 1-4 scale factors are not uniform (q {np.ptp(qs):.2e}, LJ {np.ptp(es_):.2e})')
+    # counterion(s) to switch off: cations nearest the liquid mid-plane (cell z, slab centred on 0)
+    state = sim.context.getState(getPositions=True)
+    x = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    lz = state.getPeriodicBoxVectors()[2][2].value_in_unit(unit.nanometer)
+    cations = list(es.indices.get('cation') or [])
+    if len(cations) < n_ghost:
+        raise ValueError('oxidise: not enough cations to keep the box neutral')
+    zc = np.mod(x[cations, 2], lz)
+    ghosts = [cations[k] for k in np.argsort(np.abs(zc - 0.5 * lz))[:n_ghost]]
+    for system in (sim.system, es.system):
+        nb = T.nonbonded_force(system)
+        for i in sol:
+            nb.setParticleParameters(i, newp[i][0], newp[i][1], newp[i][2])
+        for k in range(nb.getNumExceptions()):
+            i, j, qq, sg, ep = nb.getExceptionParameters(k)
+            if i in sset and j in sset and (qq.value_in_unit(unit.elementary_charge ** 2) != 0.0
+                                            or ep.value_in_unit(unit.kilojoule_per_mole) != 0.0):
+                nb.setExceptionParameters(k, i, j, q14 * newp[i][0] * newp[j][0],
+                                          0.5 * (newp[i][1] + newp[j][1]),
+                                          e14 * np.sqrt(newp[i][2] * newp[j][2]))
+        for g in ghosts:
+            q, sg, ep = nb.getParticleParameters(g)
+            nb.setParticleParameters(g, 0.0, sg, 0.0)
+            system.setParticleMass(g, 0.0)
+        field = [f for f in system.getForces()
+                 if isinstance(f, mm.CustomExternalForce) and f.getName() == T.FIELD_FORCE_NAME]
+        if len(field) != 1:
+            raise RuntimeError('oxidise: expected one field force')
+        seen = set()
+        for k in range(field[0].getNumParticles()):
+            i, par = field[0].getParticleParameters(k)
+            if i in sset:
+                field[0].setParticleParameters(k, i, [newp[i][0]])
+                seen.add(i)
+            elif i in ghosts:
+                field[0].setParticleParameters(k, i, [0.0])
+        if any(newp[i][0] != 0.0 for i in sset - seen):
+            raise RuntimeError('oxidise: a charged solute atom is missing from the field force')
+        total = sum(nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                    for i in range(system.getNumParticles()))
+        if abs(total) > 1e-4:
+            raise RuntimeError(f'oxidise: box charge {total:+.4f} e after the switch')
+    sim.context.reinitialize(preserveState=True)
+    info = dict(at='release (end of the restrained z-NPT preparation)', solute_dir=str(ox['solute_dir']),
+                solute_charge_before_e=round(sum(v[0] for v in old.values()), 4),
+                solute_charge_after_e=round(sum(v[0] for v in new), 4), scale_14_coulomb=q14, scale_14_lj=e14,
+                ghost_counterions=ghosts, ghost_z_nm=[float(np.mod(x[g, 2], lz)) for g in ghosts],
+                box_z_nm=float(lz), bonded='unchanged (old solute)')
+    print(f"oxidised on the surface: solute {info['solute_charge_before_e']:+.0f} -> "
+          f"{info['solute_charge_after_e']:+.0f} e ({ox['solute_dir']}); counterion(s) {ghosts} switched off "
+          f"at z {', '.join(f'{z:.2f}' for z in info['ghost_z_nm'])} nm (mid-plane {0.5 * lz:.2f})", flush=True)
+    return info
+
+
 def main(cfg):
     out = Path(cfg['output'])
     out.mkdir(parents=True, exist_ok=True)
     solute_pdb, solute_xml = solute_files(cfg, out)                      # 1
     species, proportions = electrolyte(cfg)                              # 3
     bulk = cfg.get('system', 'electrode') == 'bulk_reference'
+    padding = apply_padding(cfg, solute_pdb, bulk)                       # lateral box from the solute
     graphite = None if bulk else make_graphite(cfg)                      # 2
     height, window = (None, None) if bulk else leg_window(cfg, graphite)
     flip, rotation = (False, None) if bulk else solute_orientation(cfg, solute_pdb, solute_xml)
@@ -596,12 +889,23 @@ def main(cfg):
               f'bulk NPT density {bulk_density:.1f} kg/m3')
     es = make(rho, 0.0 if bulk else cfg['field_V_per_nm'])
     es.metadata['solute']['orientation'] = cfg.get('orientation')
+    if padding:
+        es.metadata['padding'] = padding
     if cfg.get('ghost_counterion'):
         ghost_counterions(es)
     if cfg.get('ghost_solute'):
         ghost_solute(es)
+    if cfg.get('charged_slab'):
+        charge_slab(es, cfg)
 
     npt = md.get('pressure_coupling') == 'z'
+    release = bool((cfg.get('restraint') or {}).get('release_after_prep'))
+    if release and not (npt and md.get('nvt_ps', 1000.0) and md.get('steps')):
+        raise ValueError('restraint.release_after_prep needs md.pressure_coupling z, nvt_ps > 0 and md.steps')
+    if release and (cfg.get('fep') or {}).get('run'):
+        raise ValueError('restraint.release_after_prep is for MD-only runs (fep.run false)')
+    if cfg.get('oxidise_after_prep') and not release:
+        raise ValueError('oxidise_after_prep needs restraint.release_after_prep (the oxidised solute is released)')
     if md.get('pressure_coupling') not in (None, 'z'):
         raise ValueError("md.pressure_coupling must be None or 'z'")
     if md.get('minimize', True) or md.get('steps'):                     # 5
@@ -620,6 +924,11 @@ def main(cfg):
                       f"{check['delta_kj_mol']:+.3f} vs {check['expected_kj_mol']:+.3f} kJ/mol")
             prep = equilibrate_z_npt(sim, md, out, seed=cfg.get('seed') or 1)
             prep['field_scaling_check'] = check
+            if release:
+                es.metadata['restraint_release'] = release_window(es, sim)
+                if cfg.get('oxidise_after_prep'):
+                    es.metadata['oxidation'] = oxidise(es, sim, cfg['oxidise_after_prep'])
+                window = None              # production: plain MD with observables, no window statistics
         heights = profiles = tilts = ring_heights = None
         output = None
         if md.get('steps') and md.get('report_ps'):              # water_4V-style trajectory + observables
@@ -651,7 +960,8 @@ def main(cfg):
         es.positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
         es.metadata['pre_fep_md'] = dict(minimized=md.get('minimize', True), steps=md.get('steps', 0),
                                          timestep_fs=md.get('timestep_fs', 2.0),
-                                         ensemble='z-NPT (x, y fixed)' if npt else 'NVT')
+                                         ensemble=('NVT (barostat_frequency 0)' if npt and not md.get('barostat_frequency', 25)
+                                                   else 'z-NPT (x, y fixed)' if npt else 'NVT'))
         if npt:                     # carry the final box into system.xml/pdb; FEP windows keep z-NPT
             box = state.getPeriodicBoxVectors()
             es.topology.setPeriodicBoxVectors(box)

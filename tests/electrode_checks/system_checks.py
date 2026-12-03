@@ -542,6 +542,120 @@ def test_working_script():
           and es.metadata['pre_fep_md']['steps'] == 50, f'{sysx.getNumParticles()} particles')
 
 
+def test_padding():
+    """padding_nm: lateral box = solute diameter + 2 * padding, rounded up to whole cells."""
+    from veloxchem.electrode.graphite.graphite import lattice_cells, padded_lateral_nm
+    pdb = SOLUTE / 'solute.pdb'
+    d = build_system.solute_diameter_nm(pdb)
+    cfg = dict(graphite=dict(carbon_set='wu_aluru', layers=4, lateral_nm=[4.0, 4.0]), padding_nm=2.0)
+    rec = build_system.apply_padding(cfg, pdb, False)
+    lx, ly = cfg['graphite']['lateral_nm']
+    nx, ny = lattice_cells(lx, ly)
+    box = GraphiteBuilder('wu_aluru', layers=1, lateral_nm=(lx, ly)).model.box_xy
+    check('padding: lateral >= d + 2 pad, whole cells, recorded',
+          min(lx, ly) >= d + 4.0 - 1e-9 and np.allclose(padded_lateral_nm(lx, ly), [lx, ly])
+          and np.allclose(box[:2], [lx, ly]) and rec['lateral_nm_requested'] == [4.0, 4.0]
+          and rec['padding_nm'] == 2.0, f'd {d:.3f} nm -> {lx:.3f} x {ly:.3f} nm ({nx} x {ny} cells)')
+    cfg = dict(graphite=dict(lateral_nm=[4.0, 4.0]), padding_nm=1.0, padding_diameter_nm=2.0)
+    build_system.apply_padding(cfg, pdb, False)
+    zz = dict(graphite=dict(lateral_nm=[4.0, 4.0], orientation='zigzag_x'), padding_nm=1.0,
+              padding_diameter_nm=2.0)
+    build_system.apply_padding(zz, pdb, False)
+    check('padding: padding_diameter_nm overrides the solute; zigzag swaps the cell lengths',
+          min(cfg['graphite']['lateral_nm']) >= 4.0
+          and np.allclose(zz['graphite']['lateral_nm'], cfg['graphite']['lateral_nm'][::-1]))
+    off = dict(graphite=dict(lateral_nm=[4.0, 4.0]), padding_nm=None)
+    bulk = dict(padding_nm=2.0, bulk_box_nm=5.0)
+    rec_b = build_system.apply_padding(bulk, pdb, True)
+    check('padding: None keeps lateral_nm; bulk reference cube = d + 2 pad',
+          build_system.apply_padding(off, pdb, False) is None and off['graphite']['lateral_nm'] == [4.0, 4.0]
+          and math.isclose(bulk['bulk_box_nm'], d + 4.0) and math.isclose(rec_b['bulk_box_nm'], d + 4.0))
+    with raises('negative padding refused'):
+        build_system.apply_padding(dict(graphite=dict(lateral_nm=[4, 4]), padding_nm=-1.0), pdb, False)
+
+
+def test_phosphate():
+    """K-phosphate buffer electrolyte: neutral proportions, shipped force fields, neutral slab box."""
+    from veloxchem.electrode.system_tools import SPECIES, phosphate_mixture
+    sp, prop = phosphate_mixture()
+    charge = dict(water_spce=0, HPO4_gaff2_resp=-2, PO4_gaff2_resp=-3, OH_bonthuis2016=-1, K_jc_spce=1)
+    check('phosphate mixture: proportions neutral, recipe molalities',
+          abs(sum(charge[s] * p for s, p in zip(sp, prop))) < 1e-9
+          and math.isclose(prop[1], 22.3 / 174.18 / 0.2493),
+          ', '.join(f'{s} {p:.3f}' for s, p in zip(sp, prop)))
+    check('HPO4/PO4 force fields shipped',
+          all(Path(SPECIES[k]['ffxml']).exists() for k in ('HPO4_gaff2_resp', 'PO4_gaff2_resp')))
+    gb = GraphiteBuilder('wu_aluru', layers=2, lateral_nm=(2.6, 2.5))
+    es = build(gb, SOLUTE / 'solute.pdb', SOLUTE / 'solute.xml', sp, prop, box_z_nm=4.5, seed=4)
+    names = {r.name for r in es.topology.residues()}
+    check('phosphate slab box neutral, with HPO4 2- and PO4 3-',
+          abs(es.metadata['total_charge']) < 1e-6 and {'HPO', 'PO4', 'K'} <= names, str(sorted(names)))
+
+
+def test_charge_slab():
+    """Symmetric constant-charge slab: outer layers +n e each, 2n cations switched off, no field."""
+    es = small_system()
+    with raises('charged_slab refuses an applied field'):
+        build_system.charge_slab(es, dict(charged_slab={'e_per_face': 1}, field_V_per_nm=0.5))
+    build_system.charge_slab(es, dict(charged_slab={'e_per_face': 1}, field_V_per_nm=0.0))
+    nb = nonbonded_force(es.system)
+    q = np.array([nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                  for i in range(es.system.getNumParticles())])
+    cs = es.metadata['charged_slab']
+    top, bot = list(es.indices['top_layer']), list(es.indices['bottom_layer'])
+    check('charged slab: +1 e per outer layer, neutral box, 2 K+ switched off',
+          math.isclose(q[top].sum(), 1.0) and math.isclose(q[bot].sum(), 1.0) and abs(q.sum()) < 1e-6
+          and len(cs['ghost_ions']) == 2
+          and all(es.system.getParticleMass(i)._value == 0 for i in cs['ghost_ions']),
+          f"sigma {cs['sigma_uC_cm2']:.2f} uC/cm2 per face")
+
+
+def test_release_and_oxidise():
+    """Desorption (restraint.release_after_prep) and vertical oxidation (oxidise_after_prep)
+    through build_system.main, with padding. The oxidised force field is a stand-in: the example
+    solute with its charges scaled from -3 to -2 e."""
+    import re
+    ox = Path(tempfile.mkdtemp(prefix='eb_ox_'))
+    (ox / 'solute.pdb').write_text((SOLUTE / 'solute.pdb').read_text())
+    xml = (SOLUTE / 'solute.xml').read_text()
+    (ox / 'solute.xml').write_text(re.sub(r'charge="([-0-9.eE+]+)"',
+                                          lambda mt: f'charge="{float(mt.group(1)) * 2.0 / 3.0!r}"', xml))
+    q_new = sum(q for q, _, _ in build_system.solute_nonbonded(ox)[0])
+    check('stand-in oxidised force field: -2 e', abs(q_new + 2.0) < 1e-3, f'{q_new:+.4f}')
+    for oxid in (False, True):
+        out = Path(tempfile.mkdtemp(prefix='eb_rel_'))
+        cfg = build_system.load_config([])
+        cfg.update(output=str(out), box_z_nm=4.5, padding_nm=0.45, height_nm=0.4, field_V_per_nm=0.5,
+                   graphite=dict(carbon_set='wu_aluru', layers=2, lateral_nm=[4.0, 4.0]),
+                   electrolyte={'KOH': 1.0},
+                   restraint=dict(leg='surface', h_min=0.0, h_max=0.8, k=2000, release_after_prep=True),
+                   md=dict(minimize=True, steps=50, nvt_ps=0.1, pressure_coupling='z', platform='CPU'),
+                   fep=dict(run=False))
+        if oxid:
+            cfg['oxidise_after_prep'] = dict(solute_dir=str(ox))
+        es = build_system.main(cfg)
+        m = json.loads((out / 'metadata.json').read_text())
+        sysx = mm.XmlSerializer.deserialize((out / 'system.xml').read_text())
+        win = [f for f in sysx.getForces() if f.getName() == build_system.WINDOW_FORCE_NAME]
+        released = len(win) == 1 and win[0].getBondParameters(0)[1][0] == 0.0 and 'restraint_release' in m
+        pad = m.get('padding') or {}
+        padded = pad.get('padding_nm') == 0.45 and min(m['box_nm'][:2]) >= pad['diameter_nm'] + 0.9 - 1e-6
+        if not oxid:
+            check('release_after_prep: window k = 0 in system.xml; padded lateral box', released and padded,
+                  f"box {np.round(m['box_nm'], 3).tolist()}")
+            with raises('release_after_prep refuses an FEP run'):
+                build_system.main(dict(cfg, fep=dict(run=True)))
+        else:
+            o = m.get('oxidation') or {}
+            nb = nonbonded_force(sysx)
+            qs = [nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                  for i in range(sysx.getNumParticles())]
+            sol_q = sum(qs[i] for i in es.indices['solute'])
+            check('oxidise_after_prep: solute -3 -> -2 e, one K+ switched off, box neutral, released',
+                  released and abs(sol_q + 2.0) < 1e-3 and len(o.get('ghost_counterions', [])) == 1
+                  and abs(sum(qs)) < 1e-4, f"ghost {o.get('ghost_counterions')}")
+
+
 def functionalised_graphite():
     t = load_templates() or load_templates(TEST_TEMPLATE_FILE)
     return (GraphiteBuilder('steele', 3, (4.3, 4.3)).add_step(edge='zigzag', keep_fraction=0.5)
@@ -563,6 +677,10 @@ if __name__ == '__main__':
     test_build_functionalised(functionalised_graphite())
     test_working_script()
     test_adsorption_legs()
+    test_padding()
+    test_phosphate()
+    test_charge_slab()
+    test_release_and_oxidise()
     if '--fep' in sys.argv:
         test_tiny_fep(folder)
     from veloxchem.electrode.system_tools import fep_driver_base

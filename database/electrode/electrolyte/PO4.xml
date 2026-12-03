@@ -1,0 +1,45 @@
+<?xml version="1.0" ?>
+<ForceField>
+    <AtomTypes>
+        <Type name="P_PO4" class="1_PO4" element="P" mass="30.973762"/>
+        <Type name="O1_PO4" class="2_PO4" element="O" mass="15.994915"/>
+        <Type name="O2_PO4" class="3_PO4" element="O" mass="15.994915"/>
+        <Type name="O3_PO4" class="4_PO4" element="O" mass="15.994915"/>
+        <Type name="O4_PO4" class="5_PO4" element="O" mass="15.994915"/>
+    </AtomTypes>
+    <Residues>
+        <Residue name="PO4">
+            <Atom name="P" type="P_PO4" charge="1.4659639999999998"/>
+            <Atom name="O1" type="O1_PO4" charge="-1.116491"/>
+            <Atom name="O2" type="O2_PO4" charge="-1.116491"/>
+            <Atom name="O3" type="O3_PO4" charge="-1.116491"/>
+            <Atom name="O4" type="O4_PO4" charge="-1.116491"/>
+            <Bond atomName1="P" atomName2="O1"/>
+            <Bond atomName1="P" atomName2="O2"/>
+            <Bond atomName1="P" atomName2="O3"/>
+            <Bond atomName1="P" atomName2="O4"/>
+        </Residue>
+    </Residues>
+    <HarmonicBondForce>
+        <Bond class1="1_PO4" class2="2_PO4" length="0.15622878650658611" k="443085.5999999999"/>
+        <Bond class1="1_PO4" class2="3_PO4" length="0.15621668809453088" k="443085.5999999999"/>
+        <Bond class1="1_PO4" class2="4_PO4" length="0.15620896554245223" k="443085.5999999999"/>
+        <Bond class1="1_PO4" class2="5_PO4" length="0.1561398610957471" k="443085.5999999999"/>
+    </HarmonicBondForce>
+    <HarmonicAngleForce>
+        <Angle class1="2_PO4" class2="1_PO4" class3="3_PO4" angle="1.912342437554493" k="715.464"/>
+        <Angle class1="2_PO4" class2="1_PO4" class3="4_PO4" angle="1.9090587837253667" k="715.464"/>
+        <Angle class1="2_PO4" class2="1_PO4" class3="5_PO4" angle="1.9098664656805104" k="715.464"/>
+        <Angle class1="3_PO4" class2="1_PO4" class3="4_PO4" angle="1.9097404322260054" k="715.464"/>
+        <Angle class1="3_PO4" class2="1_PO4" class3="5_PO4" angle="1.9100886217822777" k="715.464"/>
+        <Angle class1="4_PO4" class2="1_PO4" class3="5_PO4" angle="1.9127042614930532" k="715.464"/>
+    </HarmonicAngleForce>
+    <PeriodicTorsionForce/>
+    <NonbondedForce coulomb14scale="0.8333333333333334" lj14scale="0.5">
+        <Atom type="P_PO4" charge="1.4659639999999998" sigma="0.36940224448971026" epsilon="0.9602280000000001"/>
+        <Atom type="O1_PO4" charge="-1.116491" sigma="0.3048120874245357" epsilon="0.6121192000000001"/>
+        <Atom type="O2_PO4" charge="-1.116491" sigma="0.3048120874245357" epsilon="0.6121192000000001"/>
+        <Atom type="O3_PO4" charge="-1.116491" sigma="0.3048120874245357" epsilon="0.6121192000000001"/>
+        <Atom type="O4_PO4" charge="-1.116491" sigma="0.3048120874245357" epsilon="0.6121192000000001"/>
+    </NonbondedForce>
+</ForceField>

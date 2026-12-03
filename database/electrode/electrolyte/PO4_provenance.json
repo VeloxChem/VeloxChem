@@ -1,0 +1,39 @@
+{
+ "smiles": "P(=O)([O-])([O-])[O-]",
+ "charge": -3,
+ "multiplicity": 1,
+ "optimisation": "B3LYP-D3/def2-TZVP in C-PCM water, VeloxChem OptimizationDriver",
+ "charges": "RESP HF/6-31G* (MMForceFieldGenerator.create_topology default)",
+ "force_field": "GAFF2",
+ "labels": [
+  "P",
+  "O",
+  "O",
+  "O",
+  "O"
+ ],
+ "resp_charges": [
+  1.4659639999999998,
+  -1.116491,
+  -1.116491,
+  -1.116491,
+  -1.116491
+ ],
+ "gaff_types": [
+  "p5",
+  "o",
+  "o",
+  "o",
+  "o"
+ ],
+ "P_O_angstrom": [
+  1.5614,
+  1.5621,
+  1.5622,
+  1.5623
+ ],
+ "total_charge": -3.0,
+ "veloxchem": "1.0rc4",
+ "optimisation_s": 483.8095169067383,
+ "parametrisation_s": 2.608433961868286
+}

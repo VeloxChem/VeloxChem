@@ -218,6 +218,15 @@ def lattice_cells(length_x, length_y, cc=CC_BOND, orientation='armchair_x'):
     return max(1, round(length_x / ax)), max(1, round(length_y / ay))
 
 
+def padded_lateral_nm(min_x, min_y, cc=CC_BOND, orientation='armchair_x'):
+    """Smallest whole-cell lateral lengths >= (min_x, min_y) in the final x/y frame (padding:
+    rounding up, so the requested gap is never cut). lattice_cells() maps them back exactly."""
+    ax, ay = 3 * cc, math.sqrt(3) * cc
+    if orientation == 'zigzag_x':
+        ax, ay = ay, ax
+    return [math.ceil(min_x / ax - 1e-9) * ax, math.ceil(min_y / ay - 1e-9) * ay]
+
+
 # ------------------------------------------------------------------ builders
 
 def make_slab(carbon_set, layers=3, lateral_nm=(5.0, 5.0), *, stacking='AB',
