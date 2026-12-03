@@ -105,15 +105,8 @@ def _Molecule_smiles_to_xyz(smiles_str,
 
         use_random_coords = (mol_full.GetNumConformers() == 0)
 
-        # NOTE: an embedded and UFF-optimized geometry can have atom distances
-        # that do not match the bonds of the SMILES string, for example two
-        # hydrogens 0.6 Angstrom apart. UFFOptimizeMolecule does not report
-        # this: it returns 1 (not converged within maxIters) for good
-        # geometries as well. A geometry is accepted only when
-        # get_connectivity_matrix finds the bonds of the SMILES string;
-        # otherwise the molecule is embedded again.
-        # For some SMILES no attempt passes, for example SF6 and cisplatin,
-        # where UFF has no atom type for the central atom.
+        # check whether get_connectivity_matrix finds the bonds of the SMILES
+        # string; re-embed if not
         max_attempts = 10
         for _ in range(max_attempts):
             AllChem.EmbedMolecule(mol_full, useRandomCoords=use_random_coords)
@@ -209,13 +202,10 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
             center_b = sub_mol.center_of_mass_in_bohr()
             coords_b = sub_mol.get_coordinates_in_bohr()
 
-            # NOTE: get_connectivity_matrix takes atoms within 1.3 times the
-            # sum of their covalent radii as bonded, which exceeds 10 bohr for
-            # large atoms (12.0 bohr for Cs-Cs). The gap of 10 bohr along x is
-            # widened beyond that distance for the largest radius on each
-            # side, so that no bond is found between components. The H-H
-            # distance of get_connectivity_matrix (1.8 times the sum of the
-            # radii) is below 10 bohr.
+            # widen the gap along x beyond the bond distance of
+            # get_connectivity_matrix (1.3 times the sum of the covalent radii)
+            # for the largest radius on each side, so that no bond is found
+            # between components
             largest_bond_in_bohr = 1.3 * (
                 np.max(mol.covalent_radii_to_numpy()) +
                 np.max(sub_mol.covalent_radii_to_numpy()))
@@ -1740,7 +1730,7 @@ def _Molecule_moments_of_inertia(self, principal_axes=False):
     Ivals, Ivecs = np.linalg.eigh(Imom)
 
     if principal_axes:
-        # Note: Eigenvectors are in the rows after transpose
+        # eigenvectors are in the rows after the transpose
         return Ivals, Ivecs.T
     else:
         return Ivals
@@ -2052,13 +2042,10 @@ def _Molecule_partition_atoms_by_weight(self, comm, weights):
         The list of atom indices for the current MPI rank.
     """
 
-    # NOTE: dealing the atoms round robin balances how many each rank is given,
-    # which is not what costs. An atom in the middle of a molecule survives
-    # screening against far more of it than one at the edge, so equal counts of
-    # atoms are unequal counts of values. The atoms are handed out heaviest first,
-    # each to the rank carrying least so far, which is the longest processing time
-    # rule: it is one pass, and no rank ends more than a third above the lightest
-    # possible.
+    # Dealing the atoms round robin balances their number, not their work: an
+    # atom in the middle of a molecule keeps far more values after screening
+    # than one at the edge. The atoms are handed out heaviest first, each to the
+    # rank with the least load so far (the longest-processing-time rule).
 
     nnodes = comm.Get_size()
 
@@ -2080,10 +2067,8 @@ def _Molecule_partition_atoms_by_weight(self, comm, weights):
             shares[lightest].append(atom)
             loads[lightest] += weights[atom]
 
-        # NOTE: the atoms of a rank are given back in the order of the molecule.
-        # Which rank holds an atom is what the weights decide; the order within a
-        # rank is not theirs to decide, and the dense index of the auxiliary basis
-        # is walked in ascending order everywhere else.
+        # the weights decide which rank holds an atom; the atoms of a rank are
+        # given back in the order of the molecule
 
         shares = [sorted(share) for share in shares]
     else:
