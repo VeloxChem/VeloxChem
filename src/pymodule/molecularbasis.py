@@ -709,18 +709,33 @@ def _MolecularBasis_get_string(self, title):
             bas_str += '\n'
     bas_str += '\n'
 
+    # The replacement atom bases are listed under one header per basis set
+    # name, in the order the names first appear. MolecularBasis.read gives a
+    # dummy atom (Bq) an atom basis with identifier 0, an empty name and no
+    # functions; it is not listed. A ghost atom (Bq_O) gets the atom basis of
+    # its element, with the identifier of the element and the name of the
+    # basis set, and is listed with it.
+    replacement_names = []
     for abasis in self.basis_sets():
-        if abasis.get_name() != mlabel:
-            label = "Replacement Basis: " + abasis.get_name()
-            bas_str += f'{label:<60s}\n\n'
-            label = 'Contracted GTOs'
-            bas_str += "  Atom " + f'{label:<26}'
-            label = 'Primitive GTOs'
-            bas_str += f'{label:<30}'
-            if has_ecp:
-                label = 'Core Electrons'
-                bas_str += f'{label:<16}'
-            bas_str += '\n\n'
+        is_dummy = (abasis.get_identifier() == 0 and abasis.get_name() == '')
+        if (not is_dummy and abasis.get_name() != mlabel and
+                abasis.get_name() not in replacement_names):
+            replacement_names.append(abasis.get_name())
+
+    for rname in replacement_names:
+        label = "Replacement Basis: " + rname
+        bas_str += f'{label:<60s}\n\n'
+        label = 'Contracted GTOs'
+        bas_str += "  Atom " + f'{label:<26}'
+        label = 'Primitive GTOs'
+        bas_str += f'{label:<30}'
+        if has_ecp:
+            label = 'Core Electrons'
+            bas_str += f'{label:<16}'
+        bas_str += '\n\n'
+        for abasis in self.basis_sets():
+            if abasis.get_name() != rname:
+                continue
             id_elem = abasis.get_identifier()
             bas_str += f'  {chemical_element_name(id_elem):<6s}'
             bas_str += f'{abasis.contraction_str():<26s}'
@@ -729,9 +744,10 @@ def _MolecularBasis_get_string(self, title):
                 atom_ecp = abasis.get_ecp_potential()
                 n_core_elec = atom_ecp.number_of_core_electrons()
                 bas_str += f'{str(n_core_elec):<16s}'
-            else:
+            elif has_ecp:
                 bas_str += f'{"":<16s}'
-            bas_str += '\n\n'
+            bas_str += '\n'
+        bas_str += '\n'
 
     label = 'Contracted Basis Functions : '
     label += f'{self.get_dimensions_of_basis()}'

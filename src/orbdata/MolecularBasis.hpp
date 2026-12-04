@@ -295,7 +295,8 @@ class CMolecularBasis
     /// @return The number of primitive atomic orbitals.
     auto dimensions_of_primitive_basis() const -> size_t;
 
-    /// @brief Gets name of molecular basis.
+    /// @brief Gets name of molecular basis, dummy atoms (Bq) not counted and
+    /// ghost atoms (Bq_O) counted.
     /// @return the name of molecular basis.
     std::string get_label() const;
 
@@ -314,8 +315,10 @@ class CMolecularBasis
     /// @return The vector of basis function indices.
     auto index_map(const std::vector<int> &atoms, const int angular_momentum, const size_t npgtos) const -> std::vector<size_t>;
 
-    /// @brief Gets main atom basis label in molecular basis.
-    /// @return The main atom basis label.
+    /// @brief Gets main atom basis label in molecular basis, the label on the
+    /// most atoms, dummy atoms (Bq) not counted and ghost atoms (Bq_O) counted.
+    /// @return The main atom basis label, or an empty string if there are only
+    /// dummy atoms.
     auto main_basis_label() const -> std::string;
 
     /// @brief Creates string representation map of basis functions.
@@ -335,7 +338,8 @@ class CMolecularBasis
     /// @brief The vector of atom basis sets indices.
     std::vector<int> _indices;
 
-    /// @brief Gets atom basis labels frequency map.
+    /// @brief Gets atom basis labels frequency map, dummy atoms (Bq) not
+    /// counted and ghost atoms (Bq_O) counted.
     /// @return The labels frequency map.
     auto _labels_frequency_map() const -> std::unordered_map<std::string, int>;
 };

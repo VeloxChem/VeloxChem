@@ -827,3 +827,120 @@ class TestMolecularBasis:
                                            ostream=None)
             assert aux.get_label() == aux_label.upper()
             assert aux == expected
+
+    @staticmethod
+    def get_atom_rows(bas_str):
+
+        # an atom row starts with two spaces and the element name
+        return [
+            line for line in bas_str.splitlines()
+            if line.startswith('  ') and line[2:3].isalpha() and
+            not line.startswith('  Atom')
+        ]
+
+    def test_main_basis_label_with_dummy_atoms(self):
+
+        # three dummy atoms outnumber the two atoms with a basis set
+        mol = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               H   0.000   0.000   0.740
+               Bq  0.000   0.000   3.000
+               Bq  0.000   0.000   4.000
+               Bq  0.000   0.000   5.000""")
+        basis = MolecularBasis.read(mol, 'def2-svp', ostream=None)
+
+        assert basis.get_main_basis_label() == 'DEF2-SVP'
+
+    def test_main_basis_label_with_ghost_atoms(self):
+
+        # the three ghost atoms carry the default basis set and outnumber the
+        # two atoms with a replacement basis set
+        mol = Molecule.read_molecule_string(
+            """H     0.000   0.000   0.000  sto-3g
+               H     0.000   0.000   0.740  sto-3g
+               Bq_O  3.000   0.000   0.000
+               Bq_H  3.000   0.760   0.580
+               Bq_H  3.000  -0.760   0.580""")
+        basis = MolecularBasis.read(mol, 'cc-pvdz', ostream=None)
+
+        assert basis.get_main_basis_label() == 'CC-PVDZ'
+
+        bas_str = basis.get_string('Atomic Basis')
+        main = bas_str.split('Replacement Basis')[0]
+        assert [row.split()[0] for row in self.get_atom_rows(main)
+               ] == ['O', 'H']
+
+    def test_get_label_with_dummy_and_ghost_atoms(self):
+
+        for extra_atom in ('Bq    0.000   0.000   3.000',
+                           'Bq_O  0.000   0.000   3.000'):
+            mol = Molecule.read_molecule_string(
+                'H     0.000   0.000   0.000\n' +
+                'H     0.000   0.000   0.740\n' + extra_atom)
+            basis = MolecularBasis.read(mol, 'def2-svp', ostream=None)
+            assert basis.get_label() == 'DEF2-SVP'
+
+    def test_get_string_with_dummy_atoms(self):
+
+        mol = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               H   0.000   0.000   0.740
+               Bq  0.000   0.000   3.000
+               Bq  0.000   0.000   4.000
+               Bq  0.000   0.000   5.000""")
+        bas_str = MolecularBasis.read(mol, 'def2-svp',
+                                      ostream=None).get_string('Atomic Basis')
+
+        assert 'Basis: DEF2-SVP' in bas_str
+        assert 'Replacement Basis' not in bas_str
+        assert [row.split()[0] for row in self.get_atom_rows(bas_str)] == ['H']
+
+    def test_get_string_with_replacement_basis(self):
+
+        mol = Molecule.read_molecule_string(
+            """O   0.000   0.000   0.000
+               H   0.000   0.760   0.580
+               H   0.000  -0.760   0.580
+               O   3.000   0.000   0.000
+               H   3.000   0.760   0.580
+               H   3.000  -0.760   0.580
+               O   6.000   0.000   0.000  sto-3g
+               H   6.000   0.760   0.580  sto-3g
+               H   6.000  -0.760   0.580  sto-3g""")
+        bas_str = MolecularBasis.read(mol, 'cc-pvdz',
+                                      ostream=None).get_string('Atomic Basis')
+
+        # one header for the replacement basis set, with all its elements
+        assert bas_str.count('Basis: CC-PVDZ') == 1
+        assert bas_str.count('Replacement Basis: STO-3G') == 1
+        replacement = bas_str.split('Replacement Basis: STO-3G')[1]
+        assert [row.split()[0] for row in self.get_atom_rows(replacement)
+               ] == ['O', 'H']
+
+        # without ECP, the rows of the main and the replacement basis sets
+        # have the same width
+        rows = self.get_atom_rows(bas_str)
+        assert len(rows) == 4
+        assert len(set(len(row) for row in rows)) == 1
+
+    def test_get_string_with_ecp(self):
+
+        mol = Molecule.read_molecule_string(
+            """C   0.000   0.000   0.000
+               H   0.000   0.900  -0.600
+               H   0.000  -0.900  -0.600  def2-tzvp
+               I   1.800   0.000   1.100
+               I  -1.800   0.000   1.100  def2-tzvp""")
+        bas_str = MolecularBasis.read(mol, 'def2-svp',
+                                      ostream=None).get_string('Atomic Basis')
+
+        assert bas_str.count('Basis: DEF2-SVP') == 1
+        assert bas_str.count('Replacement Basis: DEF2-TZVP') == 1
+
+        # with an ECP on any atom, every block has the column of core
+        # electrons, blank for the atoms without ECP
+        assert bas_str.count('Core Electrons') == 2
+
+        rows = self.get_atom_rows(bas_str)
+        assert [row.split()[0] for row in rows] == ['C', 'H', 'I', 'H', 'I']
+        assert [row.split()[3:] for row in rows] == [[], [], ['28'], [],
+                                                     ['28']]
+        assert len(set(len(row) for row in rows)) == 1
