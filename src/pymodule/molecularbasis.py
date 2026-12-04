@@ -558,16 +558,19 @@ def _MolecularBasis_read_dict(molecule,
                               basis_name,
                               basis_dict,
                               basis_path='.',
-                              ostream=OutputStream()):
+                              ostream=None):
     """
-    Reads AO basis set from file for given molecule.
+    Reads AO basis set from file for given molecule, with the basis sets of
+    selected atoms given in a dictionary.
 
     :param molecule:
         The molecule.
     :param basis_name:
         Name of the basis set.
     :param basis_dict:
-        Dictionary with additional basis set input.
+        Dictionary that maps from the index of an atom, counted from 1 and
+        given as a string, to the name of its basis set. It takes precedence
+        over the basis set label of the atom in the molecule.
     :param basis_path:
         Path to the basis set.
     :param ostream:
@@ -580,45 +583,23 @@ def _MolecularBasis_read_dict(molecule,
     if ostream is None:
         ostream = OutputStream(None)
 
-    mbasis_dict = _read_basis_file(basis_name, basis_path, ostream)
+    # MolecularBasis.read takes the basis set labels of the atoms from the
+    # molecule; a copy of the molecule is given the basis sets in basis_dict
+    # as labels.
+    atom_basis_labels = []
+    for idx, (bas_label, bas_elem) in enumerate(
+            molecule.get_atom_basis_labels()):
+        bas_label = basis_dict.get(str(idx + 1), bas_label)
+        atom_basis_labels.append((bas_label, bas_elem))
 
-    mol_basis = MolecularBasis()
+    labelled_molecule = type(molecule)(molecule.get_identifiers(),
+                                       molecule._get_coordinates('au'), 'au',
+                                       atom_basis_labels)
 
-    atom_basis_elements = []
-    for bas_label, bas_elem in molecule.get_atom_basis_labels():
-        atom_basis_elements.append(bas_elem)
-
-    for index, elem_id in enumerate(molecule.get_identifiers()):
-        idxstr = str(index + 1)
-        if idxstr in basis_dict:
-            lbasis_name = basis_dict[idxstr]
-            lbasis_dict = _read_basis_file(lbasis_name, basis_path, ostream)
-            basis_key = _gen_basis_key(atom_basis_elements[index], lbasis_dict)
-            if basis_key == 'atombasis_bq':
-                # dummy atom
-                atom_basis = AtomBasis()
-                atom_basis.set_identifier(0)
-                atom_basis.set_name('')
-            else:
-                atom_basis = _read_atom_basis(lbasis_dict[basis_key], elem_id,
-                                              lbasis_name)
-            mol_basis.add(atom_basis)
-        else:
-            basis_key = _gen_basis_key(atom_basis_elements[index], mbasis_dict)
-            if basis_key == 'atombasis_bq':
-                # dummy atom
-                atom_basis = AtomBasis()
-                atom_basis.set_identifier(0)
-                atom_basis.set_name('')
-            else:
-                atom_basis = _read_atom_basis(mbasis_dict[basis_key], elem_id,
-                                              basis_name)
-            mol_basis.add(atom_basis)
-
-    ostream.print_block(mol_basis.info_str('Atomic Basis'))
-    ostream.flush()
-
-    return mol_basis
+    return MolecularBasis.read(labelled_molecule,
+                               basis_name,
+                               basis_path=basis_path,
+                               ostream=ostream)
 
 
 @staticmethod

@@ -1,3 +1,4 @@
+import inspect
 import pickle
 
 from mpi4py import MPI
@@ -173,6 +174,56 @@ class TestMolecularBasis:
         assert a_basis.get_label() == 'MIXED-BASIS-SETS'
         b_basis = self.get_h2o_mixed()
         assert a_basis == b_basis
+
+    def test_read_dict_with_ghost_atoms(self):
+
+        mol = Molecule.read_molecule_string("""O     0.000   0.000   0.000
+               H     0.000   0.760   0.580
+               H     0.000  -0.760   0.580
+               Bq_O  3.000   0.000   0.000
+               Bq_H  3.000   0.760   0.580""")
+
+        # each ghost atom has the basis set of its own element
+        a_basis = MolecularBasis.read_dict(mol, 'cc-pvdz', {}, ostream=None)
+        b_basis = MolecularBasis.read(mol, 'cc-pvdz', ostream=None)
+        assert a_basis.get_dimensions_of_basis() == 43
+        assert a_basis == b_basis
+
+    def test_read_dict_with_ecp(self):
+
+        mol = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               I   0.000   0.000   1.610""")
+
+        a_basis = MolecularBasis.read_dict(mol, 'cc-pvdz', {'2': 'def2-svp'},
+                                           ostream=None)
+        assert a_basis.has_ecp()
+        assert a_basis.get_number_of_ecp_core_electrons() == [0, 28]
+
+    def test_read_dict_with_atom_basis_labels(self):
+
+        mol = Molecule.read_molecule_string(
+            """O   0.000   0.000  -1.000  def2-svpd
+               H   0.000   1.400  -2.100
+               H   0.000  -1.400  -2.100""",
+            units='au')
+
+        # the basis set labels of the atoms in the molecule are applied
+        a_basis = MolecularBasis.read_dict(mol, 'def2-svp', {}, ostream=None)
+        b_basis = MolecularBasis.read(mol, 'def2-svp', ostream=None)
+        assert a_basis == b_basis
+
+        # the dictionary takes precedence over the labels in the molecule
+        a_basis = MolecularBasis.read_dict(mol, 'def2-svp', {'1': 'def2-svp'},
+                                           ostream=None)
+        b_basis = MolecularBasis.read(self.get_h2o(), 'def2-svp', ostream=None)
+        assert a_basis == b_basis
+
+    def test_read_dict_default_ostream(self):
+
+        # as in read, no output stream is created when the module is imported
+        for method in (MolecularBasis.read, MolecularBasis.read_dict):
+            params = inspect.signature(method).parameters
+            assert params['ostream'].default is None
 
     def test_pickle(self):
 
