@@ -1519,7 +1519,7 @@ class TestMolecule:
         # UFF leaves linear and planar molecules flat to about 1e-4 bohr
         tol = 1.0e-3
 
-        mol = Molecule.read_smiles('[Ne]')
+        mol = Molecule.read_smiles('[Na+]')
         assert np.max(np.abs(mol.get_coordinates_in_bohr())) < tol
 
         mol = Molecule.read_smiles('O=C=O')
@@ -1625,9 +1625,9 @@ class TestMolecule:
 
         pytest.importorskip('rdkit')
 
-        # get_connectivity_matrix takes Cs-Cs and Rb-Rb within about 12.0 and
-        # 10.8 bohr as bonded, more than the 10 bohr gap between components
-        for smiles in ['[Cs+].[Cs+].[O-2]', '[Rb+].[Rb+]', '[Ba+2].[Ba+2]']:
+        # The Cs-Cs, Rb-Rb, and Cs-Rb bond cutoffs all exceed the default
+        # 10 bohr gap between components.
+        for smiles in ['[Cs+].[Cs+].[O-2]', '[Rb+].[Rb+]', '[Cs+].[Rb+]']:
             mol = Molecule.read_smiles(smiles)
             assert not np.any(mol.get_connectivity_matrix())
 
