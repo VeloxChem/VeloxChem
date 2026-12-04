@@ -485,12 +485,14 @@ def _MolecularBasis_read(molecule,
 
     # need to check whether there are atoms that requires ECP
     # for now hard-code for elem_id >= 37 for DEF2-ECP
+    # An auxiliary (fitting) basis set is not given the ECP, which belongs to
+    # the orbital basis set it is used with.
     need_def2_ecp = False
     ecp_elem_id_mininum = 37
     for idx, elem_id in enumerate(molecule.get_identifiers()):
         atom_bas_label = _get_atom_bas_label(basis_name, atom_basis_labels, idx,
                                              auxiliary_basis)
-        if (elem_id >= ecp_elem_id_mininum) and (
+        if (not auxiliary_basis) and (elem_id >= ecp_elem_id_mininum) and (
                 atom_bas_label.startswith('DEF2-')):
             need_def2_ecp = True
             break

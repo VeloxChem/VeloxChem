@@ -828,6 +828,22 @@ class TestMolecularBasis:
             assert aux.get_label() == aux_label.upper()
             assert aux == expected
 
+    def test_read_auxiliary_basis_without_ecp(self):
+
+        # the def2 ECP of iodine goes with the orbital basis set only
+        mol = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               I   0.000   0.000   1.610""")
+
+        orbital = MolecularBasis.read(mol, 'def2-svp', ostream=None)
+        assert orbital.has_ecp()
+
+        for aux_label in ('def2-universal-jkfit', 'def2-universal-jfit'):
+            aux = MolecularBasis.read(mol,
+                                      aux_label,
+                                      ostream=None,
+                                      auxiliary_basis=True)
+            assert not aux.has_ecp()
+
     @staticmethod
     def get_atom_rows(bas_str):
 
