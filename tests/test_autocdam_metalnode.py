@@ -159,15 +159,22 @@ class TestMetalNodeTargets:
         targets = al_node().targets("Al in MOF", {"weight": 2.0})
         assert sorted(targets) == [
             "Al in MOF: Al-O(carboxylate)", "Al in MOF: Al-O(hydroxide)",
-            "Al in MOF: Al-O(water)", "Al in MOF: cis O-Al-O RMSD",
-            "Al in MOF: trans O-Al-O RMSD"
+            "Al in MOF: Al-O(water) [bound water, monitor]",
+            "Al in MOF: cis O-Al-O RMSD", "Al in MOF: trans O-Al-O RMSD"
         ]
         hydroxide = targets["Al in MOF: Al-O(hydroxide)"]
         assert hydroxide["atoms"] == [["Al", "O1"], ["Al", "O2"]]
         assert hydroxide["value"] == pytest.approx(1.9)
         assert hydroxide["tolerance"] == 0.05 and hydroxide["weight"] == 2.0
-        assert len(targets["Al in MOF: cis O-Al-O RMSD"]["atoms"]) == 12
-        assert len(targets["Al in MOF: trans O-Al-O RMSD"]["atoms"]) == 3
+        # bound water is tracked, never fitted, and not in the angles
+        water = targets["Al in MOF: Al-O(water) [bound water, monitor]"]
+        assert (water["role"], water["weight"], water["evaluate"]) == (
+            "monitor", 0.0, "always")
+        assert len(targets["Al in MOF: cis O-Al-O RMSD"]["atoms"]) == 4
+        assert len(targets["Al in MOF: trans O-Al-O RMSD"]["atoms"]) == 2
+        waters = {"O7", "O8"}
+        assert not any(set(t) & waters for kind in ("cis", "trans")
+                       for t in targets[f"Al in MOF: {kind} O-Al-O RMSD"]["atoms"])
         assert targets["Al in MOF: cis O-Al-O RMSD"]["value"] == 0.0
 
     def test_targets_cover_every_metal_of_the_fitted_element(self):
@@ -179,8 +186,8 @@ class TestMetalNodeTargets:
                                       ["Al2", "O9"], ["Al2", "O10"]]
         assert hydroxide["value"] == pytest.approx(1.9)
         cis = targets["node: cis O-Al-O RMSD"]["atoms"]
-        assert len(cis) == 24 and {t[1] for t in cis} == {"Al1", "Al2"}
-        assert len(targets["node: trans O-Al-O RMSD"]["atoms"]) == 6
+        assert len(cis) == 8 and {t[1] for t in cis} == {"Al1", "Al2"}
+        assert len(targets["node: trans O-Al-O RMSD"]["atoms"]) == 4
 
     def test_reference_by_residue_type_and_tolerances(self):
         targets = al_node().targets(
@@ -191,13 +198,33 @@ class TestMetalNodeTargets:
             })
         assert targets["node: Al-O(hydroxide)"]["value"] == 1.87
         assert targets["node: Al-O(carboxylate)"]["value"] == 1.93
-        assert targets["node: Al-O(water)"]["value"] == pytest.approx(1.9)
+        water = targets["node: Al-O(water) [bound water, monitor]"]
+        assert water["value"] == pytest.approx(1.9)
         assert targets["node: cis O-Al-O RMSD"]["tolerance"] == 5.0
-        assert all(t["role"] == "required" for t in targets.values())
+        assert all(t["role"] == "required" for k, t in targets.items()
+                   if "bound water" not in k)
+        assert water["role"] == "monitor"
+
+    def test_type_tolerance_heavy_rmsd_and_weights_by_kind(self):
+        targets = al_node().targets(
+            "node", {"tolerance": {"hydroxide": 0.15, "heavy_rmsd": 0.3},
+                     "weight": {"angle": 3.0, "heavy_rmsd": 5.0}})
+        assert targets["node: Al-O(hydroxide)"]["tolerance"] == 0.15
+        assert targets["node: Al-O(carboxylate)"]["tolerance"] == 0.05
+        assert "weight" not in targets["node: Al-O(carboxylate)"]
+        assert targets["node: cis O-Al-O RMSD"]["weight"] == 3.0
+        heavy = targets["node: heavy-atom RMSD"]
+        assert heavy["property"] == "heavy_rmsd" and heavy["weight"] == 5.0
+        assert heavy["tolerance"] == 0.3 and heavy["value"] == 0.0
+        # Al, 4 hydroxide/carboxylate O + 2 formate O' + 2 C; no water O
+        assert len(heavy["atoms"]) == 9 and not {"O7", "O8"} & set(heavy["atoms"])
+        assert "node: heavy-atom RMSD" not in al_node().targets("node", {})
 
     @pytest.mark.parametrize("values, message", [
         ({"reference": {"oxo": 1.8}}, "no donor of type"),
         ({"atoms": ["Al", "O1"]}, "unsupported keys"),
+        ({"tolerance": {"oxo": 0.15}}, "tolerance keys"),
+        ({"weight": {"bond": 2.0}}, "weight keys"),
     ])
     def test_bad_node_settings_are_reported(self, values, message):
         with pytest.raises(VeloxChemError, match=message):
@@ -252,8 +279,9 @@ class TestMetalNodeInStudy:
             targets)
         assert not result.failed, result.failure_reason
         values = result.values
-        for name in ("hydroxide", "carboxylate", "water"):
-            assert 1.5 < values[f"Al in MOF: Al-O({name})"] < 3.0
+        for name in ("Al-O(hydroxide)", "Al-O(carboxylate)",
+                     "Al-O(water) [bound water, monitor]"):
+            assert 1.5 < values[f"Al in MOF: {name}"] < 3.0
         assert 0.0 <= values["Al in MOF: cis O-Al-O RMSD"] < 45.0
         assert result.metadata["Al in MOF: cis O-Al-O RMSD"]["unit"] == "degree"
 

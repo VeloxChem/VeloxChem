@@ -213,6 +213,31 @@ class TestAutoCdamResultsDiagnostics:
         assert result.diagnostics["pareto_front"]
         assert result.plot().axes[3].get_title(loc="left") == "Trade-off"
 
+    def test_fit_status_summarizes_the_best_candidate(self):
+        rows = {
+            "IOD": {"prediction": 1.92, "within_tolerance": True,
+                    "role": "required"},
+            "node: Al-O(hydroxide)": {"prediction": 1.80,
+                                      "within_tolerance": False,
+                                      "role": "weighted"},
+            "node: Al-O(water) [bound water, monitor]": {
+                "prediction": 2.40, "within_tolerance": False,
+                "role": "monitor"},
+        }
+        result = FitResult(parameters=result_parameters(), objective=0.4,
+                           status="warning", converged=False,
+                           diagnostics={"target_results": rows})
+        assert result.fit_status() == {
+            "ok": True, "objective": 0.4, "converged": False,
+            "fitted_targets": 2,
+            "out_of_tolerance": ["node: Al-O(hydroxide)"]}
+        rows["IOD"]["prediction"] = None
+        assert result.fit_status()["ok"] is False
+        empty = FitResult(parameters=result_parameters())
+        assert empty.fit_status() == {
+            "ok": False, "objective": None, "converged": False,
+            "fitted_targets": 0, "out_of_tolerance": []}
+
     def test_legacy_results_without_evaluations_still_plot(self):
         legacy = FitResult(parameters=result_parameters(),
                            history=[{

@@ -540,7 +540,17 @@ class MetalNode:
         the input geometry. ``reference``
         maps a residue type (``"hydroxide"``, or ``"mu2-hydroxide"`` for a
         bridging one) to a distance in angstrom; by default the input
-        geometry's. ``tolerance`` is ``{"distance": 0.05, "angle": 10.0}``.
+        geometry's. ``tolerance`` is ``{"distance": 0.05, "angle": 10.0}``;
+        a residue type key (e.g. ``"oxo": 0.15``) sets the distance tolerance
+        of that type, and a ``"heavy_rmsd"`` key (angstrom) adds the RMSD of
+        the node's heavy atoms (bound water left out) against the input. A
+        ``weight`` dict with the keys ``"distance"``, ``"angle"`` and
+        ``"heavy_rmsd"`` weights each kind; a number weights all of them.
+
+        Bound water is tracked, never fitted: it may leave the metal and
+        exchange. Its metal-O distance is a monitor target (weight 0,
+        evaluated for every candidate), and its O is left out of the angle
+        RMSD.
 
         :param name:
             The property name, the prefix of the target names.
@@ -563,8 +573,19 @@ class MetalNode:
             tolerance = {"distance": tolerance}
         tolerance = {**DEFAULT_TOLERANCES, **tolerance}
         references = dict(values.get("reference") or {})
-        common = {k: values[k] for k in ("weight", "role", "method")
-                  if k in values}
+        common = {k: values[k] for k in ("role", "method") if k in values}
+        weights = values.get("weight")
+        if not isinstance(weights, dict):
+            weights = {} if weights is None else {
+                "distance": weights, "angle": weights, "heavy_rmsd": weights}
+        unknown = set(weights) - {"distance", "angle", "heavy_rmsd"}
+        assert_msg_critical(
+            not unknown,
+            f"property {name!r}: weight keys are distance, angle, heavy_rmsd, "
+            f"not {sorted(unknown)}")
+
+        def weighted(kind):
+            return {"weight": float(weights[kind])} if kind in weights else {}
         element_of = self.elements[self.metal]
         xyz = self.molecule.get_coordinates_in_angstrom()
 
@@ -585,23 +606,37 @@ class MetalNode:
             if reference is None:
                 reference = round(float(np.mean(
                     [np.linalg.norm(xyz[d] - xyz[m]) for m, d in pairs])), 4)
-            targets[f"{name}: {element_of}-{element}({label})"] = {
+            target = {
                 "system": self.name, "property": "distance",
                 "atoms": [[self.labels[m], self.labels[d]] for m, d in pairs],
-                "value": float(reference), "tolerance": tolerance["distance"],
-                "unit": "angstrom", **common}
+                "value": float(reference),
+                "tolerance": float(tolerance.get(label, tolerance.get(
+                    kind, tolerance["distance"]))),
+                "unit": "angstrom", **common, **weighted("distance")}
+            key = f"{name}: {element_of}-{element}({label})"
+            if kind == "water":
+                # tracked only: reported for every candidate, never scored
+                target.update(role="monitor", weight=0.0, evaluate="always")
+                key += " [bound water, monitor]"
+            targets[key] = target
         leftover = set(references) - {k for key in by_type for k in key[:2]}
         assert_msg_critical(
             not leftover,
             f"property {name!r}: no donor of type {sorted(leftover)} binds "
             f"{element_of}; types are {sorted({l for l, _, _ in by_type})}")
+        kinds = {r.label for r in self.residues} | {r.kind for r in self.residues}
+        unknown = set(tolerance) - set(DEFAULT_TOLERANCES) - {"heavy_rmsd"} - kinds
+        assert_msg_critical(
+            not unknown,
+            f"property {name!r}: tolerance keys {sorted(unknown)} are neither "
+            "distance, angle, heavy_rmsd nor a residue type of the node")
 
         # donor-metal-donor angles of each fitted metal, split into cis and
         # trans by the input
         cis, trans, donors = [], [], []
         for m in self.fitted:
-            mine = [d for pairs in by_type.values() for n, d in pairs
-                    if n == m]
+            mine = [d for (_, kind, _), pairs in by_type.items()
+                    if kind != "water" for n, d in pairs if n == m]
             donors += mine
             for i, a in enumerate(mine):
                 for b in mine[i + 1:]:
@@ -621,5 +656,16 @@ class MetalNode:
             targets[f"{name}: {kind}{shape} RMSD"] = {
                 "system": self.name, "property": "angle_rmsd",
                 "atoms": triples, "value": 0.0,
-                "tolerance": tolerance["angle"], "unit": "degree", **common}
+                "tolerance": tolerance["angle"], "unit": "degree", **common,
+                **weighted("angle")}
+        if tolerance.get("heavy_rmsd"):
+            water = {a for r in self.residues if r.kind == "water"
+                     for a in r.atoms}
+            heavy = [self.labels[i] for i, element in enumerate(self.elements)
+                     if element != "H" and i not in water]
+            targets[f"{name}: heavy-atom RMSD"] = {
+                "system": self.name, "property": "heavy_rmsd",
+                "atoms": heavy, "value": 0.0,
+                "tolerance": float(tolerance["heavy_rmsd"]),
+                "unit": "angstrom", **common, **weighted("heavy_rmsd")}
         return targets

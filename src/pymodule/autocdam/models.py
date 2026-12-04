@@ -1117,6 +1117,36 @@ class FitResult:
         from .plotting import plot_fit
         return plot_fit(self, **kwargs)
 
+    def fit_status(self) -> dict[str, Any]:
+        """
+        Summarizes whether the best candidate can be used.
+
+        ``ok``: the best candidate was evaluated, i.e. every fitted (not
+        monitor) target has a calculated value; ``objective``: its objective
+        (None if not finite); ``converged``: the search converged;
+        ``fitted_targets``: the number of fitted targets;
+        ``out_of_tolerance``: the fitted targets outside their tolerance.
+
+        :return:
+            The status dictionary (JSON-ready).
+        """
+
+        results = self.diagnostics.get("target_results") or {}
+        fitted = {name: row for name, row in results.items()
+                  if isinstance(row, Mapping) and row.get("role") != "monitor"}
+        ok = (self.status != "failed" and bool(fitted) and
+              all(row.get("prediction") is not None for row in fitted.values()))
+        return {
+            "ok": ok,
+            "objective": (float(self.objective)
+                          if math.isfinite(self.objective) else None),
+            "converged": bool(self.converged),
+            "fitted_targets": len(fitted),
+            "out_of_tolerance": sorted(
+                name for name, row in fitted.items()
+                if row.get("within_tolerance") is False),
+        }
+
     def to_dict(self) -> dict[str, Any]:
         """
         Converts the complete result to a JSON-ready dictionary.
