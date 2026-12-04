@@ -385,8 +385,9 @@ class TestAutoCdamFrameworkBaseline:
                              ([16, 17, 18], 0)):
             assert charges[group].sum() == pytest.approx(total, abs=1e-6)
         assert charges[[13, 14, 15]] == pytest.approx([-0.8476, 0.4238, 0.4238])
-        # the test data are this scheme's output
-        assert charges == pytest.approx(CHARGES, abs=1e-4)
+        # the test data are this scheme's output (RESP to ~1e-4 e: the SCF
+        # numerics differ slightly between builds)
+        assert charges == pytest.approx(CHARGES, abs=2e-4)
         same = node_system(charges="groups",
                            metal_charges={0: 3},
                            group_charges=GROUP_CHARGES,
