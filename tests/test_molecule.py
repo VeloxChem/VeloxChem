@@ -932,6 +932,7 @@ class TestMolecule:
             [0, 0, 0, 0, 1, 0, 0],
         ])
         assert np.array_equal(connectivity, ref_connectivity)
+        assert not np.any(mol.get_connectivity_matrix(factor=0.1))
 
     def test_get_connectivity_matrix_uses_h2_special_factor(self):
 
@@ -940,8 +941,34 @@ class TestMolecule:
 
         assert np.array_equal(mol.get_connectivity_matrix(),
                               np.array([[0, 1], [1, 0]]))
+        assert np.array_equal(mol.get_connectivity_matrix(factor=1.3),
+                              np.array([[0, 1], [1, 0]]))
         assert np.array_equal(mol.get_connectivity_matrix(H2_factor=1.3),
                               np.array([[0, 0], [0, 0]]))
+        assert np.array_equal(
+            mol.get_connectivity_matrix(H2_factor=1.3,
+                                        custom_factors={('H', 'H'): 1.8}),
+            np.array([[0, 1], [1, 0]]))
+
+    @pytest.mark.parametrize(('first', 'second', 'distance'), [
+        ('Br', 'I', 3.25),
+        ('I', 'Br', 3.25),
+        ('I', 'I', 3.50),
+    ])
+    def test_get_connectivity_matrix_halogen_factor_precedence(
+            self, first, second, distance):
+
+        mol = Molecule.read_molecule_string(
+            f'{first} 0 0 0\n{second} {distance} 0 0', 'angstrom')
+        no_bond = np.zeros((2, 2), dtype=int)
+        bond = np.array([[0, 1], [1, 0]])
+        pair = (second.lower(), first.upper())
+
+        assert np.array_equal(mol.get_connectivity_matrix(), no_bond)
+        assert np.array_equal(mol.get_connectivity_matrix(factor=1.3), no_bond)
+        assert np.array_equal(
+            mol.get_connectivity_matrix(factor=1.3, custom_factors={pair: 1.3}),
+            bond)
 
     def testfind_connected_atoms(self):
 
@@ -1419,6 +1446,19 @@ class TestMolecule:
 
         mol = Molecule.read_smiles('CCO.C1CCCC1.c1ccccc1')
         assert mol.number_of_atoms() == 36
+
+    def test_read_smiles_preserves_halogen_connectivity(self, capsys):
+
+        Chem = pytest.importorskip('rdkit.Chem')
+        halogens = ('Cl', 'Br', 'I')
+        smiles_cases = [f'{x}C{y}' for x in halogens for y in halogens]
+        for smiles in smiles_cases + ['BrBr', 'BrI', 'II']:
+            mol = Molecule.read_smiles(smiles)
+            expected = Chem.GetAdjacencyMatrix(Chem.AddHs(
+                Chem.MolFromSmiles(smiles)))
+            assert np.array_equal(mol.get_connectivity_matrix(), expected), smiles
+            assert 'bonds found from the atom distances differ' not in (
+                capsys.readouterr().out), smiles
 
     def test_align_principal_axes(self):
 

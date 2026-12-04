@@ -648,17 +648,40 @@ def _Molecule_get_effective_nuclear_charges(self, basis):
     return elem_ids
 
 
-def _Molecule_get_connectivity_matrix(self, factor=1.3, H2_factor=1.8):
+def _Molecule_get_connectivity_matrix(self,
+                                      factor=1.3,
+                                      H2_factor=1.8,
+                                      custom_factors=None):
     """
     Gets connectivity matrix.
 
     :param factor:
-        Scaling factor for the covalent radii to account for the bond
-        threshold.
+        Multiplier for the sum of the covalent radii for ordinary pairs.
+        Defaults to 1.30. Br-I and I-I use 1.20, and H-H uses H2_factor.
+    :param H2_factor:
+        Multiplier for H-H pairs. Defaults to 1.8.
+    :param custom_factors:
+        Optional mapping from pairs of element symbols, such as ('Br', 'I'),
+        to factors. Symbols are case-insensitive. Each entry sets the factor
+        in both directions and overrides any earlier value, including H2_factor.
 
     :return:
         The connectivity matrix as a numpy array of integers.
     """
+
+    pair_factors = {
+        ('H', 'H'): H2_factor,
+        ('Br', 'I'): 1.20,
+        ('I', 'Br'): 1.20,
+        ('I', 'I'): 1.20,
+    }
+
+    if custom_factors is not None:
+        for (first, second), pair_factor in custom_factors.items():
+            first_label = first.capitalize()
+            second_label = second.capitalize()
+            pair_factors[first_label, second_label] = pair_factor
+            pair_factors[second_label, first_label] = pair_factor
 
     coords_in_au = self.get_coordinates_in_bohr()
     covalent_radii_in_au = self.covalent_radii_to_numpy()
@@ -671,12 +694,7 @@ def _Molecule_get_connectivity_matrix(self, factor=1.3, H2_factor=1.8):
         for j in range(i + 1, natoms):
             distance = np.linalg.norm(coords_in_au[j] - coords_in_au[i])
             threshold = (covalent_radii_in_au[i] + covalent_radii_in_au[j])
-
-            # Special case for H2 molecule
-            if labels[i] == 'H' and labels[j] == 'H':
-                threshold *= H2_factor
-            else:
-                threshold *= factor
+            threshold *= pair_factors.get((labels[i], labels[j]), factor)
 
             if distance <= threshold:
                 connectivity_matrix[i, j] = 1
