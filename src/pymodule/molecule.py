@@ -105,7 +105,9 @@ def _Molecule_smiles_to_xyz(smiles_str,
 
         use_random_coords = (mol_full.GetNumConformers() == 0)
 
-        # check whether get_connectivity_matrix finds the bonds of the SMILES
+        # NOTE: an embedded and UFF-optimized geometry can have atom distances
+        # that do not match the bonds of the SMILES string.
+        # Check whether get_connectivity_matrix finds the bonds of the SMILES
         # string; re-embed if not
         max_attempts = 10
         for _ in range(max_attempts):
