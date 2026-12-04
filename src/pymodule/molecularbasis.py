@@ -622,13 +622,18 @@ def _MolecularBasis_read_dict(molecule,
 @staticmethod
 def _MolecularBasis_get_avail_basis(element_label=None):
     """
-    Gets the names of available basis sets for an element.
+    Gets the names of available orbital basis sets for an element.
+
+    The basis sets of the starting guess (file names starting with
+    AO-START-GUESS), the auxiliary (fitting) basis sets (file names ending with
+    -JFIT, -JKFIT or -RIFIT) and the effective core potentials (file names
+    ending with -ECP) are not listed.
 
     :param element_label:
         The label of the chemical element.
 
     :return:
-        The tuple of basis sets.
+        The sorted list of basis sets.
     """
 
     avail_basis = set()
@@ -637,6 +642,9 @@ def _MolecularBasis_get_avail_basis(element_label=None):
     basis_files = sorted((x for x in basis_path.iterdir() if x.is_file()))
 
     for x in basis_files:
+        if (x.name.upper().startswith('AO-START-GUESS') or
+                x.name.upper().endswith(('-JFIT', '-JKFIT', '-RIFIT', '-ECP'))):
+            continue
         name = _basis_file_to_name(x.name)
         basis = InputParser(str(x)).input_dict
         # check that the given element appears as key
