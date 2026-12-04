@@ -122,6 +122,15 @@ GEOMETRIES = {
         (0.0, 1.0, 0.0),
         (0.0, -1.0, 0.0),
     ),
+    # an octahedron without its -z vertex: four basal donors at 90 degrees to
+    # the apical one (e.g. HKUST-1 Cu: four carboxylate O + axial water)
+    "square_pyramidal": (
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 0.0, 1.0),
+    ),
     "square_antiprismatic": _square_antiprism_directions(),
     "dodecahedral": _dodecahedral_directions(),
 }

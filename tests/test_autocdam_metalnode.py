@@ -47,6 +47,28 @@ def ammine_node():
     return MetalNode(molecule, charge=-1)
 
 
+def zinc_tetrakis_azole(protonated=False):
+    """Zn with four imidazolates (or imidazoles, N-H) at the tetrahedron."""
+    radius = 1.36 / (2 * np.sin(np.radians(36)))
+    ring = ["N", "C", "N", "C", "C"]
+    rows = ["Zn 0.0 0.0 0.0"]
+    for d in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]):
+        d = np.array(d, float) / np.sqrt(3)
+        p = np.cross(d, [1.0, 0.0, 0.0])
+        p /= np.linalg.norm(p)
+        centre = (2.0 + radius) * d
+        for k, element in enumerate(ring):
+            t = np.radians(72 * k)
+            u = -np.cos(t) * d + np.sin(t) * p
+            rows.append(f"{element} " + " ".join(map(str, centre + radius * u)))
+            if element == "C" or (k == 2 and protonated):
+                h = centre + (radius + (1.08 if element == "C" else 1.01)) * u
+                rows.append("H " + " ".join(map(str, h)))
+    molecule = vlx.Molecule.read_xyz_string(f"{len(rows)}\n\n" +
+                                            "\n".join(rows))
+    return MetalNode(molecule, charge=2 if protonated else -2)
+
+
 class TestMetalNodeResidues:
 
     def test_residues_are_typed_with_charges_and_donors(self):
@@ -79,6 +101,51 @@ class TestMetalNodeResidues:
         node.set_residue_type(unknown[0].number, "ammine", charge=0)
         node.check()
         assert unknown[0].label == "ammine"
+
+    def test_azolate_rings_are_typed_but_azoles_are_not(self):
+        node = zinc_tetrakis_azole()
+        assert [(r.kind, r.formula, r.charge) for r in node.residues] == [
+            ("azolate", "C3H3N2", -1)] * 4
+        assert all(len(r.donors) == 1 and node.elements[r.donors[0]] == "N"
+                   for r in node.residues)
+        assert node._metal_charges() == {0: 2.0}
+        node.check()
+        neutral = zinc_tetrakis_azole(protonated=True)
+        assert [(r.kind, r.formula, r.charge) for r in neutral.residues] == [
+            ("azole", "C3H4N2", 0)] * 4
+        assert neutral._metal_charges() == {0: 2.0}
+
+    def test_phenolate_and_salicylate_but_not_a_ring_ketone(self):
+        # Zn chelated by a 2-oxidobenzoate (salicylate, -2) through the
+        # phenolate O and one carboxylate O; a (flat) cyclohexanone far away
+        # must not count as a phenolate
+        centre, r = np.array([4.0, 0.0, 0.0]), 1.39
+        ring = [centre + r * np.array([np.cos(t), np.sin(t), 0.0])
+                for t in np.radians([180, 120, 60, 0, -60, -120])]
+        atoms = [("Zn", np.array([0.9, 3.1, 0.0]))]
+        atoms += [("C", c) for c in ring]
+        atoms += [("O", ring[1] + 1.30 * (ring[1] - centre) / r),
+                  ("C", ring[0] + 1.48 * (ring[0] - centre) / r),
+                  ("O", np.array([0.5, 1.07, 0.0])),
+                  ("O", np.array([0.5, -1.07, 0.0]))]
+        atoms += [("H", ring[k] + 1.08 * (ring[k] - centre) / r)
+                  for k in (2, 3, 4, 5)]
+        base = np.array([0.0, 0.0, -8.0])
+        ketone = [base + 1.53 * np.array([np.cos(t), np.sin(t), 0.0])
+                  for t in np.radians(range(0, 360, 60))]
+        atoms += [("C", c) for c in ketone]
+        atoms.append(("O", ketone[0] + np.array([1.22, 0.0, 0.0])))
+        for c in ketone[1:]:
+            radial = (c - base) / 1.53
+            for dz in (0.9, -0.9):
+                atoms.append(("H", c + 0.6 * radial + np.array([0, 0, dz])))
+        rows = [f"{e} {x:.4f} {y:.4f} {z:.4f}" for e, (x, y, z) in atoms]
+        molecule = vlx.Molecule.read_xyz_string(f"{len(rows)}\n\n" +
+                                                "\n".join(rows))
+        node = MetalNode(molecule, charge=0)
+        kinds = {r.formula: (r.kind, r.charge) for r in node.residues}
+        assert kinds["C7H4O3"] == ("carboxylate-phenolate", -2)
+        assert kinds["C6H10O"] == (None, None)
 
     def test_charges_that_do_not_add_up_are_refused(self):
         node = al_node(metal_charges={"Al": 2})

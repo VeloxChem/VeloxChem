@@ -35,6 +35,7 @@ import math
 import pytest
 
 from veloxchem.autocdam import CDAMCandidate
+from veloxchem.autocdam.candidate import dummy_angles
 
 
 def _zinc_candidate(**overrides) -> CDAMCandidate:
@@ -97,6 +98,30 @@ class TestAutoCdamCdamCandidate:
             for coordinate in coordinates[1:])
         assert len(batch.system.atoms) == 9
         assert sum(batch.system.charges) == pytest.approx(4.0)
+
+    def test_square_pyramidal_has_five_dummies_and_its_angles(self) -> None:
+        candidate = CDAMCandidate(
+            metal="Cu",
+            formal_charge=2,
+            geometry="square_pyramidal",
+            dummy_charge=0.30,
+            metal_dummy_distance=0.90,
+            metal_lj_sigma=2.0,
+            metal_lj_epsilon=0.20,
+        )
+
+        coordinates = candidate.coordinates()
+        angles = sorted(round(math.degrees(angle), 6) for _, _, angle in
+                        dummy_angles(candidate.geometries["square_pyramidal"]))
+
+        assert candidate.coordination_number == 5
+        assert candidate.central_charge == pytest.approx(0.5)
+        assert all(
+            math.dist(coordinates[0], coordinate) == pytest.approx(0.90)
+            for coordinate in coordinates[1:])
+        assert angles == [90.0] * 8 + [180.0] * 2
+        assert sum(candidate.to_generated_batch().system.charges) == pytest.approx(2.0)
+        assert candidate.to_openmm_xml().count("<Angle ") == 10
 
     def test_candidate_writes_pdb_and_openmm_xml_with_unit_conversions(
             self, tmp_path) -> None:

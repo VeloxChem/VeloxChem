@@ -35,7 +35,8 @@
 would: the metal atoms, and the residues left once the metal-ligand bonds are
 removed (VeloxChem's connectivity). Each residue is typed automatically --
 oxo, hydroxide, water, carboxylate (formate and acetate caps included),
-halide -- which gives its formal charge, its donor atoms and whether it
+phenolate, azolate (imidazolate, pyrazolate, triazolate, tetrazolate),
+neutral azole (one N-H), halide -- which gives its formal charge, its donor atoms and whether it
 bridges several metals. Anything the rules do not recognize is set with
 ``set_residue_type``.
 
@@ -64,12 +65,16 @@ from .framework import WATER_MODELS_FOR_GROUPS, covalent_groups, metal_indices
 from .geometry import atom_labels, resolve_atom
 
 # formal charge of each automatically recognized residue type; a carboxylate
-# residue carries -1 per COO group
+# residue carries -1 per COO group, -1 per phenolate O and -1 per deprotonated
+# azole ring (an azole ring with one N-H is neutral)
 RESIDUE_CHARGES = {
     "oxo": -2,
     "hydroxide": -1,
     "water": 0,
     "carboxylate": -1,
+    "phenolate": -1,
+    "azolate": -1,
+    "azole": 0,
     "fluoride": -1,
     "chloride": -1,
     "bromide": -1,
@@ -80,6 +85,34 @@ _CAPS = {"CHO2": "formate", "C2H3O2": "acetate"}
 TRANS_ANGLE_DEGREES = 135.0
 DEFAULT_TOLERANCES = {"distance": 0.05, "angle": 10.0}
 _TARGET_KEYS = {"system", "reference", "tolerance", "weight", "role", "method"}
+
+
+def _six_rings(atoms, neighbours) -> set[frozenset]:
+    """The 6-membered rings among some atoms (each ring once)."""
+    return _rings(atoms, neighbours, 6)
+
+
+def _five_rings(atoms, neighbours) -> set[frozenset]:
+    """The 5-membered rings among some atoms (each ring once)."""
+    return _rings(atoms, neighbours, 5)
+
+
+def _rings(atoms, neighbours, size) -> set[frozenset]:
+    """The rings of size atoms among some atoms (each ring once)."""
+    rings = set()
+
+    def walk(path):
+        if len(path) == size:
+            if path[0] in neighbours(path[-1]):
+                rings.add(frozenset(path))
+            return
+        for b in neighbours(path[-1]):
+            if b > path[0] and b not in path:
+                walk(path + [b])
+
+    for atom in atoms:
+        walk([atom])
+    return rings
 
 
 class Residue:
@@ -276,9 +309,46 @@ class MetalNode:
             if len(oxygens) == 2 and all(neighbours(o) == [atom]
                                          for o in oxygens):
                 groups += 1
-        if groups:
-            return "carboxylate", groups * RESIDUE_CHARGES["carboxylate"]
-        return None, None
+        # phenolate: an O without H on a C of an aromatic 6-membered carbon
+        # ring (every ring C sp2, i.e. three neighbours), that C carrying no
+        # other O -- not a carboxylate, ketone or alkoxide
+        aromatic = set()
+        for ring in _six_rings(atoms, neighbours):
+            if all(self.elements[a] == "C" and len(neighbours(a)) == 3
+                   for a in ring):
+                aromatic |= ring
+        phenolates = 0
+        for atom in atoms:
+            if self.elements[atom] != "O" or len(neighbours(atom)) != 1:
+                continue
+            carbon = neighbours(atom)[0]
+            if carbon in aromatic and [
+                    b for b in neighbours(carbon) if self.elements[b] == "O"
+            ] == [atom]:
+                phenolates += 1
+        # azolate: a 5-membered C/N ring with two or more N and no N-H;
+        # azole: the same ring with exactly one N-H (neutral)
+        azolates = azoles = 0
+        for ring in _five_rings(atoms, neighbours):
+            ring_elements = [self.elements[a] for a in ring]
+            if not (set(ring_elements) <= {"C", "N"}
+                    and ring_elements.count("N") >= 2):
+                continue
+            n_h = sum(1 for a in ring if self.elements[a] == "N"
+                      for b in neighbours(a) if self.elements[b] == "H")
+            if n_h == 0:
+                azolates += 1
+            elif n_h == 1:
+                azoles += 1
+            else:
+                return None, None              # azolium: set it by hand
+        parts = [(name, count) for name, count in (
+            ("carboxylate", groups), ("phenolate", phenolates),
+            ("azolate", azolates), ("azole", azoles)) if count]
+        if not parts:
+            return None, None
+        return ("-".join(name for name, _ in parts),
+                sum(count * RESIDUE_CHARGES[name] for name, count in parts))
 
     def set_residue_type(self, residue, kind, charge=None) -> None:
         """
