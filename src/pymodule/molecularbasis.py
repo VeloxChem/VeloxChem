@@ -232,7 +232,7 @@ def _read_atom_basis(basis_data, elem_id, basis_name):
 
         if len(shell_title) == 3:
             ncgto = int(shell_title[2])
-            err_gc = 'MolcularBasis.read: '
+            err_gc = 'MolecularBasis.read: '
             err_gc += 'General contraction format is currently not supported'
             assert_msg_critical(ncgto == 1, err_gc)
 
@@ -280,7 +280,7 @@ def _read_atom_ecp(ecp_data, elem_id, basis_name):
 
     ecp_num_elec = ecp_data_copy.pop(0).split()
     assert_msg_critical(ecp_num_elec[0] == 'NELEC',
-                        'MolcularBasis.read: Incorrect ECP format')
+                        'MolecularBasis.read: Incorrect ECP format')
     ecp_num_elec = int(ecp_num_elec[1])
 
     l_pot = None
@@ -290,12 +290,12 @@ def _read_atom_ecp(ecp_data, elem_id, basis_name):
     while ecp_data_copy:
         shell_title = ecp_data_copy.pop(0).split()
         assert_msg_critical(
-            len(shell_title) == 2 or len(shell_title) == 3,
-            'Basis set parser: {}'.format(' '.join(shell_title)))
+            len(shell_title) == 3,
+            'ECP parser: {}'.format(' '.join(shell_title)))
 
         ecp_type = shell_title[0]
         assert_msg_critical(ecp_type in ['UL', 'UP'],
-                            'MolcularBasis.read: Incorrect ECP type')
+                            'MolecularBasis.read: Incorrect ECP type')
 
         angl = tensor_order(shell_title[1])
         npgto = int(shell_title[2])
@@ -321,7 +321,7 @@ def _read_atom_ecp(ecp_data, elem_id, basis_name):
 
     assert_msg_critical(
         (l_pot is not None and len(p_pot) > 0 and len(p_pot) == len(p_angl)),
-        'MolcularBasis.read: Inconsistency in atom ECP')
+        'MolecularBasis.read: Inconsistency in atom ECP')
 
     atom_ecp = AtomCorePotential(l_pot, p_pot, p_angl, ecp_num_elec)
 
@@ -383,8 +383,8 @@ def _gen_basis_key(elem_name, basis_dict):
     """
     Generates basis set key for given chemical element.
 
-    :param elem_id:
-        The chemical element identifier.
+    :param elem_name:
+        The chemical element name.
     :param basis_dict:
         The basis set dictionary.
 
@@ -456,6 +456,8 @@ def _MolecularBasis_read(molecule,
         Path to the basis set.
     :param ostream:
         The output stream.
+    :param verbose:
+        Whether to print to standard output when no output stream is given.
     :param auxiliary_basis:
         Whether the basis set is an auxiliary (fitting) basis set, such as the
         one of the resolution of the identity. Every atom is then given the
