@@ -153,6 +153,45 @@ def assign_to_reference(obs_dirs: np.ndarray,
     return perm
 
 
+SITE_DONOR_ELEMENTS = ("O", "N", "F")
+SITE_DONOR_CUTOFF_ANGSTROM = 2.7
+
+
+def site_directions(template: np.ndarray, vectors: np.ndarray,
+                    is_donor) -> np.ndarray:
+    """Dummy directions of one metal site that follow its donors.
+
+    The ideal ``template`` (unit directions) is rotated onto the donors only
+    (``align_template``; onto every shell vector when fewer than two are
+    donors), so a non-donor shell atom beyond an open site cannot tilt it.
+    Each template direction assigned to a donor (best assignment) is then
+    replaced by that donor's unit direction; the others (open sites) keep
+    the rotated ideal direction.
+
+    :param template:
+        The (n, 3) ideal unit directions.
+    :param vectors:
+        The (m, 3) metal -> shell atom vectors (minimum image, any unit).
+    :param is_donor:
+        The (m,) flags of the shell atoms that are donors.
+
+    :return:
+        The (n, 3) unit directions.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    template = np.asarray(template, dtype=float)
+    vectors = np.asarray(vectors, dtype=float)
+    unit = vectors / np.linalg.norm(vectors, axis=1)[:, None]
+    donor = np.asarray(is_donor, dtype=bool)
+    aligned = align_template(template, unit[donor] if donor.sum() >= 2 else unit)
+    directions = aligned.copy()
+    if donor.any():
+        rows, cols = linear_sum_assignment(-aligned @ unit[donor].T)
+        directions[rows] = unit[donor][cols]
+    return directions
+
+
 def align_template(template: np.ndarray, observed: np.ndarray) -> np.ndarray:
     """Rotate unit ``template`` directions onto ``observed`` unit vectors.
 

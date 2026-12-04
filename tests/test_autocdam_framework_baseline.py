@@ -146,6 +146,30 @@ class TestAutoCdamFrameworkBaseline:
         reason = system.blowup_check(xyz, {**protocol, "blowup_skip_water": False})
         assert reason is not None and "O" in reason
 
+    @pytest.mark.parametrize("geometry", ["site", "ideal"])
+    def test_site_dummies_point_at_their_donors(self, geometry):
+        lines = (STRUCTURES /
+                 "autocdam_al_node_fragment.xyz").read_text().splitlines()
+        tilted = np.array([0.33, 1.871, 0.0])          # O3 tilted ~10 deg
+        lines[2 + 5] = "O {} {} {}".format(*tilted)
+        molecule = vlx.Molecule.read_xyz_string("\n".join(lines))
+        molecule.set_charge(-1)
+        system = FrameworkSystem(structure=molecule, charges=CHARGES,
+                                 target_metal="Al", dummy_geometry=geometry)
+        directions = system.dummy_directions(point())
+        assert np.linalg.norm(directions, axis=1) == pytest.approx(1.0)
+        best = max(directions @ (tilted / np.linalg.norm(tilted)))
+        if geometry == "site":
+            assert best == pytest.approx(1.0, abs=1e-9)
+            # the other five donors lie on the axes: their dummies do too
+            assert np.sort(np.abs(directions).max(axis=1))[1:] == pytest.approx(1.0)
+        else:
+            assert best < 1.0 - 1e-4
+
+    def test_dummy_geometry_must_be_known(self):
+        with pytest.raises(VeloxChemError, match="dummy_geometry"):
+            node_system(dummy_geometry="bent")
+
     def test_veloxchem_baseline_keeps_charges_and_removes_metal_bonded_terms(
             self):
         system = node_system()

@@ -36,7 +36,7 @@ import numpy as np
 import pytest
 
 from veloxchem.autocdam import Evaluator, FitTarget, CalculationResult
-from veloxchem.autocdam.geometry import angle_rmsd_deg, assign_to_reference, kabsch_rmsd, pairwise_angles_deg
+from veloxchem.autocdam.geometry import angle_rmsd_deg, assign_to_reference, kabsch_rmsd, pairwise_angles_deg, site_directions
 from veloxchem.autocdam.models import AQUEOUS_PROPERTIES, GEOMETRY_RMSD_PROPERTIES
 from veloxchem.errorhandler import VeloxChemError
 
@@ -61,6 +61,24 @@ def _rot_z(theta):
 
 
 class TestAutoCdamGeometryRmsd:
+
+    def test_site_directions_follow_donors_and_keep_open_sites(self):
+        octahedron = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0],
+                               [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+        rotation = _rot_z(0.3)
+        donors = octahedron[:5] @ rotation.T
+        donors[0] += [0.0, 0.0, 0.15]                 # one donor tilted
+        donors *= 2.0                                  # lengths do not matter
+        far = np.array([[0.4, 0.3, -3.5]])             # heavy atom beyond the open site
+        vectors = np.vstack([donors, far])
+        out = site_directions(octahedron, vectors, [True] * 5 + [False])
+        unit = donors / np.linalg.norm(donors, axis=1)[:, None]
+        for u in unit:                                 # every donor has its dummy
+            assert max(out @ u) == pytest.approx(1.0, abs=1e-12)
+        open_site = out[np.argmin([max(unit @ d) for d in out])]
+        # the open site keeps the rotated ideal -z direction, not the far atom
+        assert open_site == pytest.approx([0.0, 0.0, -1.0], abs=0.05)
+        assert np.linalg.norm(out, axis=1) == pytest.approx(1.0)
 
     def test_pairwise_angles_of_octahedron(self):
         angles = np.sort(pairwise_angles_deg(OCTAHEDRON))

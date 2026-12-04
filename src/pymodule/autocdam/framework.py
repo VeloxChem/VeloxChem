@@ -74,7 +74,9 @@ from ..molecule import Molecule
 from ..outputstream import OutputStream
 from ..veloxchemlib import bohr_in_angstrom
 from .generator import new_c4_force, set_c4_pairs
-from .geometry import (minimum_image, align_template, angle_degrees,
+from .geometry import (minimum_image, align_template, site_directions,
+                       SITE_DONOR_CUTOFF_ANGSTROM, SITE_DONOR_ELEMENTS,
+                       angle_degrees,
                        atom_labels, box_widths, count_within, distance_angstrom,
                        element_matched_rmsd, kabsch_rmsd, nearest_heavy_atoms,
                        resolve_atom)
@@ -575,7 +577,13 @@ class FrameworkSystem:
     of that metal, which preserves the system charge. ``metal_dummy_bond`` is ``"harmonic"``
     (default; finite flexibility, using the candidate's bond force constant)
     or ``"constraint"`` (exact distance). D-M-D harmonic angles hold the geometry,
-    as in the aqueous CDAM model. ``c4_partners`` selects the oxygens that feel
+    as in the aqueous CDAM model; their equilibrium angles are those between
+    the placed dummies. ``dummy_geometry`` places them: ``"site"`` (default)
+    points each dummy that has a donor (O/N/F within
+    ``SITE_DONOR_CUTOFF_ANGSTROM`` of the metal) exactly at it, so the dummy
+    frame and its D-M-D angles follow each site's own distortion, and keeps
+    the rotated ideal direction for an open site (``site_directions``);
+    ``"ideal"`` keeps the ideal template, rotated onto the first shell. ``c4_partners`` selects the oxygens that feel
     the 12-6-4 C4 term: ``"water"`` (O with exactly two H) or ``"oxygen"``.
 
     :param structure:
@@ -601,6 +609,8 @@ class FrameworkSystem:
         The total charge of the CDAM site.
     :param metal_dummy_bond:
         The metal-dummy bond, "harmonic" (default) or "constraint".
+    :param dummy_geometry:
+        The dummy directions, "site" (default; at the donors) or "ideal".
     :param c4_partners:
         The oxygens that feel the C4 term, "water" or "oxygen".
     :param metal_charges:
@@ -631,6 +641,7 @@ class FrameworkSystem:
     protocol: dict[str, Any] = field(default_factory=dict)
     metal_site_charge: float | None = None
     metal_dummy_bond: str = "harmonic"
+    dummy_geometry: str = "site"
     c4_partners: str = "water"
     metal_charges: dict[Any, float] | None = None
     group_charges: dict[Any, int] | None = None
@@ -686,6 +697,8 @@ class FrameworkSystem:
         assert_msg_critical(
             self.metal_dummy_bond in ("constraint", "harmonic"),
             "metal_dummy_bond must be 'constraint' or 'harmonic'")
+        assert_msg_critical(self.dummy_geometry in ("site", "ideal"),
+                            "dummy_geometry must be 'site' or 'ideal'")
         assert_msg_critical(self.c4_partners in ("water", "oxygen"),
                             "c4_partners must be 'water' or 'oxygen'")
         assert_msg_critical(
@@ -1213,11 +1226,14 @@ class FrameworkSystem:
 
     def dummy_directions(self, candidate, metal: int | None = None) -> np.ndarray:
         """
-        Rotates the template dummy directions onto the first coordination shell.
+        Places the dummy directions of a metal on its first coordination shell.
 
         The rotation minimizing the RMSD between template directions and the
         observed metal-ligand unit vectors (with the best atom assignment) is
-        used, so dummies point at the coordinating atoms of the input structure.
+        used. With ``dummy_geometry="site"`` every direction assigned to a
+        donor (O/N/F within ``SITE_DONOR_CUTOFF_ANGSTROM``) is then that
+        donor's exact direction (``site_directions``); with ``"ideal"`` the
+        rotated template is kept.
 
         :param candidate:
             The CDAM candidate (its geometry gives the template).
@@ -1236,6 +1252,12 @@ class FrameworkSystem:
         observed = minimum_image(
             baseline.positions_nm[shell] - baseline.positions_nm[metal],
             baseline.box_vectors_nm)
+        if self.dummy_geometry == "site":
+            lengths = np.linalg.norm(observed, axis=1) / ANGSTROM_TO_NM
+            donor = [self.elements[atom] in SITE_DONOR_ELEMENTS and
+                     length < SITE_DONOR_CUTOFF_ANGSTROM
+                     for atom, length in zip(shell, lengths)]
+            return site_directions(template, observed, donor)
         observed /= np.linalg.norm(observed, axis=1)[:, None]
         return align_template(template, observed)
 
