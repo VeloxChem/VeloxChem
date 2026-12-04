@@ -240,6 +240,38 @@ class TestAutoCdamMultisystemProperties:
         assert result.metadata["d_md"]["method"] == f"OpenMM {ensemble} MD"
         assert ("MonteCarloBarostat" in forces) == (ensemble == "NPT")
 
+    @pytest.mark.parametrize("box", [None, 25.0])
+    def test_heavy_rmsd_against_the_input_structure(self, box):
+        system = node(box_vectors=None if box is None else np.eye(3) * box)
+        baseline = system.prepare_baseline()
+        heavy = target("rmsd", "heavy_rmsd")
+        system.check_targets([heavy])
+        atoms = system.heavy_rmsd_atoms()
+        assert 0 in atoms and not {13, 16} & set(atoms)   # water O left out
+        assert all(system.elements[i] != "H" for i in atoms)
+        xyz = np.array(baseline.positions_nm)
+        assert system.measure(heavy, xyz, site=None) == pytest.approx(0.0, abs=1e-6)
+        # a rigid rotation + translation is no deviation
+        angle = np.radians(25.0)
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
+                             [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
+        moved = xyz @ rotation.T + 0.3
+        assert system.measure(heavy, moved, site=None) == pytest.approx(0.0, abs=1e-6)
+        # a water leaving changes nothing; one heavy atom moved by 0.1 nm does
+        xyz[13] += 1.0
+        assert system.measure(heavy, xyz, site=None) == pytest.approx(0.0, abs=1e-6)
+        xyz[7] += [0.1, 0.0, 0.0]
+        value = system.measure(heavy, xyz, site=None)
+        assert 0.0 < value < 1.0 / np.sqrt(len(atoms)) + 1e-9
+        if box is not None:            # an atom moved by a cell vector is not moved
+            xyz = np.array(baseline.positions_nm)
+            xyz[7] += baseline.box_vectors_nm[1]
+            assert system.measure(heavy, xyz, site=None) == pytest.approx(0.0, abs=1e-6)
+        explicit = target("rmsd3", "heavy_rmsd", atoms=["Al", "O1", "O3"])
+        system.check_targets([explicit])
+        with pytest.raises(ValueError, match="heavy_rmsd"):
+            system.check_targets([target("bad", "heavy_rmsd", atoms=[["Al", "O1"]])])
+
     def test_periodic_distances_use_the_minimum_image(self):
         system = node(box_vectors=np.eye(3) * 25.0)
         baseline = system.prepare_baseline()

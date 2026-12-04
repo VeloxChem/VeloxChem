@@ -40,10 +40,13 @@ torsions that VeloxChem infers from distances are removed before the OpenMM
 system is created, so exclusions follow the remaining covalent graph.
 
 Structural properties (``distance``, ``angle``, ``coordination_rmsd``,
-``coordination_number``, ``angle_rmsd``) are measured on a minimized geometry or averaged over
+``coordination_number``, ``angle_rmsd``, ``heavy_rmsd``) are measured on a minimized geometry or averaged over
 an MD trajectory, using minimum-image vectors in periodic cells (``geometry.py``).
 ``distance`` and ``angle`` take one atom set or a group of sets (their mean);
-``angle_rmsd`` is the RMSD of a group of angles from the input structure's.
+``angle_rmsd`` is the RMSD of a group of angles from the input structure's;
+``heavy_rmsd`` is the RMSD (angstrom, after optimal superposition) of a set
+of atoms from the input structure, by default every non-hydrogen atom but
+water O.
 
 The baseline section comes first: ``FrameworkBaseline`` is an immutable
 snapshot (serialized OpenMM system, positions, charges, covalent graph) that
@@ -75,6 +78,7 @@ from ..outputstream import OutputStream
 from ..veloxchemlib import bohr_in_angstrom
 from .generator import new_c4_force, set_c4_pairs
 from .geometry import (minimum_image, align_template, site_directions,
+                       kabsch_rmsd,
                        SITE_DONOR_CUTOFF_ANGSTROM, SITE_DONOR_ELEMENTS,
                        angle_degrees,
                        atom_labels, box_widths, count_within, distance_angstrom,
@@ -468,6 +472,7 @@ FRAMEWORK_PROPERTIES = {
     "coordination_rmsd": "angstrom",
     "coordination_number": "count",
     "angle_rmsd": "degree",
+    "heavy_rmsd": "angstrom",
 }
 DEFAULT_PROTOCOL = {
     # "minimize" measures on the minimized structure, "md" averages over a
@@ -1477,6 +1482,12 @@ class FrameworkSystem:
                     raise ValueError(f"target {target.name!r}: {prop} {exc}")
                 for atom_set in sets:
                     [resolve_atom(atom, self.labels) for atom in atom_set]
+            if prop == "heavy_rmsd" and atoms is not None:
+                if (len(atoms) < 3 or
+                        any(isinstance(a, (list, tuple)) for a in atoms)):
+                    raise ValueError(f"target {target.name!r}: heavy_rmsd "
+                                     "needs a flat list of at least 3 atoms")
+                [resolve_atom(atom, self.labels) for atom in atoms]
             method = target.metadata.get(
                 "method", self.protocol.get("method", "minimize"))
             if method not in ("minimize", "md"):
@@ -1746,7 +1757,37 @@ class FrameworkSystem:
             ]
             return count_within(xyz_nm, metal, heavy, cutoff * ANGSTROM_TO_NM,
                                 box)
+        if prop == "heavy_rmsd":
+            atoms = self.heavy_rmsd_atoms(target.metadata.get("atoms"))
+            reference = baseline.positions_nm[atoms]
+            # each atom unwrapped next to its input position (minimum image)
+            now = reference + minimum_image(xyz_nm[atoms] - reference, box)
+            return kabsch_rmsd(now, reference) / ANGSTROM_TO_NM
         return self._coordination_rmsd(target, xyz_nm)
+
+    def heavy_rmsd_atoms(self, atoms=None) -> list[int]:
+        """
+        The atoms of a ``heavy_rmsd`` target.
+
+        :param atoms:
+            Atom labels or indices; default every non-hydrogen atom except
+            water O (O with two H, bound or free), so a water leaving the
+            metal does not count.
+
+        :return:
+            The atom indices.
+        """
+
+        if atoms is not None:
+            return [resolve_atom(atom, self.labels) for atom in atoms]
+        neighbours = {}
+        for left, right in self.prepare_baseline().bonds:
+            neighbours.setdefault(left, []).append(right)
+            neighbours.setdefault(right, []).append(left)
+        return [i for i, element in enumerate(self.elements)
+                if element != "H" and not (
+                    element == "O" and len(neighbours.get(i, [])) == 2 and
+                    all(self.elements[j] == "H" for j in neighbours[i]))]
 
     def _coordination_rmsd(self, target, xyz_nm) -> float:
         """Kabsch RMSD of the metal and its shell against a reference (angstrom).
