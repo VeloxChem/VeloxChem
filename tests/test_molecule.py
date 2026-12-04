@@ -970,6 +970,26 @@ class TestMolecule:
             mol.get_connectivity_matrix(factor=1.3, custom_factors={pair: 1.3}),
             bond)
 
+    def test_get_connectivity_matrix_custom_factor_non_default_pair(self):
+
+        pytest.importorskip('rdkit')
+
+        mol = Molecule.read_smiles('CO')
+        labels = mol.get_labels()
+        c_index = labels.index('C')
+        o_index = labels.index('O')
+
+        default_conn = mol.get_connectivity_matrix()
+        assert default_conn[c_index, o_index] == 1
+        assert default_conn[o_index, c_index] == 1
+
+        # C-O is not a default special pair; a small custom factor should
+        # suppress its bond in both matrix directions.
+        custom_conn = mol.get_connectivity_matrix(
+            custom_factors={('C', 'O'): 0.5})
+        assert custom_conn[c_index, o_index] == 0
+        assert custom_conn[o_index, c_index] == 0
+
     def testfind_connected_atoms(self):
 
         mol = Molecule.read_str(self.nh3_h2o_xyzstr(), 'au')
