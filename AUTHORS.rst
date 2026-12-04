@@ -16,10 +16,11 @@ Development lead
 Contributors
 ------------
 
+* Bastiaan van Hoorn
 * Josefine H. Andersen
 * Iulia E. Brumboiu
-* Bastiaan van Hoorn
 * Roberto Di Remigio
+* David Carrasco de Busturia
 * Manuel Hodecker
 * Mickael Delcey
 * Karan Ahmadazdeh
@@ -27,23 +28,27 @@ Contributors
 * Olav Vahtras
 * Juan de Gracia
 * Chenxi Li
-* Manuel Brand
-* Julia Rune
-* Jonas Vester
 * Valentin Lindfeld
+* Julia Rune
+* Manuel Brand
+* Mathieu Linares
+* Mårten Ahlquist
+* Jonas Vester
 * Nanna H. List
 * Magnus Johansen
 * Carl Svennerstedt
 * Xiaoyu Chen
-* Mathieu Linares
 * Lukas Lampe
+* Benedikte Friis
 * Noah Deveaux
 * Magnus Ringholm
+* Julius Kuzmin
 * Harun Gürhan
+* Marco Bauer
 * Thomas Fransson
 * Rasmine Knudsen
+* Saga Magnusson
 * Gabriel L. S. Rodrigues
-* David Carrasco de Busturia
 * Robin Skånberg
 * Mikael T. Scott
 * Maximilian Scheurer
@@ -51,4 +56,4 @@ Contributors
 * Michael F. Herbst
 * Joe Jordan
 
-The list of contributors was obtained 2026-01-30 by ``git shortlog -sn``
+The list of contributors was obtained 2026-12-04 by ``git shortlog -sn``
