@@ -471,7 +471,7 @@ FRAMEWORK_PROPERTIES = {
 }
 DEFAULT_PROTOCOL = {
     # "minimize" measures on the minimized structure, "md" averages over a
-    # short NVT trajectory. The MD always runs: a candidate whose structure
+    # short MD trajectory (NVT, or NPT for a periodic structure). The MD always runs: a candidate whose structure
     # breaks apart in it fails even when its targets are measured minimized.
     "method": "minimize",
     # blow-up check: a metal-donor distance (donors: heavy atoms within
@@ -485,6 +485,11 @@ DEFAULT_PROTOCOL = {
     "tolerance_kjmol_nm": 1.0,
     "max_iterations": 5000,
     "temperature_k": 300.0,
+    # a periodic structure runs its MD at constant pressure (isotropic
+    # MonteCarloBarostat, this pressure, every barostat_interval steps);
+    # None keeps NVT. Non-periodic structures always run NVT.
+    "pressure_bar": 1.0,
+    "barostat_interval": 25,
     "timestep_fs": 1.0,
     "friction_per_ps": 1.0,
     "equilibration_steps": 2000,
@@ -1484,7 +1489,8 @@ class FrameworkSystem:
         Builds the candidate system, relaxes or samples it, and measures targets.
 
         Targets may ask for ``method`` "minimize" or "md". One run minimizes
-        and then always continues with NVT MD, whatever the targets ask: the
+        and then always continues with MD (NVT; NPT at ``pressure_bar`` for a
+        periodic structure), whatever the targets ask: the
         candidate fails when a metal-donor distance blows up (see
         ``blowup_check``) in the minimized structure or in any MD frame.
         ``protocol`` temporarily overrides protocol settings (used for cheap
@@ -1531,7 +1537,7 @@ class FrameworkSystem:
             ]
             values[target.name] = float(np.mean(samples))
             metadata[target.name] = self._target_metadata(
-                target, method, samples, baseline)
+                target, method, samples, baseline, protocol)
         raw_data = {
             "system": self.name,
             "site": site,
@@ -1541,8 +1547,8 @@ class FrameworkSystem:
                                  metadata=metadata,
                                  raw_data=raw_data)
 
-    def _target_metadata(self, target, method, samples,
-                         baseline) -> dict[str, Any]:
+    def _target_metadata(self, target, method, samples, baseline,
+                         protocol=None) -> dict[str, Any]:
         """Return the per-target metadata dict (unit, method, frame count, spread, fingerprint)."""
         minimized = method == "minimize"
         spread = float(np.std(samples)) if len(samples) > 1 else 0.0
@@ -1550,7 +1556,8 @@ class FrameworkSystem:
             "system": self.name,
             "property": target.property_name,
             "unit": FRAMEWORK_PROPERTIES[target.property_name],
-            "method": "OpenMM minimization" if minimized else "OpenMM NVT MD",
+            "method": "OpenMM minimization" if minimized else
+                      f"OpenMM {self.ensemble(protocol or DEFAULT_PROTOCOL)} MD",
             "geometry": "minimized" if minimized else "md_average",
             "n_frames": len(samples),
             "standard_deviation": spread,
@@ -1621,15 +1628,31 @@ class FrameworkSystem:
                 f"{distance:.3g} A (input {reference:.3f} A) is more than "
                 f"{stretch:g} A longer than in the input structure")
 
+    def ensemble(self, protocol) -> str:
+        """The MD ensemble: "NPT" for a periodic structure with a pressure, else "NVT"."""
+        periodic = self.prepare_baseline().box_vectors_nm is not None
+        return ("NPT" if periodic and protocol.get("pressure_bar") is not None
+                else "NVT")
+
     def _sample(self, system, positions, protocol) -> dict[str, list]:
         """
-        Minimizes, then runs NVT MD, checking for blow-up throughout.
+        Minimizes, then runs MD (NVT, or NPT for a periodic structure),
+        checking for blow-up throughout.
+
+        Distances are measured on the unwrapped coordinates with the input
+        box, so the small box change of the NPT run does not enter them.
 
         :return:
             The frames in nm: {"minimize": [minimized], "md": [MD frames]}.
         """
         import openmm as mm
         import openmm.unit as unit
+
+        if self.ensemble(protocol) == "NPT":
+            system.addForce(mm.MonteCarloBarostat(
+                float(protocol["pressure_bar"]) * unit.bar,
+                protocol["temperature_k"] * unit.kelvin,
+                int(protocol["barostat_interval"])))
 
         integrator = mm.LangevinMiddleIntegrator(
             protocol["temperature_k"] * unit.kelvin,

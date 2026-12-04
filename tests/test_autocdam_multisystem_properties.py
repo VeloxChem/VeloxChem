@@ -213,6 +213,33 @@ class TestAutoCdamMultisystemProperties:
             target("d_min", "distance", atoms=["Al", "O3"])])
         assert result.failed and "blew up" in result.failure_reason
 
+    @pytest.mark.parametrize("box, pressure, ensemble",
+                             [(None, 1.0, "NVT"), (25.0, None, "NVT"),
+                              (25.0, 1.0, "NPT")])
+    def test_periodic_md_runs_at_constant_pressure(self, box, pressure,
+                                                   ensemble):
+        forces = []
+
+        class Spy(FrameworkSystem):
+
+            def _sample(self, system, positions, protocol):
+                out = super()._sample(system, positions, protocol)
+                forces.extend(type(f).__name__ for f in system.getForces())
+                return out
+
+        system = Spy(structure=molecule(), charges=CHARGES, target_metal="Al",
+                     representation="cdam", metal_dummy_bond="constraint",
+                     box_vectors=None if box is None else np.eye(3) * box,
+                     protocol={"equilibration_steps": 50,
+                               "production_steps": 100,
+                               "sample_interval": 50, "timestep_fs": 0.5,
+                               "pressure_bar": pressure})
+        result = system.calculate(point(), [
+            target("d_md", "distance", atoms=["Al", "O3"], method="md")])
+        assert not result.failed, result.failure_reason
+        assert result.metadata["d_md"]["method"] == f"OpenMM {ensemble} MD"
+        assert ("MonteCarloBarostat" in forces) == (ensemble == "NPT")
+
     def test_periodic_distances_use_the_minimum_image(self):
         system = node(box_vectors=np.eye(3) * 25.0)
         baseline = system.prepare_baseline()

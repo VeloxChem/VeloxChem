@@ -66,12 +66,14 @@ def molecule():
 @pytest.fixture(scope="module", params=["finite", "periodic"])
 def node(request):
     box = np.eye(3) * 25.0 if request.param == "periodic" else None
+    # an isolated node in an empty box has nothing to hold a pressure: NVT
     return FrameworkSystem(structure=molecule(),
                            charges=CHARGES,
                            target_metal="Al",
                            representation="cdam",
                            metal_dummy_bond="constraint",
-                           box_vectors=box)
+                           box_vectors=box,
+                           protocol={"pressure_bar": None})
 
 
 def point(**values):
