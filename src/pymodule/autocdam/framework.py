@@ -403,6 +403,59 @@ def _bonded_terms(system, kind):
     return terms
 
 
+def apply_water_model_terms(ff, elements, model, metals=()) -> list[int]:
+    """
+    Gives every water of a VeloxChem force field the water model's LJ and
+    flexible O-H bond and H-O-H angle.
+
+    A water is an O with exactly two H and no other non-metal neighbour, so a
+    metal-bound water counts (VeloxChem's own water handling only finds waters
+    typed ow/hw, which a bound water need not be). Charges are not changed.
+
+    :param ff:
+        The VeloxChem force field (changed in place).
+    :param elements:
+        The element symbols.
+    :param model:
+        The water model name (see ``get_water_parameters``).
+    :param metals:
+        The metal indices (a bond to a metal does not disqualify a water).
+
+    :return:
+        The water O indices.
+    """
+    from ..waterparameters import get_water_parameters
+
+    water = get_water_parameters()[model]
+    metals = set(metals)
+    neighbours = {}
+    for left, right in ff.bonds:
+        neighbours.setdefault(left, set()).add(right)
+        neighbours.setdefault(right, set()).add(left)
+    waters = []
+    for oxygen, element in enumerate(elements):
+        if element != "O":
+            continue
+        others = [j for j in neighbours.get(oxygen, ()) if j not in metals]
+        if len(others) == 2 and all(elements[j] == "H" for j in others):
+            waters.append((oxygen, others))
+    for oxygen, hydrogens in waters:
+        ff.atoms[oxygen]["sigma"] = water["ow"]["sigma"]
+        ff.atoms[oxygen]["epsilon"] = water["ow"]["epsilon"]
+        for hydrogen in hydrogens:
+            ff.atoms[hydrogen]["sigma"] = water["hw"]["sigma"]
+            ff.atoms[hydrogen]["epsilon"] = water["hw"]["epsilon"]
+            key = ((oxygen, hydrogen) if (oxygen, hydrogen) in ff.bonds else
+                   (hydrogen, oxygen))
+            for name in ("force_constant", "equilibrium"):
+                ff.bonds[key][name] = water["bonds"][name]
+        for key in ff.angles:
+            if key[1] == oxygen and {key[0], key[2]} == set(hydrogens):
+                for name in ("force_constant", "equilibrium"):
+                    ff.angles[key][name] = water["angles"][name]
+    return [oxygen for oxygen, _ in waters]
+
+
 # ==========================================================================
 # framework
 # ==========================================================================
@@ -424,6 +477,9 @@ DEFAULT_PROTOCOL = {
     # than its input value + blowup_stretch fails the candidate
     "blowup_donor_cutoff_angstrom": 3.0,
     "blowup_stretch_angstrom": 1.0,
+    # water O (two H, no other bond) are not donors in the blow-up check: a
+    # bound water may leave the metal and exchange with the solvent
+    "blowup_skip_water": True,
     "tolerance_kjmol_nm": 1.0,
     "max_iterations": 5000,
     "temperature_k": 300.0,
@@ -486,6 +542,12 @@ class FrameworkSystem:
     ``group_charges``: it is then used as is (no RESP) after checking that it
     matches the scheme.
 
+    With ``water_model_terms`` (default on) every water of the generated
+    force field, bound to a metal or not, also takes the water model's LJ and
+    flexible O-H bond and H-O-H angle (``apply_water_model_terms``) instead of
+    the GAFF terms of VeloxChem's typing, so bound water is the same model as
+    the solvent. A supplied ``baseline_force_field`` is used as is.
+
     ``"embedded"`` keeps the same integer charges (formal metals, integer
     group totals, water-model water, single atoms at their group charge), so
     every group can still leave the structure as a proper ion. Only the
@@ -546,7 +608,12 @@ class FrameworkSystem:
     :param group_charges:
         The net ligand-group charges for charges="groups", by a member atom.
     :param water_model:
-        The water model whose charges water groups take for charges="groups".
+        The water model of the water groups: their charges for
+        charges="groups", and their LJ and bonded terms with
+        water_model_terms (default "tip3p").
+    :param water_model_terms:
+        Give every water the water model's LJ, O-H bond and H-O-H angle
+        (default True).
     :param name:
         The system name.
     :param ostream:
@@ -567,7 +634,8 @@ class FrameworkSystem:
     c4_partners: str = "water"
     metal_charges: dict[Any, float] | None = None
     group_charges: dict[Any, int] | None = None
-    water_model: str = "spce"
+    water_model: str = "tip3p"
+    water_model_terms: bool = True
     name: str = "framework"
     ostream: Any = None
 
@@ -609,7 +677,7 @@ class FrameworkSystem:
         self.baseline_builds = 0
         self._baseline: FrameworkBaseline | None = None
         self._donors: dict[int, tuple] = {}
-        self._blowup: dict[float, list] = {}  # donor cutoff -> blow-up pairs
+        self._blowup: dict[tuple, list] = {}  # (cutoff, skip water) -> pairs
 
     def _check_options(self):
         """Critical error for any option value outside the supported set."""
@@ -779,6 +847,12 @@ class FrameworkSystem:
             kept = np.array([ff.atoms[i]["charge"] for i in range(n_atoms)])
             if not np.allclose(kept, np.round(charges, 6), atol=1e-5):
                 raise ValueError("VeloxChem changed the supplied charges")
+        if self.water_model_terms:
+            waters = apply_water_model_terms(ff, self.elements, self.water_model,
+                                             metal_indices(self.molecule))
+            if waters:
+                source += (f"; {len(waters)} water(s) with {self.water_model} "
+                           "LJ and bonded terms")
         return ff, source
 
     def _group_plan(self):
@@ -1467,9 +1541,19 @@ class FrameworkSystem:
     def _blowup_pairs(self, protocol) -> list[tuple[int, int, float]]:
         """(metal, donor, input distance in A) of every fitted metal's donors."""
         cutoff = float(protocol["blowup_donor_cutoff_angstrom"])
-        if cutoff in self._blowup:
-            return self._blowup[cutoff]
+        skip_water = bool(protocol.get("blowup_skip_water", True))
+        if (cutoff, skip_water) in self._blowup:
+            return self._blowup[(cutoff, skip_water)]
         baseline = self.prepare_baseline()
+        water = set()
+        if skip_water:
+            neighbours = {}
+            for left, right in baseline.bonds:
+                neighbours.setdefault(left, []).append(right)
+                neighbours.setdefault(right, []).append(left)
+            water = {i for i, element in enumerate(self.elements)
+                     if element == "O" and len(neighbours.get(i, [])) == 2 and
+                     all(self.elements[j] == "H" for j in neighbours[i])}
         pairs = []
         for metal in self.fitted_indices:
             vectors = minimum_image(
@@ -1479,8 +1563,8 @@ class FrameworkSystem:
             pairs += [(metal, int(atom), float(distances[atom]))
                       for atom in np.flatnonzero(distances <= cutoff)
                       if atom != metal and self.elements[atom] != "H" and
-                      atom not in baseline.metal_indices]
-        self._blowup[cutoff] = pairs
+                      atom not in baseline.metal_indices and atom not in water]
+        self._blowup[(cutoff, skip_water)] = pairs
         return pairs
 
     def blowup_check(self, xyz_nm, protocol) -> str | None:

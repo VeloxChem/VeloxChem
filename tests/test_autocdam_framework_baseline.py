@@ -95,6 +95,57 @@ class TestAutoCdamFrameworkBaseline:
         molecule = vlx.Molecule.read_str("Al 0 0 0\nO 2 0 0\nH 3 0 0\nO 0 2 0")
         assert atom_labels(molecule) == ["Al", "O1", "H", "O2"]
 
+    @pytest.mark.parametrize("model", ["tip3p", "spce"])
+    def test_bound_water_takes_the_water_model_terms(self, model):
+        import openmm as mm
+        from veloxchem.waterparameters import get_water_parameters
+
+        water = get_water_parameters()[model]
+        system = node_system(water_model=model)
+        baseline = system.prepare_baseline()
+        assert f"2 water(s) with {model}" in baseline.source
+        omm = mm.XmlSerializer.deserialize(baseline.system_xml)
+        for oxygen in (13, 16):         # both waters are bound to Al
+            assert system.elements[oxygen] == "O"
+            _, sigma, epsilon = particle(omm, oxygen)
+            assert sigma == pytest.approx(water["ow"]["sigma"])
+            assert epsilon == pytest.approx(water["ow"]["epsilon"])
+        bonds = next(f for f in omm.getForces()
+                     if isinstance(f, mm.HarmonicBondForce))
+        oh = [bonds.getBondParameters(k) for k in range(bonds.getNumBonds())]
+        oh = [b for b in oh if {b[0], b[1]} in ({13, 14}, {13, 15}, {16, 17}, {16, 18})]
+        assert len(oh) == 4
+        for b in oh:
+            assert b[2]._value == pytest.approx(water["bonds"]["equilibrium"])
+            assert b[3]._value == pytest.approx(water["bonds"]["force_constant"])
+        angles = next(f for f in omm.getForces()
+                      if isinstance(f, mm.HarmonicAngleForce))
+        hoh = [angles.getAngleParameters(k) for k in range(angles.getNumAngles())]
+        hoh = [a for a in hoh if a[1] in (13, 16) and
+               system.elements[a[0]] == system.elements[a[2]] == "H"]
+        assert len(hoh) == 2
+        for a in hoh:
+            assert np.degrees(a[3]._value) == pytest.approx(
+                water["angles"]["equilibrium"])
+        # the GAFF typing is kept when asked
+        gaff = node_system(water_model_terms=False).prepare_baseline()
+        assert "water(s)" not in gaff.source
+
+    def test_blowup_check_skips_water_by_default(self):
+        system = node_system()
+        cutoff = {"blowup_donor_cutoff_angstrom": 3.0}
+        donors = {d for _, d, _ in system._blowup_pairs(cutoff)}
+        assert not donors & {13, 16} and {1, 3} <= donors
+        donors = {d for _, d, _ in system._blowup_pairs(
+            {**cutoff, "blowup_skip_water": False})}
+        assert {13, 16} <= donors
+        xyz = np.array(system.prepare_baseline().positions_nm)
+        xyz[[13, 14, 15]] += [1.0, 0.0, 0.0]   # the water leaves (10 A)
+        protocol = {**cutoff, "blowup_stretch_angstrom": 1.0}
+        assert system.blowup_check(xyz, protocol) is None
+        reason = system.blowup_check(xyz, {**protocol, "blowup_skip_water": False})
+        assert reason is not None and "O" in reason
+
     def test_veloxchem_baseline_keeps_charges_and_removes_metal_bonded_terms(
             self):
         system = node_system()
@@ -295,7 +346,8 @@ class TestAutoCdamFrameworkBaseline:
         node = FrameworkSystem(structure=node_molecule(),  # default charges
                                target_metal="Al",
                                metal_charges={"Al": 3},
-                               group_charges=GROUP_CHARGES)
+                               group_charges=GROUP_CHARGES,
+                               water_model="spce")
         assert node.charges == "groups"
         assert covalent_groups(node.molecule) == [[1, 2], [3, 4],
                                                   [5, 6, 7, 8],
@@ -323,7 +375,8 @@ class TestAutoCdamFrameworkBaseline:
                                target_metal="Al",
                                charges="embedded",
                                metal_charges={"Al": 3},
-                               group_charges=GROUP_CHARGES)
+                               group_charges=GROUP_CHARGES,
+                               water_model="spce")
         charges = np.array(node.prepare_baseline().charges)
         assert charges[0] == pytest.approx(3.0)
         for group, total in (([1, 2], -1), ([3, 4], -1), ([5, 6, 7, 8], -1),
@@ -352,9 +405,10 @@ class TestAutoCdamFrameworkBaseline:
 
         monkeypatch.setattr(FrameworkSystem, "_isolated_group_resp",
                             staticmethod(no_resp))
-        node = node_system(charges=CHARGES,
+        node = node_system(charges=CHARGES,       # SPC/E water charges
                            metal_charges={"Al": 3},
-                           group_charges=GROUP_CHARGES)
+                           group_charges=GROUP_CHARGES,
+                           water_model="spce")
         assert node.prepare_baseline().charges == pytest.approx(tuple(CHARGES))
         # the old illustrative charges (Al +1.7, OH- -0.6) are not this scheme
         illustrative = [1.7, -1.0, 0.4, -1.0, 0.4, -0.7, 0.6, -0.7, 0.05,
