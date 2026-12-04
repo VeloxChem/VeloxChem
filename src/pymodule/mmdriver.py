@@ -77,16 +77,15 @@ class MMDriver:
         """
         Generate the force field for the given molecule.
 
+        Builds a new MMForceFieldGenerator with default settings. To use the
+        parameters of an existing generator, call load_force_field instead.
+
         :param molecule:
             The molecule.
         """
 
-        # TODO: separate the basic part of MMDriver into another class to avoid
-        # cyclic import
-
-        # NOTE: Never use this method inside MMForceFieldGenerator.
-        # Otherwise it will be a cyclic import.
-
+        # Imported here because mmforcefieldgenerator imports this module at
+        # module level, directly and through optimizationdriver.
         from .mmforcefieldgenerator import MMForceFieldGenerator
 
         ff_generator = MMForceFieldGenerator()
