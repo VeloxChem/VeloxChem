@@ -426,7 +426,7 @@ class OutputStream:
         self.print_title('VELOXCHEM')
         self.print_title('AN ELECTRONIC STRUCTURE CODE')
         self.print_title('')
-        self.print_title('Copyright 2018-2025 VeloxChem developers')
+        self.print_title('Copyright 2018-2026 VeloxChem developers')
         self.print_separator()
         exec_str = 'VeloxChem execution started'
         if num_nodes > 1:

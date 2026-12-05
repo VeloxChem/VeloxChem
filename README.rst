@@ -34,7 +34,7 @@ License
 
 VeloxChem: an electronic structure code
 
-Copyright 2018-2025 VeloxChem developers
+Copyright 2018-2026 VeloxChem developers
 
 VeloxChem is primarily licensed under the 3-Clause BSD License (see
 `<LICENSE>`_).
