@@ -2443,9 +2443,10 @@ class ScfDriver:
                                  ecp_mat)
 
             profiler.stop_timer('ErrVec')
-            profiler.start_timer('CPCM')
 
             if self._cpcm:
+                profiler.start_timer('CPCM')
+
                 e_sol, Fock_sol = self.cpcm_drv.compute_gs_fock(
                     molecule, ao_basis, self._get_total_density_matrix(den_mat),
                     self.cpcm_cg_thresh)
@@ -2457,7 +2458,8 @@ class ScfDriver:
                     if self._smd:
                         self.smd_energy = self.smd_cds_energy + e_sol
 
-            profiler.stop_timer('CPCM')
+                profiler.stop_timer('CPCM')
+
             profiler.start_timer('ErrVec')
 
             if self.rank == mpi_master() and self.electric_field is not None:

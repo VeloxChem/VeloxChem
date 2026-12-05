@@ -2138,7 +2138,7 @@ class LinearSolver:
         self._append_trial_vectors(vecs_ger, vecs_ung)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def _e2n_half_size_single_comm(self,
                                    vecs_ger,
@@ -2569,7 +2569,7 @@ class LinearSolver:
         self._append_trial_vectors(vecs_ger, vecs_ung)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def _comp_lr_fock(self,
                       dens,
@@ -3668,7 +3668,7 @@ class LinearSolver:
         self._append_trial_vectors(vecs_ger, vecs_ung)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def _write_checkpoint(self, molecule, basis, dft_dict, pe_dict, labels):
         """

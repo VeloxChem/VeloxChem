@@ -819,7 +819,7 @@ class CphfSolver(LinearSolver):
             self.dist_trials.append(dist_trials, axis=1)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def build_sigmas_single_comm(self,
                                  molecule,
@@ -1021,7 +1021,7 @@ class CphfSolver(LinearSolver):
             self.dist_trials.append(dist_trials, axis=1)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def build_sigmas_single_comm_unrestricted(self,
                                               molecule,
@@ -1246,7 +1246,7 @@ class CphfSolver(LinearSolver):
             self.dist_trials.append(dist_trials, axis=1)
 
         if profiler is not None:
-            profiler.add_timing_info('AppendVec', tm.time() - prep_t0)
+            profiler.add_timing_info('PostProc', tm.time() - prep_t0)
 
     def _get_precond(self,
                      molecule,
