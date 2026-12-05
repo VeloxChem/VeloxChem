@@ -2654,7 +2654,26 @@ class ThgDriver(NonlinearSolver):
             self.ostream.print_header(line.ljust(width))
 
         self.ostream.print_blank()
+        self._print_reference(width)
+
+        self.ostream.print_blank()
         self.ostream.flush()
+
+    def _print_reference(self, width):
+        """
+        Prints the literature reference for THG output.
+
+        :param width:
+            The width of the output.
+        """
+
+        title = 'Reference: '
+        title += 'K. Ahmadzadeh, R. Zaleśny, X. Li, Z. Rinkevicius, W. Hu, '
+        self.ostream.print_header(title.ljust(width))
+        title = 'and P. Norman, '
+        title += 'J. Chem. Theory Comput. 2026, 22, 5143-5163.'
+        self.ostream.print_header(title.ljust(width))
+        self.ostream.print_blank()
 
     def get_comp(self, freqs):
         """
