@@ -44,7 +44,7 @@ from .linearsolver import LinearSolver
 from .lreigensolver import LinearResponseEigenSolver
 from .tdaeigensolver import TdaEigenSolver
 from .cppsolver import ComplexResponseSolver
-from .tdacppsolver import ComplexResponseTDA
+from .tdacppsolver import ComplexResponseTdaSolver
 from .errorhandler import assert_msg_critical
 from .resultsio import clear_group_in_hdf5
 from .resultsio import write_rsp_results_to_hdf5
@@ -1177,7 +1177,7 @@ class RixsDriver(LinearSolver):
         Sets up a CPP solver for the given frequencies and FWHM broadening.
         """
         if self.tamm_dancoff:
-            cpp_drv = ComplexResponseTDA(self.comm, self.ostream)
+            cpp_drv = ComplexResponseTdaSolver(self.comm, self.ostream)
         else:
             cpp_drv = ComplexResponseSolver(self.comm, self.ostream)
 
