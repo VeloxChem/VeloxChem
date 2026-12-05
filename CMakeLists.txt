@@ -63,7 +63,7 @@ include(${PROJECT_SOURCE_DIR}/cmake/custom/boostmath.cmake)
 # Python 3.11+
 find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development)
 # pybind11
-find_package(pybind11 2.6 CONFIG REQUIRED)
+find_package(pybind11 3.0 CONFIG REQUIRED)
 # Libxc
 find_package(Libxc CONFIG REQUIRED COMPONENTS C)
 if(Libxc_VERSION VERSION_LESS "7")
