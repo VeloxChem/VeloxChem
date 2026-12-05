@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 
 #ifndef SimdThreeCenterElectronRepulsionGradientRsDriver_hpp
