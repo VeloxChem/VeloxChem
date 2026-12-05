@@ -281,10 +281,6 @@ class ThgDriver(NonlinearSolver):
         Nx = Nb_results['solutions']
         Focks = {'Fb': Nb_results['focks']}
 
-        # The first-order response vectors with negative frequency are
-        # obtained from the first-order response vectors with positive
-        # frequency by using flip_yz (see the TPA article printed by TpaDriverBase._print_reference).
-
         for (op, w) in Focks['Fb']:
 
             # The first-order Fock matrices with positive and negative
@@ -455,7 +451,7 @@ class ThgDriver(NonlinearSolver):
         profiler.check_memory_usage('X[3],A[3],X[2],A[2]')
 
         # Combining all the terms to evaluate the isotropic cubic response
-        # function (see the TPA article printed by TpaDriverBase._print_reference).
+        # function
 
         t4_dict = self.get_t4(self.frequencies, e4_dict, Nx, self.comp, d_a_mo,nocc, norb)
         # E[3] contractions are evaluated in get_t3
@@ -960,7 +956,7 @@ class ThgDriver(NonlinearSolver):
 
         :return:
             A dictionary of compounded E[4] tensors for the isotropic cubic
-            response function for TPA
+            response function
         """
 
         f_iso_x = {}
@@ -1049,14 +1045,6 @@ class ThgDriver(NonlinearSolver):
             ky = (self.complex_lrvec2mat(ny, nocc, norb)).T
             kz = (self.complex_lrvec2mat(nz, nocc, norb)).T
 
-            # computes all the compounded Φ_αβ (see the TPA article printed by TpaDriverBase._print_reference), where small phi
-            # here is defined as:
-            #   φ(κa,κb,Fb,F0) = [κa,[κb,F0]+3Fb]
-            #   Φ_αα^σ = φ(κα,κα,Fα,F0) + φ(κα,κα,Fα,F0) +
-            #            Σ_{ρ}^{x,y,z}[φ(κρ,κρ,Fρ,F0)] (for α=β)
-            #   Φ_αβ^σ = φ(κa,κa,Fb,F0) + φ(κb,κb,Fb,F0) (for α≠β)
-            # For the Φ_{αβ}^{λ+τ} component, see the TPA article printed by TpaDriverBase._print_reference.
-
             Pxx = self.phi(kx, kx, Fx, F0)
             Pyy = self.phi(ky, ky, Fy, F0)
             Pzz = self.phi(kz, kz, Fz, F0)
@@ -1093,14 +1081,6 @@ class ThgDriver(NonlinearSolver):
             Phi_lamtau_yz = 2 * (
                 self.phi(ky, kz, Fz, F0) + self.phi(kz, ky, Fy, F0) +
                 self.phi(ky, kz, Fz, F0) + self.phi(kz, ky, Fy, F0))
-
-            # Computes all the elements of the Fock vector formed from the
-            # E[4] contraction as E[4]NxNyNz = [f_{is} // f_{si}], for the
-            # isotropic case (see the TPA article printed by TpaDriverBase._print_reference)
-            # The elements of f_{is} for each spatial component α is given by
-            # an expression of the form
-            # f_α = Σ_{β}^{x,y,z} [κ_{β}^{ω},Φ_{αβ}^{λ+τ}+f_{αβ}^{λ+τ}] +
-            #       [κ_{β}^{-ω},Φ_{αβ}^{σ}+f_{αβ}^{σ}]
 
             # x
 
@@ -1750,15 +1730,7 @@ class ThgDriver(NonlinearSolver):
 
     def get_t3(self, wi, Nx, Nxy, fo, fo2, nocc, norb):
         """
-        Contracts E[3] and
-        computes the T[3] contraction, for HF S[3] = 0, R[3] = 0 such that
-        the T[3] contraction for the isotropic cubic response function in terms
-        of compounded Fock matrices is given as:
-
-                             [(ζ_{α}^{σσ} + ζ_{α}^{λλ+ττ} + f_{α}^{λσ,τ})_is]
-        t3term = Σ_{α} N_{α} [(ζ_{α}^{σσ} + ζ_{α}^{λλ+ττ} + f_{α}^{λσ,τ})_si]
-
-        For more details, see the TPA article printed by TpaDriverBase._print_reference.
+        Contracts E[3] and computes the T[3] contraction
 
         :param wi:
             A list of freqs
@@ -2643,7 +2615,7 @@ class ThgDriver(NonlinearSolver):
 
     def _print_results(self, rsp_results):
         """
-        Prints the complex isotropic THG response in a TPA-style summary.
+        Prints the complex isotropic THG response.
 
         The magnitude |gamma| is included for comparison and is not the
         third-harmonic generation intensity.
