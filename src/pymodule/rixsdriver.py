@@ -287,15 +287,32 @@ class RixsDriver(LinearSolver):
             assert_msg_critical(self.cpp and self.energyloss_frequencies is not None, 
                                 'Relaxation is only implemented for the double-CPP approach.')
 
+        self.start_time = tm.time()
+
         if self.cpp and (self.energyloss_frequencies is not None or self.emission_frequencies is not None):
-            return self.compute_cpp(molecule, basis, scf_results,
+            results = self.compute_cpp(molecule, basis, scf_results,
                              rsp_results=rsp_results, core_rsp_results=core_rsp_results)
         elif self.cpp and (self.energyloss_frequencies is None and self.emission_frequencies is None) and self.nstates is not None:
-            return self.compute_hybrid(molecule, basis, scf_results,
+            results = self.compute_hybrid(molecule, basis, scf_results,
                             rsp_results=rsp_results, core_rsp_results=core_rsp_results)
         else:
-            return self.compute_sos(molecule, basis, scf_results,
+            results = self.compute_sos(molecule, basis, scf_results,
                             rsp_results=rsp_results, core_rsp_results=core_rsp_results)
+
+        self.end_time = tm.time()
+        if self.rank == mpi_master():
+            width = 92
+            output_conv = '*** RIXS calculation '
+            if self._is_converged:
+                output_conv += 'completed. '
+            else:
+                output_conv += 'NOT completed. '
+            output_conv += 'Time: {:.2f} sec'.format(self.end_time - self.start_time)
+            self.ostream.print_header(output_conv.ljust(width))
+            self.ostream.print_blank()
+            self.ostream.flush()
+
+        return results
 
     def compute_sos(self, molecule, basis, scf_results,
                     rsp_results=None, core_rsp_results=None):
@@ -800,6 +817,7 @@ class RixsDriver(LinearSolver):
         norb = dip_ints_mo['x'].shape[0]
 
         for n_ind, w_ex in enumerate(self.photon_energy):
+            self.ostream.print_blank()
             self.ostream.print_info(
                     f'Computing cross sections for components: {self.components}, of {num_final_freqs} energy-loss frequencies '
                     f'at photon energy: {w_ex*hartree_in_ev():.2f} eV.'
