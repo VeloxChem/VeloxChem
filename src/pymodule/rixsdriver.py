@@ -819,6 +819,7 @@ class RixsDriver(LinearSolver):
             dip_ints_mo = None
         dip_ints_mo = self.comm.bcast(dip_ints_mo, root=mpi_master())
         norb = dip_ints_mo['x'].shape[0]
+        nvir = norb - nocc
 
         for n_ind, w_ex in enumerate(self.photon_energy):
             self.ostream.print_blank()
@@ -839,6 +840,15 @@ class RixsDriver(LinearSolver):
                 for a in self.components
             }
             A = self.comm.bcast(A, root=mpi_master())
+            
+            if self.num_core_orbitals > 0:
+                nov = nocc * nvir
+                nov_core = self.num_core_orbitals * nvir
+
+                for a in self.components:
+                    A[a][nov_core:nov] = 0.0
+                    A[a][nov + nov_core:] = 0.0
+
 
             # pair order (a, b)
             # a = incident, b = outgoing
@@ -887,8 +897,6 @@ class RixsDriver(LinearSolver):
                     solver_convergence.append(rsp_drv.is_converged)
                     if not rsp_drv.is_converged:
                         return {}
-                
-            
 
             e3 = None
             if relaxation:
@@ -1133,6 +1141,15 @@ class RixsDriver(LinearSolver):
             # CPP solutions (Z, Y) at the incoming photon energy, one per component
             core_mats = [ComplexResponseSolver.get_full_solution_vector(core_rsp_results['solutions'][(comp, w_ex)]) for comp in components]
             core_mats = [self.comm.bcast(eigvec, root=mpi_master()) for eigvec in core_mats]
+
+            if self.num_core_orbitals > 0:
+                nov = nocc * nvir
+                nov_core = self.num_core_orbitals * nvir
+
+                for eigvec in core_mats:
+                    eigvec[nov_core:nov] = 0.0
+                    eigvec[nov + nov_core:] = 0.0
+
             core_vecs = [(eigvec[:eigvec.size // 2].reshape(nocc, -1), eigvec[eigvec.size // 2:].reshape(nocc, -1)) for eigvec in core_mats]
 
             for f_ind, w in enumerate(valence_eigvals):
@@ -1765,6 +1782,13 @@ class RixsDriver(LinearSolver):
         if self.cpp:
             cur_str = 'Incoming photon components       : {:s}'.format(
                 ''.join(self.components))
+            
+            self.ostream.print_header(cur_str.ljust(str_width))
+
+            if self.reduced_decomp:
+                cur_str = 'Reduced-space solve              : one decomposition per iteration'
+            else:
+                cur_str = 'Reduced-space solve              : one dense solve per frequency'
             self.ostream.print_header(cur_str.ljust(str_width))
 
         if self.cpp and self.energyloss_frequencies is not None:
