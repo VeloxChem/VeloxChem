@@ -412,7 +412,22 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
             e2gg = self._dist_bger.matmul_AtB(self._dist_e2bger, 2.0)
             e2uu = self._dist_bung.matmul_AtB(self._dist_e2bung, 2.0)
             s2ug = self._dist_bung.matmul_AtB(self._dist_bger, 2.0)
+            if self.rank == mpi_master() and getattr(self, 'reduced_decomp', False):
+                n = n_ger + n_ung
 
+                e2 = np.zeros((n, n))
+                e2[:n_ger, :n_ger] = e2gg
+                e2[n_ger:, n_ger:] = e2uu
+
+                s2 = np.zeros((n, n))
+                s2[n_ger:, :n_ger] = s2ug
+                s2[:n_ger, n_ger:] = s2ug.T
+
+                L_inv = np.linalg.inv(np.linalg.cholesky(e2))
+                mu, W = np.linalg.eigh(L_inv @ s2 @ L_inv.T)
+                self._red_mu = mu
+                self._red_V = L_inv.T @ W
+                
             for op, w in op_freq_keys:
                 if (iteration == 0 or
                         relative_residual_norm[(op, w)] > self.conv_thresh):
@@ -680,35 +695,50 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
         size = 2 * (n_ger + n_ung)
 
         if self.rank == mpi_master():
-            g = np.zeros(size)
+            if getattr(self, 'reduced_decomp', False):
+                z = w + 1j * self.damping
+                g = np.hstack((g_realger + 1j * g_imagger,
+                            g_realung + 1j * g_imagung))
 
-            g[:n_ger] = g_realger[:]
-            g[n_ger:n_ger + n_ung] = g_realung[:]
-            g[n_ger + n_ung:size - n_ger] = -g_imagung[:]
-            g[size - n_ger:] = -g_imagger[:]
+                V = self._red_V
+                c_half = V @ ((V.T @ g) / (1.0 - z * self._red_mu))
 
-            mat = np.zeros((size, size))
+                c = np.zeros(size)
+                c[:n_ger] = c_half[:n_ger].real
+                c[n_ger:n_ger + n_ung] = c_half[n_ger:].real
+                c[n_ger + n_ung:size - n_ger] = c_half[n_ger:].imag
+                c[size - n_ger:] = c_half[:n_ger].imag
+                
+            else:
+                g = np.zeros(size)
 
-            mat[:n_ger, :n_ger] = e2gg[:, :]
-            mat[size - n_ger:, size - n_ger:] = -e2gg[:, :]
+                g[:n_ger] = g_realger[:]
+                g[n_ger:n_ger + n_ung] = g_realung[:]
+                g[n_ger + n_ung:size - n_ger] = -g_imagung[:]
+                g[size - n_ger:] = -g_imagger[:]
 
-            mat[n_ger:n_ger + n_ung, n_ger:n_ger + n_ung] = e2uu[:, :]
-            mat[n_ger + n_ung:size - n_ger,
-                n_ger + n_ung:size - n_ger] = -e2uu[:, :]
+                mat = np.zeros((size, size))
 
-            mat[n_ger:n_ger + n_ung, :n_ger] = -w * s2ug[:, :]
-            mat[n_ger + n_ung:size - n_ger, :n_ger] = self.damping * s2ug[:, :]
-            mat[n_ger:n_ger + n_ung, size - n_ger:] = self.damping * s2ug[:, :]
-            mat[n_ger + n_ung:size - n_ger, size - n_ger:] = w * s2ug[:, :]
+                mat[:n_ger, :n_ger] = e2gg[:, :]
+                mat[size - n_ger:, size - n_ger:] = -e2gg[:, :]
 
-            mat[:n_ger, n_ger:n_ger + n_ung] = -w * s2ug.T[:, :]
-            mat[:n_ger,
-                n_ger + n_ung:size - n_ger] = self.damping * s2ug.T[:, :]
-            mat[size - n_ger:,
-                n_ger:n_ger + n_ung] = self.damping * s2ug.T[:, :]
-            mat[size - n_ger:, n_ger + n_ung:size - n_ger] = w * s2ug.T[:, :]
+                mat[n_ger:n_ger + n_ung, n_ger:n_ger + n_ung] = e2uu[:, :]
+                mat[n_ger + n_ung:size - n_ger,
+                    n_ger + n_ung:size - n_ger] = -e2uu[:, :]
 
-            c = safe_solve(mat, g)
+                mat[n_ger:n_ger + n_ung, :n_ger] = -w * s2ug[:, :]
+                mat[n_ger + n_ung:size - n_ger, :n_ger] = self.damping * s2ug[:, :]
+                mat[n_ger:n_ger + n_ung, size - n_ger:] = self.damping * s2ug[:, :]
+                mat[n_ger + n_ung:size - n_ger, size - n_ger:] = w * s2ug[:, :]
+
+                mat[:n_ger, n_ger:n_ger + n_ung] = -w * s2ug.T[:, :]
+                mat[:n_ger,
+                    n_ger + n_ung:size - n_ger] = self.damping * s2ug.T[:, :]
+                mat[size - n_ger:,
+                    n_ger:n_ger + n_ung] = self.damping * s2ug.T[:, :]
+                mat[size - n_ger:, n_ger + n_ung:size - n_ger] = w * s2ug.T[:, :]
+
+                c = safe_solve(mat, g)
         else:
             c = None
         c = self.comm.bcast(c, root=mpi_master())

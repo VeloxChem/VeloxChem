@@ -86,6 +86,7 @@ class RixsDriver(LinearSolver):
           energyloss_frequencies are given.
         - components: Cartesian components of the incoming photon
           (CPP routes).
+        - shared_subspace: Share the subspace between the RHSs of the CPP solves.
         - energyloss_frequencies: Energy-loss frequencies (a.u.) of the
           2x-CPP route.
         - final_state_gamma: Final-state broadening (FWHM) (a.u.) of the
@@ -142,6 +143,7 @@ class RixsDriver(LinearSolver):
         #self.max_subspace_dim = None
         self.max_subspace_dim = int(1e6)
         self.shared_subspace = False
+        self.reduced_decomp = False
 
         self.num_core_orbitals = 0
         self.num_virtual_orbitals = 0
@@ -188,6 +190,8 @@ class RixsDriver(LinearSolver):
                 ('int', 'maximum reduced-space dimension of the CPP solvers'),
             'shared_subspace':
                 ('bool', 'share the subspace between the RHSs of the CPP solves'),
+            'reduced_decomp':
+                ('bool', 'use reduced decomposition for the CPP solves'),
             'static_relaxation':
                 ('bool', 'relaxation of the emission moment, static z'),
             'dynamic_relaxation':
@@ -1220,7 +1224,7 @@ class RixsDriver(LinearSolver):
         else:
             cpp_drv = ComplexResponseSolver(self.comm, self.ostream)
 
-        for key in ['conv_thresh', 'restart', 'max_iter', 'max_subspace_dim', 'timing']:
+        for key in ['conv_thresh', 'restart', 'max_iter', 'max_subspace_dim', 'timing', 'reduced_decomp']:
             if hasattr(self, key):
                 setattr(cpp_drv, key, getattr(self, key))
 
