@@ -202,6 +202,12 @@ class CMolecule
     /// @param xyz The new coordinates.
     auto set_atom_coordinates(const int iatom, const std::vector<double>& xyz) -> void;
 
+    /// @brief Sets basis set label of specific atom, in upper case. The element
+    /// label of the atom is kept.
+    /// @param iatom The index of atom.
+    /// @param basis_label The basis set label.
+    auto set_atom_basis_label(const int iatom, const std::string& basis_label) -> void;
+
     /// @brief Gets indices of atoms with given atomic label.
     /// @param label The label of requested atom type.
     /// @return The vector of atom indices.

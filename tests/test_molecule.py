@@ -1,5 +1,6 @@
 from mpi4py import MPI
 from pathlib import Path
+from copy import deepcopy
 from textwrap import dedent
 import re
 import numpy as np
@@ -183,6 +184,27 @@ class TestMolecule:
                                                ('AUG-CC-PVDZ', 'H'), ('', 'O')]
         assert 'Bq_N' in mol.get_xyz_string()
         assert 'Bq_H' in mol.get_xyz_string()
+
+    def test_set_atom_basis_label(self):
+
+        mol = Molecule.read_molecule_string("""Bq_N  0.0  0.0  0.0  def2-svp
+                                               O     0.0  1.0  0.0""")
+
+        # the labels of a copy are set, the original keeps its labels; the
+        # element label of the ghost atom is kept
+        mol_copy = deepcopy(mol)
+        mol_copy.set_atom_basis_label(0, '')
+        mol_copy.set_atom_basis_label(1, 'def2-svpd')
+
+        assert mol_copy.get_atom_basis_labels() == [('', 'N'),
+                                                    ('DEF2-SVPD', 'O')]
+        assert mol.get_atom_basis_labels() == [('DEF2-SVP', 'N'), ('', 'O')]
+        assert mol_copy.get_identifiers() == [0, 8]
+        assert 'Bq_N' in mol_copy.get_xyz_string()
+
+        basis = MolecularBasis.read(mol_copy, 'def2-svp', ostream=None)
+        assert [abas.get_name() for abas in basis.basis_sets()
+               ] == ['DEF2-SVP', 'DEF2-SVPD']
 
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')
