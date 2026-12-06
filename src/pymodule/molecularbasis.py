@@ -30,6 +30,7 @@
 #  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from copy import deepcopy
 from os import environ
 from pathlib import Path
 
@@ -586,15 +587,9 @@ def _MolecularBasis_read_dict(molecule,
     # MolecularBasis.read takes the basis set labels of the atoms from the
     # molecule; a copy of the molecule is given the basis sets in basis_dict
     # as labels.
-    atom_basis_labels = []
-    for idx, (bas_label, bas_elem) in enumerate(
-            molecule.get_atom_basis_labels()):
-        bas_label = basis_dict.get(str(idx + 1), bas_label)
-        atom_basis_labels.append((bas_label, bas_elem))
-
-    labelled_molecule = type(molecule)(molecule.get_identifiers(),
-                                       molecule._get_coordinates('au'), 'au',
-                                       atom_basis_labels)
+    labelled_molecule = deepcopy(molecule)
+    for idxstr, bas_label in basis_dict.items():
+        labelled_molecule.set_atom_basis_label(int(idxstr) - 1, bas_label)
 
     return MolecularBasis.read(labelled_molecule,
                                basis_name,
