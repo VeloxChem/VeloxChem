@@ -45,6 +45,7 @@ from .lreigensolver import LinearResponseEigenSolver
 from .tdaeigensolver import TdaEigenSolver
 from .cppsolver import ComplexResponseSolver
 from .tdacppsolver import ComplexResponseTdaSolver
+from .localizationdriver import LocalizationDriver
 from .errorhandler import assert_msg_critical
 from .resultsio import clear_group_in_hdf5
 from .resultsio import write_rsp_results_to_hdf5
@@ -148,6 +149,7 @@ class RixsDriver(LinearSolver):
         self.num_core_orbitals = 0
         self.num_virtual_orbitals = 0
         self.num_valence_orbitals = 0
+        self.num_localized_orbitals = 0
 
         self._orb_and_state_dict = None
 
@@ -172,6 +174,8 @@ class RixsDriver(LinearSolver):
                 ('int', 'number of core-excited states'),
             'num_core_orbitals':
                 ('int', 'number of involved core-orbitals'),
+            'num_localized_orbitals':
+                ('int', 'number of orbitals to localize'),
             'restricted_subspace':
                 ('bool', 'restricted subspace approximation'),
             'num_valence_orbitals':
@@ -290,6 +294,17 @@ class RixsDriver(LinearSolver):
         if self.static_relaxation or self.dynamic_relaxation:
             assert_msg_critical(self.cpp and self.energyloss_frequencies is not None, 
                                 'Relaxation is only implemented for the double-CPP approach.')
+
+        if self.num_localized_orbitals > 0:
+            loc_drv = LocalizationDriver(self.comm, self.ostream)
+            loc_drv.max_iter = 100
+            mo_list = list(range(self.num_localized_orbitals))
+            C_loc = loc_drv.compute(molecule, basis, scf_results.get('C_alpha'), mo_list)
+            if self.rank == mpi_master():
+                assert_msg_critical(C_loc is not None,
+                                    'RixsDriver.compute: orbital localization failed')
+                scf_results = dict(scf_results)
+                scf_results['C_alpha'] = C_loc
 
         self.start_time = tm.time()
 
@@ -1778,6 +1793,10 @@ class RixsDriver(LinearSolver):
         gamma_ev = self.gamma * hartree_in_ev()
         cur_str = 'Lifetime broadening (gamma) [eV] : {:.2f}'.format(gamma_ev)
         self.ostream.print_header(cur_str.ljust(str_width))
+        
+        if self.num_localized_orbitals > 0:
+            cur_str = 'Localized core orbitals          : {:d}'.format(self.num_localized_orbitals)
+            self.ostream.print_header(cur_str.ljust(str_width))
 
         if self.cpp:
             cur_str = 'Incoming photon components       : {:s}'.format(
