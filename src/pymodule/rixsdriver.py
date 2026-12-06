@@ -141,6 +141,7 @@ class RixsDriver(LinearSolver):
         self.emission_frequencies = None
         #self.max_subspace_dim = None
         self.max_subspace_dim = int(1e6)
+        self.shared_subspace = False
 
         self.num_core_orbitals = 0
         self.num_virtual_orbitals = 0
@@ -185,6 +186,8 @@ class RixsDriver(LinearSolver):
                 ('float', 'final-state broadening term (FWHM)'),
             'max_subspace_dim':
                 ('int', 'maximum reduced-space dimension of the CPP solvers'),
+            'shared_subspace':
+                ('bool', 'share the subspace between the RHSs of the CPP solves'),
             'static_relaxation':
                 ('bool', 'relaxation of the emission moment, static z'),
             'dynamic_relaxation':
@@ -830,27 +833,39 @@ class RixsDriver(LinearSolver):
                     eta[(a, b)] = grad
 
             B = {}
-            for a in self.components:
-                vec_grad = {(b, w): eta[(a, b)]
-                            for b in self.components 
-                            for w in rsp_drv.frequencies
-                            }
+            if self.shared_subspace:
+                # slower but cleaner alternative to the above
+                vec_grad = {(f'{a}{b}', w): eta[(a, b)] 
+                            for (a, b) in pairs for w in rsp_drv.frequencies}
 
-                B[a] = rsp_drv.compute(
+                B_all = rsp_drv.compute(
                     molecule, basis, scf_results, v_grad=vec_grad
                 )
                 solver_convergence.append(rsp_drv.is_converged)
+
+                # regroup per component, to be compatible with the separate solves
+                for a in self.components:
+                    B[a] = {key: {(b, w): B_all[key][(f'{a}{b}', w)]
+                                  for b in self.components
+                                  for w in rsp_drv.frequencies}
+                            for key in B_all}
+                    
                 if not rsp_drv.is_converged:
                     return {}
-                
-            # slower but cleaner alternative to the above
-            #vec_grad = {(f'{a}{b}', w): eta[(a, b)] 
-            #            for (a, b) in pairs for w in rsp_drv.frequencies}
+            else:
+                for a in self.components:
+                    vec_grad = {(b, w): eta[(a, b)]
+                                for b in self.components 
+                                for w in rsp_drv.frequencies
+                                }
 
-            #B = rsp_drv.compute(
-            #    molecule, basis, scf_results, v_grad=vec_grad
-            #)
-            #solver_convergence.append(rsp_drv.is_converged)
+                    B[a] = rsp_drv.compute(
+                        molecule, basis, scf_results, v_grad=vec_grad
+                    )
+                    solver_convergence.append(rsp_drv.is_converged)
+                    if not rsp_drv.is_converged:
+                        return {}
+                
             
 
             e3 = None
