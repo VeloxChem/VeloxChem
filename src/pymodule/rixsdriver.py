@@ -139,6 +139,8 @@ class RixsDriver(LinearSolver):
         self.energyloss_frequencies = None
         # TODO: enable emission freqs. in a good way
         self.emission_frequencies = None
+        #self.max_subspace_dim = None
+        self.max_subspace_dim = int(1e6)
 
         self.num_core_orbitals = 0
         self.num_virtual_orbitals = 0
@@ -181,6 +183,8 @@ class RixsDriver(LinearSolver):
                 ('seq_range', 'energy-loss frequencies for the double-CPP route'),
             'final_state_gamma':
                 ('float', 'final-state broadening term (FWHM)'),
+            'max_subspace_dim':
+                ('int', 'maximum reduced-space dimension of the CPP solvers'),
             'static_relaxation':
                 ('bool', 'relaxation of the emission moment, static z'),
             'dynamic_relaxation':
@@ -836,6 +840,8 @@ class RixsDriver(LinearSolver):
                     molecule, basis, scf_results, v_grad=vec_grad
                 )
                 solver_convergence.append(rsp_drv.is_converged)
+                if not rsp_drv.is_converged:
+                    return {}
                 
             # slower but cleaner alternative to the above
             #vec_grad = {(f'{a}{b}', w): eta[(a, b)] 
@@ -1181,7 +1187,7 @@ class RixsDriver(LinearSolver):
         else:
             cpp_drv = ComplexResponseSolver(self.comm, self.ostream)
 
-        for key in ['conv_thresh', 'restart']:
+        for key in ['conv_thresh', 'restart', 'max_iter', 'max_subspace_dim', 'timing']:
             if hasattr(self, key):
                 setattr(cpp_drv, key, getattr(self, key))
 

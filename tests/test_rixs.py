@@ -264,4 +264,4 @@ class TestRIXS:
                                 1.46603566e-05, 3.92198735e-05])
 
         self.run_rixs('hf', 'def2-svp', ref_xsection, 1, 20, ncorestates=4, tda=False, 
-                      no_fine_structure_constant=True, final_state_fwhm_ev=0.3, photon_energy=20.264221647434987)
+                      no_fine_structure_constant=True, final_state_fwhm_ev=0.3, photon_energy=20.264221647434987, ri=False)
