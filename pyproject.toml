@@ -2,7 +2,7 @@
 requires = [
   "mpi4py>=3.0",
   "numpy>=1.23",
-  "pybind11[global]>=3.0",
+  "pybind11[global]>=2.13",
   "setuptools>=46.4.0",
   "wheel",
   "scikit-build>=0.13",
