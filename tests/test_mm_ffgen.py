@@ -46,6 +46,20 @@ class TestMMForceFieldGenerator:
                            match='explicit water_model is required'):
             ff_gen.create_topology(water)
 
+    @skip_multi_rank_raises
+    def test_ffgen_rejects_legacy_data_without_force_field_data(self):
+
+        ff_gen = MMForceFieldGenerator()
+        ff_gen.ostream.mute()
+
+        with pytest.raises(VeloxChemError,
+                           match=('force_field_data not set. Please set '
+                                  'use_xml to True or provide '
+                                  'force_field_data')):
+            ff_gen.create_topology(self._ffgen_test_molecule(),
+                                   resp=False,
+                                   use_xml=False)
+
     def test_ffgen_water(self):
 
         pytest.importorskip('rdkit')
