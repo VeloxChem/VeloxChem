@@ -810,6 +810,7 @@ class ComplexResponseTdaSolver(LinearSolver):
                         'b_operator': self.b_operator,
                         'b_components': self.b_components,
                         'frequencies': list(self.frequencies),
+                        'damping': self.damping,
                         'response_functions': rsp_funcs,
                         'solutions': solutions,
                     }

@@ -809,6 +809,7 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                         'b_operator': self.b_operator,
                         'b_components': self.b_components,
                         'frequencies': np.array(self.frequencies),
+                        'damping': self.damping,
                         'response_functions': rsp_funcs,
                         'solutions': solutions,
                         'molecular_mass_amu': float(sum(molecule.get_masses())),
