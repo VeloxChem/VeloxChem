@@ -286,28 +286,4 @@ distributeSubMatrixToDenseMatrix(CDenseMatrix&           matrix,
     }
 }
 
-auto
-distributeSubmatrixTo4DTensor(CDense4DTensor& fullTensor, const CDenseMatrix& subMatrix, const std::vector<int>& aoIndices) -> void
-{
-    const auto aocount = static_cast<int>(aoIndices.size());
-
-    auto w_full = fullTensor.values();
-
-    auto w_small = subMatrix.values();
-
-    auto nAct3 = subMatrix.getNumberOfColumns();
-
-    for (int i = 0; i < aocount; i++)
-    {
-        auto irow = nAct3 * i;
-
-        auto irow_full = nAct3 * aoIndices[i];
-
-        for (int jkl = 0; jkl < nAct3; jkl++)
-        {
-            w_full[irow_full + jkl] += w_small[irow + jkl];
-        }
-    }
-}
-
 }  // namespace dftsubmat

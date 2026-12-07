@@ -51,7 +51,6 @@
 #include "XCIntegratorForGGA.hpp"
 #include "XCIntegratorForLDA.hpp"
 #include "XCIntegratorForMGGA.hpp"
-#include "XCIntegratorForPDFT.hpp"
 
 CXCIntegrator::CXCIntegrator()
 
@@ -315,54 +314,6 @@ CXCIntegrator::integrateKxcLxcFock(const std::vector<double*>& aoFockPointers,
         std::string erropenshell("XCIntegrator.integrateKxcLxcFock: Not implemented for open-shell");
 
         errors::assertMsgCritical(false, erropenshell);
-    }
-}
-
-auto
-CXCIntegrator::integrateVxcPDFT(CAOKohnShamMatrix&                  aoFockMatrix,
-                                CDense4DTensor&                     tensorWxc,
-                                const CMolecule&                    molecule,
-                                const CMolecularBasis&              basis,
-                                const double*                       densityMatrixPointer,
-                                const CDenseMatrix&                 twoBodyDensityMatrix,
-                                const CDenseMatrix&                 activeMOs,
-                                const CMolecularGrid&               molecularGrid,
-                                const CXCPairDensityFunctional&     fvxc,
-                                const double                        rs_omega) const -> void
-{
-    auto xcfuntype = fvxc.getFunctionalType();
-
-    if (xcfuntype == "PLDA")
-    {
-        xcintpdft::integrateVxcPDFTForLDA(aoFockMatrix,
-                                          tensorWxc,
-                                          molecule,
-                                          basis,
-                                          densityMatrixPointer,
-                                          twoBodyDensityMatrix,
-                                          activeMOs,
-                                          molecularGrid,
-                                          _screeningThresholdForGTOValues,
-                                          fvxc, rs_omega);
-    }
-    else if (xcfuntype == "PGGA")
-    {
-        xcintpdft::integrateVxcPDFTForGGA(aoFockMatrix,
-                                          tensorWxc,
-                                          molecule,
-                                          basis,
-                                          densityMatrixPointer,
-                                          twoBodyDensityMatrix,
-                                          activeMOs,
-                                          molecularGrid,
-                                          _screeningThresholdForGTOValues,
-                                          fvxc, rs_omega);
-    }
-    else
-    {
-        std::string errxcfuntype("XCIntegrator.integrateVxcPDFT: Only implemented for PLDA/PGGA");
-
-        errors::assertMsgCritical(false, errxcfuntype);
     }
 }
 

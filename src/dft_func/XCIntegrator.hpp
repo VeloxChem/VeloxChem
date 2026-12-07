@@ -40,7 +40,6 @@
 
 #include "AODensityMatrix.hpp"
 #include "AOKohnShamMatrix.hpp"
-#include "Dense4DTensor.hpp"
 #include "DenseMatrix.hpp"
 #include "GridBox.hpp"
 #include "GtoBlock.hpp"
@@ -49,7 +48,6 @@
 #include "Molecule.hpp"
 #include "MultiTimer.hpp"
 #include "XCFunctional.hpp"
-#include "XCPairDensityFunctional.hpp"
 
 /**
  Class CXCIntegrator implements XC integrator.
@@ -255,32 +253,6 @@ class CXCIntegrator
                              const CMolecularGrid&   molecularGrid,
                              const CXCFunctional&    fvxc,
                              const std::string&      cubeMode) const -> void;
-
-    /**
-     Integrates first-order pair-density functional contribution to AO
-     Fock matrix and MO "Q-matrix".
-
-     @param aoFockMatrix the AO Fock matrix.
-     @param tensorWxc the MO Two-body energy gradient term.
-     @param molecule the molecule.
-     @param basis the molecular basis.
-     @param densityMatrixPointer the pointer to AO density matrix.
-     @param twoBodyDensityMatrix the MO two-body active density matrix.
-     @param activeMOs the active molecular orbitals.
-     @param molecularGrid the molecular grid.
-     @param fvxc exchange-correlation functional.
-     @param rs_omega range-separation parameter.
-     */
-    auto integrateVxcPDFT(CAOKohnShamMatrix&                  aoFockMatrix,
-                          CDense4DTensor&                     tensorWxc,
-                          const CMolecule&                    molecule,
-                          const CMolecularBasis&              basis,
-                          const double*                       densityMatrixPointer,
-                          const CDenseMatrix&                 twoBodyDensityMatrix,
-                          const CDenseMatrix&                 activeMOs,
-                          const CMolecularGrid&               molecularGrid,
-                          const CXCPairDensityFunctional&     fvxc,
-                          const double                        rs_omega) const -> void;
 
     /// @brief Gets the numbers of basis functions the largest boxes of this rank's
     /// share of the grid keep in the exchange-correlation part of response Fock
