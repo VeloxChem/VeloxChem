@@ -9,6 +9,7 @@ see below.
 
 - MIT-licensed files:
   - src/pymodule/gbimplicitsolvent.py
+  - src/pymodule/valetanalyzerhelper.py
   - database/gaff-2.11.xml
   - database/environment_parameters/protein.ff19SB.xml
 
