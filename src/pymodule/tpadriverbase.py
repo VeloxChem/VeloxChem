@@ -41,6 +41,7 @@ from .veloxchemlib import (mpi_master, bohr_in_angstrom, hartree_in_ev,
                            fine_structure_constant,
                            speed_of_light_in_vacuum_in_SI)
 from .profiler import Profiler
+from .outputstream import format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -1003,9 +1004,10 @@ class TpaDriverBase(NonlinearSolver):
             w = 0.0
             gamma_value = gamma[(w, -w, w)]
             cross_section_str = ''
-            line = '{:>12.5f} eV{:>20.8f}{:>20.8f}{:>24s}'.format(
-                w * hartree_in_ev(), gamma_value.real, gamma_value.imag,
-                cross_section_str)
+            line = '{:>12.5f} eV'.format(w * hartree_in_ev())
+            line += format_float(gamma_value.real, 20, 8)
+            line += format_float(gamma_value.imag, 20, 8)
+            line += '{:>24s}'.format(cross_section_str)
             self.ostream.print_header(line.ljust(width))
 
         # nonzero frequency sanity check
@@ -1018,10 +1020,10 @@ class TpaDriverBase(NonlinearSolver):
         # nonzero frequency: only print gamma and spectrum
         for w, cross_sec in zip(nonzero_freqs, cross_sections):
             gamma_value = gamma[(w, -w, w)]
-            cross_section_str = '{:.8f} GM'.format(cross_sec)
-            line = '{:>12.5f} eV{:>20.8f}{:>20.8f}{:>24s}'.format(
-                w * hartree_in_ev(), gamma_value.real, gamma_value.imag,
-                cross_section_str)
+            line = '{:>12.5f} eV'.format(w * hartree_in_ev())
+            line += format_float(gamma_value.real, 20, 8)
+            line += format_float(gamma_value.imag, 20, 8)
+            line += format_float(cross_sec, 21, 8) + ' GM'
             self.ostream.print_header(line.ljust(width))
 
         self.ostream.print_blank()

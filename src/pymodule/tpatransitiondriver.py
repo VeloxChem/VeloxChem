@@ -45,7 +45,7 @@ from .veloxchemlib import (mpi_master, bohr_in_angstrom, hartree_in_ev,
                            fine_structure_constant,
                            speed_of_light_in_vacuum_in_SI)
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -1113,12 +1113,11 @@ class TpaTransitionDriver(NonlinearSolver):
         self.ostream.print_header('-' * width)
 
         for state_ind in range(states_to_print):
-            line = '{:>7d} {:>13.6f} eV {:>18.6f} {:>22.6f} {:>18.4f}'.format(
-                state_ind + 1,
-                freqs[state_ind] * hartree_in_ev(),
-                linear_strengths[state_ind],
-                circular_strengths[state_ind],
-                oscillator_strengths[state_ind])
+            line = '{:>7d} {:>13.6f} eV'.format(
+                state_ind + 1, freqs[state_ind] * hartree_in_ev())
+            line += format_float(linear_strengths[state_ind], 23, 6)
+            line += format_float(circular_strengths[state_ind], 23, 6)
+            line += ' {:>18.4f}'.format(oscillator_strengths[state_ind])
             self.ostream.print_header(line.ljust(width))
 
         if states_to_print < num_states:
@@ -1156,12 +1155,8 @@ class TpaTransitionDriver(NonlinearSolver):
         for w_ind, w in enumerate(freqs):
             exec_str = '{:7d}   '.format(w_ind + 1)
             exec_str += '{:11.6f} eV'.format(w * hartree_in_ev())
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][0, 0].real)
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][1, 1].real)
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][2, 2].real)
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][0, 1].real)
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][0, 2].real)
-            exec_str += '{:11.4f}'.format(M_tensors[w_ind][1, 2].real)
+            for i, j in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]:
+                exec_str += format_float(M_tensors[w_ind][i, j].real, 11, 4)
             self.ostream.print_header(exec_str.ljust(width))
         self.ostream.print_blank()
         self.ostream.print_blank()

@@ -42,7 +42,7 @@ from .oneeints import compute_linear_momentum_integrals
 from .oneeints import compute_angular_momentum_integrals
 from .veloxchemlib import mpi_master, hartree_in_wavenumber
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -897,6 +897,7 @@ class QuadraticResponseDriver(NonlinearSolver):
             The width for the output
         """
 
-        w_str = '{:<9s} {:20.8f} {:20.8f}j'.format(label, value.real,
-                                                   value.imag)
+        w_str = '{:<9s}'.format(label)
+        w_str += format_float(value.real, 21, 8)
+        w_str += format_float(value.imag, 21, 8) + 'j'
         self.ostream.print_header(w_str.ljust(width))

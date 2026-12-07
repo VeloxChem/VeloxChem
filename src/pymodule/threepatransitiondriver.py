@@ -45,7 +45,7 @@ from .veloxchemlib import (mpi_master, bohr_in_angstrom, hartree_in_ev,
                            hartree_in_inverse_nm, hartree_in_wavenumber,
                            fine_structure_constant, speed_of_light_in_vacuum_in_SI)
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -1997,12 +1997,11 @@ class ThreePATransitionDriver(NonlinearSolver):
         self.ostream.print_header('-' * width)
 
         for state_ind in range(states_to_print):
-            line = '{:>7d} {:>13.6f} eV {:>18.6f} {:>22.6f} {:>18.4f}'.format(
-                state_ind + 1,
-                freqs[state_ind] * hartree_in_ev(),
-                linear_strengths[state_ind],
-                circular_strengths[state_ind],
-                oscillator_strengths[state_ind])
+            line = '{:>7d} {:>13.6f} eV'.format(
+                state_ind + 1, freqs[state_ind] * hartree_in_ev())
+            line += format_float(linear_strengths[state_ind], 23, 6)
+            line += format_float(circular_strengths[state_ind], 23, 6)
+            line += ' {:>18.4f}'.format(oscillator_strengths[state_ind])
             self.ostream.print_header(line.ljust(width))
 
         if states_to_print < num_states:
@@ -2048,7 +2047,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 exec_str += '{:11.6f} eV'.format(w * hartree_in_ev())
                 for label in group:
                     i, j, k = ('xyz'.index(comp) for comp in label)
-                    exec_str += ' {:11.4f}'.format(T_tensors[w_ind][i, j, k])
+                    exec_str += format_float(T_tensors[w_ind][i, j, k], 12, 4)
                 self.ostream.print_header(exec_str.ljust(width))
             self.ostream.print_blank()
 

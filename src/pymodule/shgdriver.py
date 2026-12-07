@@ -41,7 +41,7 @@ from .riresponse import lend_ri
 from .rijkresponse import initialize_ri_jk
 from .veloxchemlib import mpi_master, hartree_in_wavenumber
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -975,6 +975,7 @@ class ShgDriver(NonlinearSolver):
             The width for the output
         """
 
-        w_str = '{:<12s}{:12.4f}{:19.8f}{:19.8f}j'.format(
-            label, freq, value.real, value.imag)
+        w_str = '{:<12s}{:12.4f}'.format(label, freq)
+        w_str += format_float(value.real, 19, 8)
+        w_str += format_float(value.imag, 19, 8) + 'j'
         self.ostream.print_header(w_str.ljust(width))
