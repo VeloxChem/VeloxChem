@@ -2053,11 +2053,11 @@ class ScfDriver:
         # in the first step of the two-level DIIS, ao_basis here is the
         # valence basis, whose label "<name>(Valence)" has no basis set
         # category. A molecule at or above the limit falls back without
-        # reading the auxiliary basis or predicting the memory. The warning is
-        # printed once, outside the first step.
+        # reading the auxiliary basis or predicting the memory. The info line
+        # is printed once, outside the first step.
         if use_ri_jk:
             if not self._first_step:
-                self._print_ri_jk_atom_limit_warning(molecule, ao_basis)
+                self._print_ri_jk_atom_limit_info(molecule, ao_basis)
             self._ri_fallback = self._ri_jk_atom_fallback
             if self._ri_fallback:
                 self._ri_drv = None
@@ -3679,8 +3679,8 @@ class ScfDriver:
             one on the most atoms).
 
         :return:
-            The number of atoms, and a description of the basis set it applies
-            to, or None where it applies to any basis set.
+            The number of atoms, and the label of the main basis set, or None
+            where the number applies to any basis set.
         """
 
         # A basis set not in molecularbasis._known_basis_set_categories (for
@@ -3692,13 +3692,9 @@ class ScfDriver:
         if category is not None:
             zeta, diffuse = category
             if zeta <= 2 and not diffuse:
-                return (_RI_JK_FALLBACK_ATOMS_DOUBLE_ZETA,
-                        f'{label}, a basis set of at most double-zeta ' +
-                        'valence without diffuse functions')
+                return (_RI_JK_FALLBACK_ATOMS_DOUBLE_ZETA, label)
             if zeta == 3 and not diffuse:
-                return (_RI_JK_FALLBACK_ATOMS_TRIPLE_ZETA,
-                        f'{label}, a triple-zeta basis set without diffuse ' +
-                        'functions')
+                return (_RI_JK_FALLBACK_ATOMS_TRIPLE_ZETA, label)
 
         return _RI_JK_FALLBACK_ATOMS, None
 
@@ -3706,8 +3702,8 @@ class ScfDriver:
         """
         Checks whether RI-JK falls back to the four-center integrals for the
         number of atoms of the molecule, an empirical default set for speed
-        (see _RI_JK_FALLBACK_ATOMS). force_ri keeps RI-JK. The warning is
-        printed by _print_ri_jk_atom_limit_warning.
+        (see _RI_JK_FALLBACK_ATOMS). force_ri keeps RI-JK. The info line is
+        printed by _print_ri_jk_atom_limit_info.
 
         :param molecule:
             The molecule, whose atoms (ghost atoms included) are counted.
@@ -3722,10 +3718,10 @@ class ScfDriver:
 
         return molecule.number_of_atoms() >= limit and not self.force_ri
 
-    def _print_ri_jk_atom_limit_warning(self, molecule, ao_basis):
+    def _print_ri_jk_atom_limit_info(self, molecule, ao_basis):
         """
-        Prints a warning where the atoms of the molecule reach the RI-JK limit
-        (_ri_jk_exceeds_atom_limit), saying whether RI-JK falls back or
+        Prints an info line where the atoms of the molecule reach the RI-JK
+        limit (_ri_jk_exceeds_atom_limit), saying whether RI-JK falls back or
         force_ri keeps it.
 
         :param molecule:
@@ -3742,18 +3738,14 @@ class ScfDriver:
 
         where = ('' if basis_text is None else f' in {basis_text}')
 
-        limit_text = (f'The molecule has {natoms} atoms, and by default RI-JK ' +
-                      f'is not used from {limit} atoms on{where}')
+        limit_text = f'RI-JK not used from {limit} atoms on{where}'
 
         if self.force_ri:
-            self.ostream.print_warning(
-                f'{limit_text}; force_ri is set, so RI-JK is used.')
+            self.ostream.print_info('Using RI-JK since force_ri is set.')
         else:
-            self.ostream.print_warning(
-                f'{limit_text}, so the Fock matrices are formed from the ' +
-                'four-center integrals. To use RI-JK all the same, set the ' +
-                'attribute force_ri = True of the SCF driver, or add the line ' +
-                'force_ri: yes under @method settings of the input file.')
+            self.ostream.print_info(
+                f'{limit_text}; four-center integrals used (set force_ri ' +
+                'to override).')
         self.ostream.print_blank()
         self.ostream.flush()
 
