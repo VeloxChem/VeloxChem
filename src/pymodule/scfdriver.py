@@ -1385,6 +1385,24 @@ class ScfDriver:
                         f'electrons on atom {a + 1} ({atom_name})')
             self.ostream.print_blank()
 
+        # When any atom has an ECP, the SAD guess uses AO-START-GUESS-FOR-ECP,
+        # and a heavy atom (Z >= 37) without an ECP lacks its core electrons
+        # in the initial density.
+        ecp_core_electrons = ao_basis.get_number_of_ecp_core_electrons()
+        if any(n_core > 0 for n_core in ecp_core_electrons):
+            labels = molecule.get_labels()
+            atoms_without_ecp = [
+                f'{a + 1} ({labels[a]})' for a, (elem_id, n_core) in enumerate(
+                    zip(molecule.get_identifiers(), ecp_core_electrons))
+                if elem_id >= 37 and n_core == 0
+            ]
+            if atoms_without_ecp:
+                warn_msg = ('Mixed ECP and non-ECP heavy atoms (Z >= 37) '
+                            'detected; initial guess is poor for atoms '
+                            'without ECP: ' + ', '.join(atoms_without_ecp))
+                self.ostream.print_warning(warn_msg)
+                self.ostream.print_blank()
+
         return sad_drv.compute(molecule, min_basis, ao_basis, self.scf_type)
 
     def gen_initial_density_proj(self, molecule, ao_basis, valence_basis,
