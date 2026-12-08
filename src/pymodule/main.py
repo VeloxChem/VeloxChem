@@ -82,6 +82,7 @@ from .xtbhessiandriver import XtbHessianDriver
 from .xpsdriver import XPSDriver
 from .cli import cli
 from .errorhandler import assert_msg_critical, VeloxChemError
+from .inputparser import parse_bool
 
 
 def select_scf_driver(task, scf_type):
@@ -458,26 +459,38 @@ def _main_body():
             # from a checkpoint. Here we check if this is the case, and if so,
             # SCF for the input geometry will be skipped and will be taken care
             # of by the optimization driver.
+            # This needs restart in both @optimize (default yes) and @scf
+            # (default yes). OptimizationDriver.compute checks only its own
+            # restart; when the SCF below runs, it writes the input geometry
+            # to the checkpoint file, which the optimization driver then
+            # reads.
             use_checkpoint_geometry = False
 
             if task_type == 'optimize':
                 opt_dict = (dict(task.input_dict['optimize'])
                             if 'optimize' in task.input_dict else {})
+                opt_restart = parse_bool(opt_dict.get('restart', True))
+                opt_irc = parse_bool(opt_dict.get('irc', False))
+                scf_restart = parse_bool(scf_dict.get('restart', True))
                 # not an excited state geometry optimization
                 if 'response' not in task.input_dict:
-                    # restart is default or True for optimization driver
-                    if ('restart' not in opt_dict) or opt_dict['restart']:
+                    if opt_restart and scf_restart:
                         # not an irc
-                        if not ('irc' in opt_dict and opt_dict['irc']):
+                        if not opt_irc:
                             # check validity of checkpoint
                             ecp_core_electrons = (
                                 task.ao_basis.get_number_of_ecp_core_electrons(
                                 ))
+                            atom_basis_names = [
+                                task.ao_basis.basis_sets()[i].get_name()
+                                for i in task.ao_basis.basis_sets_indices()
+                            ]
                             use_checkpoint_geometry = scf_drv.validate_checkpoint(
                                 task.molecule.get_element_ids(),
                                 task.ao_basis.get_label(),
                                 scf_drv.scf_type,
-                                ecp_core_electrons=ecp_core_electrons)
+                                ecp_core_electrons=ecp_core_electrons,
+                                atom_basis_names=atom_basis_names)
 
             if not use_checkpoint_geometry:
                 scf_results = scf_drv.compute(task.molecule, task.ao_basis,
