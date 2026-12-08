@@ -56,6 +56,28 @@ closed and the interpolant is exactly invariant under it.
 A permutation is an index array perm: atom a of the relabelled geometry is
 atom perm[a] of the original one, i.e. the relabelled coordinates are
 x[perm].
+
+Mirror images (InterpolationDriver, mirror_symmetry). The energy is also
+invariant under the inversion of all coordinates, x -> -x. A datapoint at X
+with E, g and H therefore also gives the data at its mirror image -X: E, -g
+and H. A mirror image helps only if the dynamics can reach it. The inversion
+reverses the handedness of every tetrahedral centre, which no motion without
+breaking a bond restores; a methyl group, for example, comes out with its
+hydrogens in the opposite order, which no methyl rotation gives. The mirror
+operation is therefore the inversion combined with a relabelling M
+(mirror_relabelling) that swaps two identical terminal neighbours of every
+such centre (two H of every CH3 and CH2 group), M* x = -x[M]: a feasible
+permutation-inversion of the molecular symmetry group (Longuet-Higgins). A
+molecule with a stereocentre has no such relabelling; its mirror image is the
+other enantiomer, and mirror_symmetry is refused. The sum then runs over the
+feasible permutations P and their products with M*:
+
+    E(x) = sum_O sum_i w_i(O x) T_i(O x) / sum_O sum_i w_i(O x),
+    O in {P} and {P M*}.
+
+The products with M* are PermutationInversion objects. M* reverses the
+methyl rotations and commutes with the ring flips, so the set stays closed
+(feasible_operations asserts it).
 """
 
 import itertools
@@ -67,7 +89,74 @@ from .imrowdescription import RowDescription
 
 PERMUTATION_KINDS = ('none', 'methyl', 'ring', 'all')
 # the interpolation costs one evaluation of every datapoint per permutation
+# (per operation with mirror_symmetry)
 MAX_PERMUTATIONS = 1024
+# atoms with three neighbours whose pyramid does not invert during the
+# dynamics (phosphines, sulfoxides, sulfonium ions, ...); three-coordinate N,
+# C, O and B are taken as planar or as inverting fast
+PYRAMIDAL_ELEMENTS = ('P', 'As', 'Sb', 'S', 'Se', 'Te')
+
+
+class PermutationInversion:
+    """
+    A permutation of identical atoms combined with the inversion of all
+    coordinates through the origin: the relabelled geometry is -x[perm]. The
+    energy is invariant under it; the gradient g at x becomes -g[perm] at
+    -x[perm], the Hessian H becomes H[perm, perm].
+
+    :param perm:
+        The index array of the permutation (atom a of the relabelled
+        geometry is atom perm[a] of x, as for a permutation).
+    """
+
+    __slots__ = ('perm',)
+
+    def __init__(self, perm):
+
+        self.perm = np.asarray(perm, dtype=np.int64)
+
+    def __repr__(self):
+
+        return f'PermutationInversion({self.perm.tolist()})'
+
+
+def permutation_of(operation):
+    """
+    The index array of an operation: a permutation, or the permutation of a
+    PermutationInversion.
+    """
+
+    if isinstance(operation, PermutationInversion):
+        return operation.perm
+    return np.asarray(operation)
+
+
+def relabelled(array, operation):
+    """
+    A per-atom array (natoms, 3) of x at the relabelled geometry of an
+    operation: x[perm] for a permutation, -x[perm] for a
+    PermutationInversion, the array itself for None (the identity). Applies
+    to the coordinates and to the gradient of an invariant function.
+    """
+
+    if operation is None:
+        return array
+    out = np.asarray(array)[permutation_of(operation)]
+    return -out if isinstance(operation, PermutationInversion) else out
+
+
+def unrelabelled(array, operation):
+    """
+    The derivative with respect to x of f(O x), from the per-atom array
+    (natoms, 3) of (grad f)(O x) at the relabelled geometry: out[perm] =
+    array, negated for a PermutationInversion; the array itself for None.
+    """
+
+    if operation is None:
+        return array
+    out = np.empty_like(array)
+    out[permutation_of(operation)] = array
+    return -out if isinstance(operation, PermutationInversion) else out
 
 
 def _neighbours(bonds, n_atoms):
@@ -217,3 +306,107 @@ def feasible_permutations(bonds, labels, kind):
             perm = perm[op]
         perms.append(perm)
     return perms if perms else [np.arange(len(labels))]
+
+
+def mirror_relabelling(bonds, labels):
+    """
+    The relabelling M that, combined with the inversion, keeps the handedness
+    of every centre whose handedness the dynamics cannot change: two
+    identical terminal neighbours of every such centre swap (two H of a CH3
+    or CH2 group, two F of a CF2 group, ...). Which two does not matter: the
+    choices differ by a rotation of the group.
+
+    Centres with a fixed handedness are the atoms with four neighbours (taken
+    as tetrahedral) and the atoms of PYRAMIDAL_ELEMENTS with three
+    neighbours. Other atoms with three neighbours (sp2 centres, amines) and
+    atoms with two are planar, invert fast or have no handedness; they need
+    no swap.
+
+    :param bonds:
+        The bonds (0-based atom pairs) of the z-matrix.
+    :param labels:
+        The element labels.
+
+    :return:
+        (perm, unresolved): the index array of M, and the centres (0-based)
+        that no swap of identical terminal neighbours restores: stereocentres
+        (four different substituents), centres whose identical substituents
+        are not single atoms, and atoms with more than four neighbours. With
+        unresolved centres the inversion does not give a mirror image that
+        the dynamics can reach.
+    """
+
+    n = len(labels)
+    nb = _neighbours(bonds, n)
+    perm = np.arange(n)
+    unresolved = []
+    for a in range(n):
+        if len(nb[a]) > 4:
+            unresolved.append(a)
+            continue
+        if not (len(nb[a]) == 4 or (len(nb[a]) == 3 and labels[a] in PYRAMIDAL_ELEMENTS)):
+            continue
+        terminal = sorted(b for b in nb[a] if len(nb[b]) == 1)
+        pair = None
+        for element in sorted(set(labels[t] for t in terminal)):
+            same = [t for t in terminal if labels[t] == element]
+            if len(same) >= 2:
+                pair = same[:2]
+                break
+        if pair is None:
+            unresolved.append(a)
+        else:
+            perm[pair[0]], perm[pair[1]] = pair[1], pair[0]
+    return perm, unresolved
+
+
+def feasible_operations(bonds, labels, kind, mirror=False):
+    """
+    The operations of the symmetric Shepard sum, the identity first: the
+    feasible permutations of kind (feasible_permutations) and, with mirror,
+    each of them combined with the mirror operation M* (inversion with the
+    relabelling of mirror_relabelling) as a PermutationInversion. Without
+    mirror this is feasible_permutations.
+
+    :param bonds:
+        The bonds (0-based atom pairs) of the z-matrix.
+    :param labels:
+        The element labels.
+    :param kind:
+        One of PERMUTATION_KINDS.
+    :param mirror:
+        Add the mirror images.
+
+    :return:
+        The list of operations: index arrays, then PermutationInversion
+        objects.
+    """
+
+    perms = feasible_permutations(bonds, labels, kind)
+    if not mirror:
+        return perms
+
+    m, unresolved = mirror_relabelling(bonds, labels)
+    assert_msg_critical(
+        not unresolved,
+        'feasible_operations: mirror_symmetry needs a relabelling that restores the '
+        'handedness of every centre after the inversion, but no swap of two identical '
+        f'terminal neighbours restores the atoms {[a + 1 for a in unresolved]} (1-based): '
+        'a stereocentre (the mirror image is the other enantiomer), identical substituents '
+        'that are not single atoms, or more than four neighbours. Set mirror_symmetry = False.')
+    assert_msg_critical(
+        2 * len(perms) <= MAX_PERMUTATIONS,
+        f'feasible_operations: {2 * len(perms)} operations with mirror_symmetry exceed '
+        f'{MAX_PERMUTATIONS}; every datapoint is evaluated once per operation. '
+        "Use 'methyl' or 'ring' instead of 'all'.")
+
+    # closed under composition if M maps the permutation set onto itself
+    # (M is its own inverse; relabelling by M, P and M again gives x[M[P][M]])
+    keys = {tuple(int(a) for a in p) for p in perms}
+    assert_msg_critical(
+        all(tuple(int(a) for a in m[p][m]) in keys for p in perms),
+        'feasible_operations: the mirror relabelling does not map the feasible '
+        'permutations onto themselves; the operations would not form a group. '
+        'Set mirror_symmetry = False.')
+
+    return perms + [PermutationInversion(p[m]) for p in perms]

@@ -45,6 +45,13 @@ InterpolationDriver):
         datapoint at every relabelled geometry. In the confidence-radius
         fit the copies share the radius R_j of their datapoint, so
         dL/dR_j = sum_P dL/dR_(j,P), also in its cached closed form.
+    (11) mirror symmetry (mirror_symmetry): the sum of equation (10) also
+        runs over the products of the permutations with the mirror
+        operation M* x = -x[M], the inversion with the relabelling M that
+        swaps two identical terminal neighbours of every tetrahedral centre.
+        A datapoint (X, E, G, H) stands for its mirror image (-X[M], E,
+        -G[M], H[M, M]). M* keeps the handedness of the tetrahedral centres;
+        the operations form a group.
 
 Sections, one test class each:
     1  TestReferencePotential   the oracle: exact derivatives, invariance
@@ -67,6 +74,11 @@ Sections, one test class each:
                                 database of permuted copies, invariance,
                                 datapoints and their images, gradients,
                                 diagnostics, the radius fit, settings checks
+    11 TestMirrorSymmetry       equation (11): the relabelling found, the
+                                handedness, the database of mirrored copies,
+                                invariance, datapoints and their mirror
+                                images, gradients, diagnostics, the radius
+                                fit, important coordinates, settings checks
 
 Tolerances (none was tuned to make a test pass):
     - 1e-10 or tighter for exact identities. The quantities are of order
@@ -93,7 +105,8 @@ from veloxchem.errorhandler import VeloxChemError
 from veloxchem.interpolationdatapoint import InterpolationDatapoint
 from veloxchem.interpolationdriver import InterpolationDriver
 from veloxchem.imrowdescription import RowDescription
-from veloxchem.impermutations import feasible_permutations
+from veloxchem.impermutations import (feasible_permutations, feasible_operations,
+                                      mirror_relabelling, PermutationInversion)
 from veloxchem.openmmimdynamics import OpenMMIMDynamics
 from veloxchem.imdatabasepointcollecter import IMDatabasePointCollecter
 from veloxchem.imtrustradiusoptimizer import IMTrustRadiusOptimizer
@@ -1236,25 +1249,67 @@ CYCLOPROPANE_Z_MATRIX = {
     'impropers': [],
 }
 
+CYCLOBUTANE_XYZ = """12
+
+C     0.28400000    1.13400000    0.02500000
+C     0.05000000    0.68700000    1.48000000
+C     0.70900000   -0.64000000    1.16400000
+C     0.86900000   -0.21900000   -0.30900000
+H     0.99300000    1.92700000   -0.05900000
+H    -0.61500000    1.43500000   -0.50600000
+H     0.57200000    1.32800000    2.15500000
+H    -0.96800000    0.52800000    1.86100000
+H     0.06100000   -1.50200000    1.27000000
+H     1.67200000   -0.84300000    1.60800000
+H     0.33700000   -0.82800000   -1.03200000
+H     1.92100000   -0.16300000   -0.61000000
+"""
+
+# the z-matrix IMForceFieldGenerator builds for cyclobutane: 12 bonds,
+# 24 angles and 36 dihedrals for 3N - 6 = 30; four of the dihedrals are ring
+# torsions of a saturated ring (the rows of ring_sat_lever)
+CYCLOBUTANE_Z_MATRIX = {
+    'bonds': [(0, 1), (0, 3), (0, 4), (0, 5), (1, 2), (1, 6), (1, 7), (2, 3),
+              (2, 8), (2, 9), (3, 10), (3, 11)],
+    'angles': [(1, 0, 3), (1, 0, 4), (1, 0, 5), (3, 0, 4), (3, 0, 5), (4, 0, 5),
+               (0, 1, 2), (0, 1, 6), (0, 1, 7), (2, 1, 6), (2, 1, 7), (6, 1, 7),
+               (1, 2, 3), (1, 2, 8), (1, 2, 9), (3, 2, 8), (3, 2, 9), (8, 2, 9),
+               (0, 3, 2), (0, 3, 10), (0, 3, 11), (2, 3, 10), (2, 3, 11),
+               (10, 3, 11)],
+    'dihedrals': [(3, 0, 1, 2), (3, 0, 1, 6), (3, 0, 1, 7), (4, 0, 1, 2),
+                  (4, 0, 1, 6), (4, 0, 1, 7), (5, 0, 1, 2), (5, 0, 1, 6),
+                  (5, 0, 1, 7), (1, 0, 3, 2), (1, 0, 3, 10), (1, 0, 3, 11),
+                  (4, 0, 3, 2), (4, 0, 3, 10), (4, 0, 3, 11), (5, 0, 3, 2),
+                  (5, 0, 3, 10), (5, 0, 3, 11), (0, 1, 2, 3), (0, 1, 2, 8),
+                  (0, 1, 2, 9), (6, 1, 2, 3), (6, 1, 2, 8), (6, 1, 2, 9),
+                  (7, 1, 2, 3), (7, 1, 2, 8), (7, 1, 2, 9), (1, 2, 3, 0),
+                  (1, 2, 3, 10), (1, 2, 3, 11), (8, 2, 3, 0), (8, 2, 3, 10),
+                  (8, 2, 3, 11), (9, 2, 3, 0), (9, 2, 3, 10), (9, 2, 3, 11)],
+    'impropers': [],
+}
+
 ROW_MOLECULES = {
     'ethanol': (ETHANOL_XYZ, ETHANOL_Z_MATRIX),
     'cyclopropane': (CYCLOPROPANE_XYZ, CYCLOPROPANE_Z_MATRIX),
+    'cyclobutane': (CYCLOBUTANE_XYZ, CYCLOBUTANE_Z_MATRIX),
 }
 
 ALL_SWITCHES = {'bond_rule': True, 'angle_rule': True, 'exo_sat_lever': True,
-                'rotor_form': 'c5'}
+                'ring_sat_lever': True, 'rotor_form': 'c5'}
 
 # every switch alone, on the molecule where it acts, and all together
 ROW_CASES = [
     ('cyclopropane', {'bond_scale': 100.0}),
     ('cyclopropane', {'bond_rule': True}),
     ('cyclopropane', {'exo_sat_lever': True}),
+    ('cyclobutane', {'ring_sat_lever': True}),
     ('ethanol', {'bond_rule': True}),
     ('ethanol', {'angle_rule': True}),
     ('ethanol', {'rotor_form': 'b1'}),
     ('ethanol', {'rotor_form': 'c5'}),
     ('ethanol', ALL_SWITCHES),
     ('cyclopropane', dict(ALL_SWITCHES, bond_scale=100.0)),
+    ('cyclobutane', ALL_SWITCHES),
 ]
 ROW_IDS = [name + '-' + '-'.join(f'{k}={v}' for k, v in switches.items())
            for name, switches in ROW_CASES]
@@ -1310,8 +1365,8 @@ class TestRowDescription:
         labels, x0, _, datapoints, driver = reference_database(
             ETHANOL_XYZ, ETHANOL_Z_MATRIX, case)
         defaults = {'bond_scale': 1.0, 'bond_rule': False, 'angle_rule': False,
-                    'exo_sat_lever': False, 'rotor_form': 'none',
-                    'c5_window_deg': 150.0}
+                    'exo_sat_lever': False, 'ring_sat_lever': False,
+                    'rotor_form': 'none', 'c5_window_deg': 150.0}
         explicit = make_driver(
             ETHANOL_Z_MATRIX, dict(im_settings('inverse', 6, 2, True), **defaults),
             datapoints, len(labels),
@@ -1561,6 +1616,9 @@ class TestRowDescription:
         ({'angle_rule': True}, 'ethanol', True),
         ({'exo_sat_lever': True}, 'cyclopropane', True),
         ({'exo_sat_lever': True}, 'ethanol', False),
+        ({'ring_sat_lever': True}, 'cyclobutane', True),
+        ({'ring_sat_lever': True}, 'cyclopropane', False),
+        ({'ring_sat_lever': True}, 'ethanol', False),
         ({'rotor_form': 'b1'}, 'ethanol', True),
         ({'rotor_form': 'b1'}, 'cyclopropane', False),
         ({'rotor_form': 'c5'}, 'cyclopropane', False),
@@ -1570,10 +1628,12 @@ class TestRowDescription:
         Each switch changes the model only through its rows: bond_scale
         through redundant bond rows (rings), the bond rule through heavy-atom
         bonds, the angle rule through angles with an H end, the lever through
-        the exocyclic dihedrals of saturated rings, the rotor forms through
+        the exocyclic dihedrals of saturated rings, the ring-torsion lever
+        through the ring torsions of saturated rings, the rotor forms through
         rotatable (non-ring) bonds. Ethanol is acyclic; cyclopropane has no
-        rotatable bond. Observed changes where a switch acts: 2e-6 to 3e-4 Eh
-        at 0.15 bohr from the datapoints; elsewhere 1e-16.
+        rotatable bond and no ring torsion (a three-membered ring has no
+        dihedral of three ring bonds). Observed changes where a switch acts:
+        2e-6 to 3e-4 Eh at 0.15 bohr from the datapoints; elsewhere 1e-16.
         """
 
         labels, x0, _, _, driver = switched_database(name, switches)
@@ -1638,13 +1698,48 @@ class TestRowDescription:
             assert abs(result[0] - reference[0]) < 1.0e-12
             assert np.max(np.abs(result[1] - reference[1])) < 1.0e-12
 
+    def test_ring_sat_lever_scales_the_saturated_ring_torsions(self):
+        """
+        ring_sat_lever multiplies the weight of every ring torsion about a
+        ring bond whose central atoms are not both sp2-like by 1/4, and no
+        other weight. Cyclohexene (C0=C1, ring C0-C5): the ring torsion about
+        C0=C1 keeps its weight, the five others are scaled. The switch is part
+        of the key, so datapoints rebuild their g and H when it changes.
+        """
+
+        labels = ['C'] * 6 + ['H'] * 10
+        ring = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]
+        hydrogens = [(0, 6), (1, 7), (2, 8), (2, 9), (3, 10), (3, 11), (4, 12),
+                     (4, 13), (5, 14), (5, 15)]
+        torsions = [tuple(i % 6 for i in (n - 1, n, n + 1, n + 2)) for n in range(6)]
+        exocyclic = [(6, 0, 1, 7), (8, 2, 3, 10)]
+        z_matrix = {'bonds': ring + hydrogens, 'angles': [],
+                    'dihedrals': torsions + exocyclic, 'impropers': []}
+
+        native = RowDescription(z_matrix, labels)
+        lever = RowDescription(z_matrix, labels, ring_sat_lever=True)
+        ratio = lever.const_weight / native.const_weight
+
+        start = native.n_bonds + native.n_angles
+        expected = np.ones(native.n_rows)
+        for r, (_, j, k, _) in enumerate(torsions):
+            if {j, k} != {0, 1}:
+                expected[start + r] = 0.25
+
+        assert list(native.cls[start:start + 6]) == ['proper ring'] * 6
+        assert np.array_equal(ratio, expected)
+        assert lever.key != native.key
+
     @pytest.mark.parametrize('settings', [
         {'rotor_form': 'b2'},
         {'bond_scale': 0.0},
         {'c5_window_deg': 180.0},
         {'use_inverse_bond_length': False, 'use_eq_bond_length': True,
          'bond_rule': True},
-    ], ids=['rotor_form', 'bond_scale', 'c5_window_deg', 'eq_bonds'])
+        {'use_inverse_bond_length': False, 'use_eq_bond_length': True,
+         'ring_sat_lever': True},
+    ], ids=['rotor_form', 'bond_scale', 'c5_window_deg', 'eq_bonds',
+            'eq_bonds-ring_sat_lever'])
     def test_invalid_settings_are_refused(self, settings):
 
         driver = InterpolationDriver(ETHANOL_Z_MATRIX, ostream=silent())
@@ -2185,5 +2280,566 @@ class TestPermutationSymmetry:
         core = [a for a in range(len(labels)) if a not in ETHANOL_METHYL_H]
         core_driver.symmetry_information[3] = core
         core_driver.symmetry_information[4] = list(ETHANOL_METHYL_H)
+        with pytest.raises(VeloxChemError):
+            interpolate(core_driver, labels, x0)
+
+
+# ---------------------------------------------------------------------------
+# 11. Mirror symmetry
+# ---------------------------------------------------------------------------
+
+# ethanol: after the inversion, two methyl H (3, 4) and the two CH2 H (6, 7)
+# swap, so that both tetrahedral centres keep their handedness
+ETHANOL_MIRROR = np.array([0, 1, 2, 4, 3, 5, 7, 6, 8])
+
+# bromochlorofluoromethane: C 0 is a stereocentre; its mirror image is the
+# other enantiomer
+CHFCLBR_XYZ = """5
+
+C    0.000000   0.000000   0.000000
+H    0.629312   0.629312   0.629312
+F   -0.779423  -0.779423   0.779423
+Cl  -1.021910   1.021910  -1.021910
+Br   1.120069  -1.120069  -1.120069
+"""
+
+CHFCLBR_Z_MATRIX = {
+    'bonds': [(0, 1), (0, 2), (0, 3), (0, 4)],
+    'angles': [(1, 0, 2), (1, 0, 3), (1, 0, 4), (2, 0, 3), (2, 0, 4), (3, 0, 4)],
+    'dihedrals': [],
+    'impropers': [],
+}
+
+
+def signed_volume(coords, centre, neighbours):
+    """The handedness of a centre: the triple product of three bond vectors."""
+
+    x = np.asarray(coords)
+    a, b, c = (x[k] - x[centre] for k in neighbours)
+    return float(np.dot(np.cross(a, b), c))
+
+
+def operation_parts(operation):
+    """(perm, sign): the relabelled geometry of an operation is sign * x[perm]."""
+
+    if isinstance(operation, PermutationInversion):
+        return operation.perm, -1.0
+    return np.asarray(operation), 1.0
+
+
+def mirror_database(rotor_switches, kind='none', case=('inverse', True, 6, 2, True),
+                    n_points=3):
+    """
+    reference_database of ethanol with a driver that sums over the feasible
+    permutations of kind and their mirror images, and the operations.
+
+    :return:
+        (labels, x0, potential, datapoints, driver, operations).
+    """
+
+    labels, x0, potential, datapoints, native = reference_database(
+        ETHANOL_XYZ, ETHANOL_Z_MATRIX, case, n_points=n_points)
+    bond_mode, _, p, q, tc = case
+    settings = dict(im_settings(bond_mode, p, q, tc), permutation_symmetry=kind,
+                    mirror_symmetry=True, **rotor_switches)
+    driver = make_driver(ETHANOL_Z_MATRIX, settings, datapoints, len(labels),
+                         inv_sqrt_masses=native.impes_coordinate.inv_sqrt_masses)
+    operations = feasible_operations(ETHANOL_Z_MATRIX['bonds'], labels, kind, mirror=True)
+    return labels, x0, potential, datapoints, driver, operations
+
+
+def operation_copies(datapoints, potential, operations, settings, inv_sqrt_masses):
+    """
+    Every datapoint stored at the geometry sign * X[perm] of every operation,
+    with the same energy, the gradient sign * G[perm] and the Hessian
+    H[perm, perm] (the inversion does not change the Hessian): the database
+    that the sum stands for. The copies of datapoint j are the entries
+    j * len(operations), ..., (j + 1) * len(operations) - 1.
+    """
+
+    copies = []
+    for datapoint in datapoints:
+        x = datapoint.cartesian_coordinates
+        energy, gradient, hessian = potential.compute(x)
+        for operation in operations:
+            perm, sign = operation_parts(operation)
+            idx = (3 * perm[:, None] + np.arange(3)[None, :]).ravel()
+            copies.append(make_datapoint(
+                ETHANOL_Z_MATRIX, settings, sign * x[perm], energy, sign * gradient[perm],
+                hessian[np.ix_(idx, idx)], radius=datapoint.confidence_radius,
+                inv_sqrt_masses=inv_sqrt_masses, important=ETHANOL_IMPORTANT))
+    return copies
+
+
+def halfway_to_the_mirror_image(x, seed):
+    """
+    The geometry half way between x and its mirror image -x[ETHANOL_MIRROR],
+    rotated onto x (geomeTRIC, as in the weights), slightly displaced: both
+    copies of a datapoint at x carry weight there.
+    """
+
+    xc = x - x.mean(axis=0)
+    y = -x[ETHANOL_MIRROR]
+    yc = y - y.mean(axis=0)
+    rotation = geometric.rotate.get_rot(yc, xc)
+    middle = 0.5 * (xc + yc @ rotation.T)
+    return middle + np.random.default_rng(seed).normal(scale=0.02, size=x.shape)
+
+
+def mirror_share(driver):
+    """The normalised weight of the mirror-image terms of the last compute."""
+
+    return float(sum(weight for weight, operation in
+                     zip(driver.normalized_weights_array, driver.term_permutations)
+                     if isinstance(operation, PermutationInversion)))
+
+
+def mirror_test_geometries(datapoints, seed=11):
+    """
+    Geometries near every datapoint (methyl turned), near its mirror image,
+    and half way between the two.
+    """
+
+    molecule = Molecule.read_xyz_string(ETHANOL_XYZ)
+    rng = np.random.default_rng(seed)
+    geometries = []
+    for j, datapoint in enumerate(datapoints):
+        x = datapoint.cartesian_coordinates
+        turned = rotated(moved(molecule, x), [3, 2, 1, 4], 70.0 * j).get_coordinates_in_bohr()
+        geometries.append(turned + rng.normal(scale=0.03, size=x.shape))
+        geometries.append(-x[ETHANOL_MIRROR] + rng.normal(scale=0.03, size=x.shape))
+        geometries.append(halfway_to_the_mirror_image(x, seed + j))
+    return geometries
+
+
+def mirrored_references(datapoints, potential, n_references, seed=23):
+    """
+    turned_references with every second structure replaced by its mirror
+    image (inversion with ETHANOL_MIRROR), where the mirror copies of the
+    datapoints carry most of the weight.
+    """
+
+    labels = Molecule.read_xyz_string(ETHANOL_XYZ).get_labels()
+    references, energies, gradients = turned_references(datapoints, potential, n_references,
+                                                        seed=seed)
+    for k in range(1, n_references, 2):
+        x = -references[k].get_coordinates_in_bohr()[ETHANOL_MIRROR]
+        energy, gradient, _ = potential.compute(x)
+        references[k] = Molecule(labels, x, 'bohr')
+        energies[k] = energy
+        gradients[k] = np.asarray(gradient).reshape(-1, 3)
+    return references, energies, gradients
+
+
+def mirror_radius_fit(datapoints, settings, references, e_x):
+    """
+    IMTrustRadiusOptimizer over datapoints, on the references (structures,
+    energies, gradients) of mirrored_references.
+    """
+
+    labels = Molecule.read_xyz_string(ETHANOL_XYZ).get_labels()
+    references, energies, gradients = references
+    driver = make_driver(ETHANOL_Z_MATRIX, settings, datapoints, len(labels))
+    return IMTrustRadiusOptimizer(ETHANOL_Z_MATRIX, settings, driver.symmetry_information,
+                                  datapoints, references, energies, gradients,
+                                  (settings['exponent_p'], settings['exponent_q']), e_x=e_x)
+
+
+class TestMirrorSymmetry:
+    """
+    Equation (11). The energy is invariant under the inversion x -> -x, so a
+    datapoint also gives the data at its mirror image. With the relabelling
+    that keeps the handedness of the tetrahedral centres the mirror image is
+    one that the dynamics can reach.
+    """
+
+    def test_the_mirror_relabelling(self):
+        """
+        Ethanol: two methyl H and the two CH2 H swap. Toluene: two methyl
+        H; the ring atoms (three neighbours, planar) need none. PH2F: the
+        pyramid of P does not invert, its two H swap; NH2F: N inverts fast,
+        no swap. No swap restores a stereocentre (CHFClBr), a pyramidal S
+        with three different neighbours, or an atom with six neighbours.
+        """
+
+        labels = Molecule.read_xyz_string(ETHANOL_XYZ).get_labels()
+        perm, unresolved = mirror_relabelling(ETHANOL_Z_MATRIX['bonds'], labels)
+        assert np.array_equal(perm, ETHANOL_MIRROR)
+        assert unresolved == []
+
+        perm, unresolved = mirror_relabelling(TOLUENE_BONDS, TOLUENE_LABELS)
+        expected = np.arange(15)
+        expected[[7, 8]] = [8, 7]
+        assert np.array_equal(perm, expected)
+        assert unresolved == []
+
+        star = [(0, 1), (0, 2), (0, 3)]
+        perm, unresolved = mirror_relabelling(star, ['P', 'H', 'H', 'F'])
+        assert np.array_equal(perm, [0, 2, 1, 3]) and unresolved == []
+        perm, unresolved = mirror_relabelling(star, ['N', 'H', 'H', 'F'])
+        assert np.array_equal(perm, np.arange(4)) and unresolved == []
+        assert mirror_relabelling(star, ['S', 'O', 'F', 'Cl'])[1] == [0]
+        assert mirror_relabelling(CHFCLBR_Z_MATRIX['bonds'], ['C', 'H', 'F', 'Cl', 'Br'])[1] == [0]
+        assert mirror_relabelling([(0, k) for k in range(1, 7)], ['S'] + ['F'] * 6)[1] == [0]
+
+    def test_mirror_images_keep_the_handedness(self):
+        """
+        The inversion alone reverses the handedness of both tetrahedral
+        centres of ethanol; every mirror operation (the relabelled
+        inversion, times a methyl rotation) keeps it, as the permutations
+        do. The six operations form a group. Without permutations the
+        operations are the identity and the relabelled inversion.
+        """
+
+        molecule = Molecule.read_xyz_string(ETHANOL_XYZ)
+        labels, x = molecule.get_labels(), molecule.get_coordinates_in_bohr()
+        centres = [(0, (3, 4, 5)), (1, (2, 6, 7))]
+
+        def handedness(y):
+            return [np.sign(signed_volume(y, centre, neighbours)) for centre, neighbours in centres]
+
+        assert handedness(-x) == [-h for h in handedness(x)]
+
+        operations = feasible_operations(ETHANOL_Z_MATRIX['bonds'], labels, 'methyl', mirror=True)
+        permutations = feasible_permutations(ETHANOL_Z_MATRIX['bonds'], labels, 'methyl')
+        assert len(operations) == 6
+        assert all(np.array_equal(a, b) for a, b in zip(operations[:3], permutations))
+        assert all(isinstance(op, PermutationInversion) for op in operations[3:])
+        for operation in operations:
+            perm, sign = operation_parts(operation)
+            assert handedness(sign * x[perm]) == handedness(x)
+
+        # relabelling by a, then by b, gives sign_a sign_b x[perm_a[perm_b]]
+        keys = {(tuple(int(i) for i in operation_parts(op)[0]), operation_parts(op)[1])
+                for op in operations}
+        assert len(keys) == 6
+        for a, b in itertools.product(operations, repeat=2):
+            (perm_a, sign_a), (perm_b, sign_b) = operation_parts(a), operation_parts(b)
+            assert (tuple(int(i) for i in perm_a[perm_b]), sign_a * sign_b) in keys
+
+        alone = feasible_operations(ETHANOL_Z_MATRIX['bonds'], labels, 'none', mirror=True)
+        assert len(alone) == 2
+        assert np.array_equal(alone[0], np.arange(9))
+        assert np.array_equal(alone[1].perm, ETHANOL_MIRROR)
+
+    def test_off_keeps_the_native_model(self):
+        """
+        mirror_symmetry = False given in the settings is bitwise the driver
+        without the key, with and without permutation_symmetry.
+        """
+
+        case = ('inverse', True, 6, 2, True)
+        labels, x0, _, datapoints, native = reference_database(ETHANOL_XYZ, ETHANOL_Z_MATRIX, case)
+        masses = native.impes_coordinate.inv_sqrt_masses
+        x = x0 + np.random.default_rng(3).normal(scale=0.05, size=x0.shape)
+
+        for kind in ('none', 'methyl'):
+            settings = dict(im_settings('inverse', 6, 2, True), permutation_symmetry=kind)
+            without = make_driver(ETHANOL_Z_MATRIX, settings, datapoints, len(labels),
+                                  inv_sqrt_masses=masses)
+            explicit = make_driver(ETHANOL_Z_MATRIX, dict(settings, mirror_symmetry=False),
+                                   datapoints, len(labels), inv_sqrt_masses=masses)
+            energy, gradient = interpolate(without, labels, x)
+            explicit_energy, explicit_gradient = interpolate(explicit, labels, x)
+
+            assert energy == explicit_energy
+            assert np.array_equal(gradient, explicit_gradient)
+            assert not any(isinstance(op, PermutationInversion) for op in explicit.term_permutations)
+
+    @pytest.mark.parametrize('kind', ['none', 'methyl'])
+    @pytest.mark.parametrize('rotor_switches', [{}, ALL_SWITCHES], ids=['native', 'all_switches'])
+    def test_equals_the_database_of_mirrored_copies(self, rotor_switches, kind):
+        """
+        Equation (11) against equation (7): a database that holds every
+        datapoint at the geometry of every operation (a mirror image as
+        -X[perm] with E, -G[perm] and H[perm, perm]), interpolated without
+        the sum. Compared near the datapoints, near their mirror images and
+        half way, so that the mirror copies carry all or part of the weight.
+        """
+
+        labels, _, potential, datapoints, driver, operations = mirror_database(rotor_switches, kind)
+        masses = driver.impes_coordinate.inv_sqrt_masses
+        settings = dict(im_settings('inverse', 6, 2, True), **rotor_switches)
+        copies = operation_copies(datapoints, potential, operations, settings, masses)
+        copy_driver = make_driver(ETHANOL_Z_MATRIX, settings, copies, len(labels),
+                                  inv_sqrt_masses=masses)
+
+        shares = []
+        for x in mirror_test_geometries(datapoints):
+            energy, gradient = interpolate(driver, labels, x)
+            copy_energy, copy_gradient = interpolate(copy_driver, labels, x)
+            shares.append(mirror_share(driver))
+
+            assert abs(energy - copy_energy) < 1.0e-10
+            assert np.max(np.abs(gradient - copy_gradient)) < 1.0e-10
+        assert max(shares) > 0.99
+        assert any(0.1 < share < 0.9 for share in shares)
+
+    @pytest.mark.parametrize('rotor_switches', [{}, ALL_SWITCHES], ids=['native', 'all_switches'])
+    def test_energy_is_invariant_and_forces_follow_the_atoms(self, rotor_switches):
+        """E(O x) = E(x) and grad E(O x) = sign (grad E(x))[perm] for every operation O."""
+
+        labels, x0, _, datapoints, driver, operations = mirror_database(rotor_switches, 'methyl')
+        geometries = [x0 + np.random.default_rng(5).normal(scale=0.08, size=x0.shape),
+                      halfway_to_the_mirror_image(datapoints[2].cartesian_coordinates, 5)]
+
+        for x in geometries:
+            energy, gradient = interpolate(driver, labels, x)
+            for operation in operations[1:]:
+                perm, sign = operation_parts(operation)
+                energy_o, gradient_o = interpolate(driver, labels, sign * x[perm])
+                assert abs(energy_o - energy) < 1.0e-10
+                assert np.max(np.abs(gradient_o - sign * gradient[perm])) < 1.0e-10
+
+    def test_reproduces_datapoints_and_their_mirror_images(self):
+        """
+        At a datapoint and at each of its images (relabelled and mirrored)
+        the interpolant is the datapoint: E_i and sign G_i[perm]. Without
+        mirror_symmetry the mirror images are missed by far.
+        """
+
+        labels, _, potential, datapoints, driver, operations = mirror_database(ALL_SWITCHES, 'methyl')
+        plain = symmetric_database(ALL_SWITCHES)[4]
+
+        for datapoint in datapoints:
+            x = datapoint.cartesian_coordinates
+            ref_energy, ref_gradient, _ = potential.compute(x)
+            for operation in operations:
+                perm, sign = operation_parts(operation)
+                energy, gradient = interpolate(driver, labels, sign * x[perm])
+                assert abs(energy - ref_energy) < 1.0e-10
+                assert np.max(np.abs(gradient - sign * np.asarray(ref_gradient)[perm])) < 1.0e-10
+            plain_energy, _ = interpolate(plain, labels, -x[ETHANOL_MIRROR])
+            assert abs(plain_energy - ref_energy) > 1.0e-6
+
+    @pytest.mark.parametrize('kind', ['none', 'methyl'])
+    @pytest.mark.parametrize('rotor_switches', [{}, ALL_SWITCHES], ids=['native', 'all_switches'])
+    def test_gradient_is_derivative_of_energy(self, rotor_switches, kind):
+        """
+        Equation (7) for the sum, half way between a datapoint and its
+        mirror image, where both carry weight: the inverted gradients of the
+        mirror terms and of their weights.
+        """
+
+        labels, _, _, datapoints, driver, _ = mirror_database(rotor_switches, kind)
+        x = halfway_to_the_mirror_image(datapoints[0].cartesian_coordinates, 9)
+
+        _, gradient = interpolate(driver, labels, x)
+        assert 0.1 < mirror_share(driver) < 0.9
+        fd_gradient = derivative(lambda y: interpolate(driver, labels, y)[0], x)
+
+        assert np.max(np.abs(gradient.reshape(-1) - fd_gradient)) < 1.0e-8
+
+    def test_diagnostics_and_weights(self):
+        """
+        The QM-check diagnostics are those of the current geometry, the
+        weights are summed per datapoint, the identity terms come first and
+        the mirror terms last, and the geometry of the driver is the current
+        one after compute.
+        """
+
+        labels, _, _, datapoints, driver, operations = mirror_database({}, 'methyl')
+        _, _, _, _, plain = switched_database('ethanol', {}, case=('inverse', True, 6, 2, True))
+        x = halfway_to_the_mirror_image(datapoints[1].cartesian_coordinates, 13)
+        interpolate(driver, labels, x)
+        interpolate(plain, labels, x)
+        n = len(datapoints)
+
+        for name in ('bond_rmsd', 'angle_rmsd', 'dihedral_rmsd'):
+            assert np.array_equal(getattr(driver, name), getattr(plain, name))
+        assert sorted(driver.weights) == list(range(n))
+        assert abs(sum(driver.weights.values()) - 1.0) < 1.0e-12
+        assert len(driver.potentials) == len(operations) * n == 6 * n
+        assert driver.term_permutations[:n] == [None] * n
+        assert all(isinstance(op, PermutationInversion) for op in driver.term_permutations[3 * n:])
+        assert not any(isinstance(op, PermutationInversion) for op in driver.term_permutations[:3 * n])
+        assert np.max(np.abs(driver.impes_coordinate.cartesian_coordinates - x)) < 1.0e-12
+        assert np.max(np.abs(driver.impes_coordinate.internal_coordinates_values -
+                             plain.impes_coordinate.internal_coordinates_values)) < 1.0e-12
+
+    @pytest.mark.parametrize('e_x', [0.0, 1.0], ids=['force_loss', 'energy_loss'])
+    def test_radius_fit_gradient_is_derivative_of_its_loss(self, e_x):
+        """
+        IMTrustRadiusOptimizer with the mirror images: jac is the derivative
+        of fun with respect to the radii. Half of the references are mirror
+        images, where the mirror copies carry the weight. The force loss
+        checks d(grad w)/dR of the mirror copies, which is mapped back with
+        the inversion.
+        """
+
+        _, _, potential, datapoints, _, _ = mirror_database({}, 'methyl')
+        settings = dict(im_settings('inverse', 6, 2, True), permutation_symmetry='methyl',
+                        mirror_symmetry=True)
+        fit = mirror_radius_fit(datapoints, settings, mirrored_references(datapoints, potential, 6), e_x)
+        radii = np.array([0.8, 1.0, 1.3])
+
+        analytic = fit.jac(radii)
+        expected = derivative(fit.fun, radii, h=1.0e-3)
+
+        assert np.max(np.abs(analytic - expected)) < 1.0e-8 * np.max(np.abs(expected))
+
+    @pytest.mark.parametrize('e_x', [0.0, 0.3], ids=['force_loss', 'mixed_loss'])
+    def test_radius_fit_equals_the_database_of_mirrored_copies(self, e_x):
+        """
+        The fit with the mirror images is the fit of the database of copies
+        in which the copies of a datapoint share its radius: the same loss,
+        and dL/dR_j = sum of dL/dR over the copies of j.
+        """
+
+        _, _, potential, datapoints, driver, operations = mirror_database({}, 'methyl')
+        settings = im_settings('inverse', 6, 2, True)
+        copies = operation_copies(datapoints, potential, operations, settings,
+                                  driver.impes_coordinate.inv_sqrt_masses)
+        references = mirrored_references(datapoints, potential, 6)
+        fit = mirror_radius_fit(datapoints, dict(settings, permutation_symmetry='methyl',
+                                                 mirror_symmetry=True), references, e_x)
+        copy_fit = mirror_radius_fit(copies, settings, references, e_x)
+        radii = np.array([0.8, 1.0, 1.3])
+        copy_radii = np.repeat(radii, len(operations))
+
+        loss, copy_loss = fit.fun(radii), copy_fit.fun(copy_radii)
+        gradient = fit.jac(radii)
+        copy_gradient = copy_fit.jac(copy_radii).reshape(len(radii), len(operations)).sum(axis=1)
+
+        assert abs(loss - copy_loss) < 1.0e-10 * abs(copy_loss)
+        assert np.max(np.abs(gradient - copy_gradient)) < 1.0e-10 * np.max(np.abs(copy_gradient))
+
+    @pytest.mark.parametrize('excluded', [[], [8]], ids=['all_atoms_weighted', 'hydroxyl_h_not_weighted'])
+    def test_cached_radius_fit_equals_the_exact_fit(self, tmp_path, excluded):
+        """
+        determine_trust_radius_gradient with the mirror images, with and
+        without trust_radius_fit_cache: the cached fit (one set of terms per
+        copy, the recorded vectors of the mirror copies mapped back with the
+        inversion) is used and gives the exact fit: the same groups, errors,
+        objective and radii. Half of the references are mirror images. An
+        important coordinate holds a swapped methyl H, so the gate gradient
+        of a mirror copy has entries on the swapped atoms.
+        """
+
+        _, _, potential, datapoints, _, _ = mirror_database({}, 'methyl')
+        for datapoint in datapoints:
+            datapoint.imp_int_coordinates = dict(ETHANOL_IMPORTANT, dihedrals=[(3, 0, 1, 2), (0, 1, 2, 8)])
+        settings = dict(im_settings('inverse', 6, 2, True), permutation_symmetry='methyl',
+                        mirror_symmetry=True)
+        natoms = len(Molecule.read_xyz_string(ETHANOL_XYZ).get_labels())
+        weighted = [a for a in range(natoms) if a not in excluded]
+        symmetry_information = [list(range(natoms)), [], [], weighted, excluded, [], [], {}, {}, []]
+        references, energies, gradients = mirrored_references(datapoints, potential, 18)
+
+        radii, printed = {}, {}
+        for cached in (False, True):
+            ostream = OutputStream(str(tmp_path / f'cached_{cached}.out'))
+            collector = IMDatabasePointCollecter(ostream=ostream)
+            collector.use_opt_confidence_radius = [True, 'multi_grad', 0.5, 0.3]
+            collector.trust_radius_fit_cache = cached
+            np.random.seed(0)
+            radii[cached] = np.array(collector.determine_trust_radius_gradient(
+                references, energies, gradients, energies, datapoints, settings,
+                symmetry_information, ETHANOL_Z_MATRIX, exponent_p_q=(6, 2)))
+            ostream.close()
+            lines = [line.strip() for line in (tmp_path / f'cached_{cached}.out').read_text().splitlines()
+                     if line.strip() and not line.strip().startswith('* Info *')]
+            groups = lines.index('Trust-Radius Optimization Groups')
+            progress = lines.index('Trust-Radius Optimization Progress')
+            result = lines.index('Trust-Radius Optimization Result')
+            printed[cached] = lines[groups:progress] + lines[result:]
+
+        output = (tmp_path / 'cached_True.out').read_text()
+        assert 'Cached radius fit:' in output
+        assert 'trust_radius_fit_cache is not used' not in output
+        assert printed[True] == printed[False]
+        assert np.max(np.abs(radii[True] - radii[False])) < 1.0e-6
+        assert np.any(radii[False] != 1.0)
+
+    def test_cached_grouping_weights_are_the_exact_weights(self):
+        """
+        The grouping weights of trust_radius_fit_cache are the driver's
+        weights at radius 0.5 summed over the copies, bitwise, also with the
+        mirror images. One collector evaluates all settings: its cache must
+        not reuse the weights of another setting.
+        """
+
+        _, _, potential, datapoints, driver, _ = mirror_database({}, 'methyl')
+        references, energies, gradients = mirrored_references(datapoints, potential, 18)
+        collector = IMDatabasePointCollecter(ostream=silent())
+        for kind, mirror in (('methyl', False), ('methyl', True), ('none', True), ('none', False)):
+            settings = dict(im_settings('inverse', 6, 2, True), permutation_symmetry=kind,
+                            mirror_symmetry=mirror)
+            cached = collector._trust_radius_grouping_weights(
+                references, datapoints, settings, driver.symmetry_information, ETHANOL_Z_MATRIX, (6, 2))
+            exact = collector._evaluate_interpolation_errors_on_reference_set(
+                scenario_name='with_new_datapoint_pre_opt', molecules=references,
+                qm_energies=energies, qm_gradients=gradients,
+                datapoints_eval=collector._clone_datapoints_with_alphas(datapoints, [0.5] * len(datapoints)),
+                z_matrix=ETHANOL_Z_MATRIX, interpolation_setting=settings,
+                sym_dict=driver.symmetry_information, exponent_p_q=(6, 2))['weights_refs']
+            assert np.array_equal(cached, exact)
+
+    def test_important_coordinates_are_those_of_the_copies(self):
+        """
+        The important coordinates of a new point with the mirror images: the
+        entries of heaviest_terms (each copy with its operation) give the
+        selection of the database of copies. The geometries lie at the
+        mirror images of the datapoints, with the methyl and the C-O-H
+        torsion turned, so that mirror copies carry the weight. The driver's
+        geometry is restored.
+        """
+
+        labels, _, potential, datapoints, driver, operations = mirror_database({}, 'methyl')
+        masses = driver.impes_coordinate.inv_sqrt_masses
+        settings = im_settings('inverse', 6, 2, True)
+        copies = operation_copies(datapoints, potential, operations, settings, masses)
+        oracle = make_driver(ETHANOL_Z_MATRIX, settings, copies, len(labels), inv_sqrt_masses=masses)
+
+        for (j, turn), fraction in itertools.product(((0, 120.0), (1, 240.0), (2, 125.0)), (0.8, 1.0)):
+            start = moved(Molecule.read_xyz_string(ETHANOL_XYZ),
+                          -datapoints[j].cartesian_coordinates[ETHANOL_MIRROR])
+            molecule = rotated(rotated(start, [3, 2, 1, 4], turn), [1, 2, 3, 9], 60.0)
+            gradient = potential.compute(molecule.get_coordinates_in_bohr())[1]
+
+            oracle.compute(molecule)
+            expected = oracle.determine_important_internal_coordinates(
+                gradient, molecule, ETHANOL_Z_MATRIX,
+                [(copies[k], weight) for k, weight, _ in oracle.heaviest_terms(fraction)])
+
+            driver.compute(molecule)
+            geometry = (driver.impes_coordinate.cartesian_coordinates.copy(),
+                        driver.impes_coordinate.b_matrix.copy())
+            terms = driver.heaviest_terms(fraction)
+            selected = driver.determine_important_internal_coordinates(
+                gradient, molecule, ETHANOL_Z_MATRIX,
+                [(datapoints[k], weight, operation) for k, weight, operation in terms])
+
+            assert selected == expected
+            assert any(isinstance(operation, PermutationInversion) for _, _, operation in terms)
+            assert np.array_equal(driver.impes_coordinate.cartesian_coordinates, geometry[0])
+            assert np.array_equal(driver.impes_coordinate.b_matrix, geometry[1])
+
+    def test_invalid_and_unsupported_settings_are_refused(self):
+        """
+        A value that is not a boolean; a stereocentre (CHFClBr, whose mirror
+        image is the other enantiomer), refused at the first compute, while
+        the same database without mirror_symmetry works; a swapped H left
+        out of the weights.
+        """
+
+        driver = InterpolationDriver(ETHANOL_Z_MATRIX, ostream=silent())
+        with pytest.raises(VeloxChemError):
+            driver.update_settings(dict(im_settings('inverse', 2, 2), mirror_symmetry='maybe'))
+
+        molecule = Molecule.read_xyz_string(CHFCLBR_XYZ)
+        labels, x = molecule.get_labels(), molecule.get_coordinates_in_bohr()
+        potential = ReferencePotential(CHFCLBR_Z_MATRIX, x, bond_function='1/r', torsions=False)
+        settings = im_settings('inverse', 2, 2)
+        datapoint = make_datapoint(CHFCLBR_Z_MATRIX, settings, x, *potential.compute(x))
+        chiral = make_driver(CHFCLBR_Z_MATRIX, dict(settings, mirror_symmetry=True), [datapoint], len(labels))
+        with pytest.raises(VeloxChemError):
+            interpolate(chiral, labels, x)
+        plain = make_driver(CHFCLBR_Z_MATRIX, settings, [datapoint], len(labels))
+        assert abs(interpolate(plain, labels, x)[0] - potential.compute(x)[0]) < 1.0e-10
+
+        labels, x0, _, _, core_driver, _ = mirror_database({}, 'none')
+        core_driver.symmetry_information[3] = [a for a in range(len(labels)) if a not in (6, 7)]
+        core_driver.symmetry_information[4] = [6, 7]
         with pytest.raises(VeloxChemError):
             interpolate(core_driver, labels, x0)

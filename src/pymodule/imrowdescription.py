@@ -36,6 +36,8 @@ from .errorhandler import assert_msg_critical
 
 # weight factor of the exocyclic proper dihedrals of saturated rings (lever)
 LEVER_EXO_SAT = 0.25
+# weight factor of the ring torsions of saturated rings (ring-torsion lever)
+LEVER_RING_SAT = 0.25
 # weight of ring bonds under the bond rule (independent of r0)
 RING_BOND_WEIGHT = 2.0
 ROTOR_FORMS = ('none', 'b1', 'c5')
@@ -75,6 +77,11 @@ class RowDescription:
         - exo_sat_lever: the weight of the proper dihedrals around a ring bond
           that are not ring torsions, in saturated rings (the two central
           atoms not both sp2-like), times 1/4.
+        - ring_sat_lever: the weight of the ring torsions (proper dihedrals
+          whose three bonds are ring bonds) around a ring bond of a saturated
+          ring (the two central atoms not both sp2-like), times 1/4. The ring
+          angles then carry more of the ring's bending stiffness, and the ring
+          torsions, which pseudorotation moves far, carry less.
 
     The rotor form (an argument of potential) is chosen at evaluation:
         - 'none': every proper dihedral row is 2 sin(Delta/2).
@@ -99,7 +106,7 @@ class RowDescription:
     """
 
     def __init__(self, z_matrix, labels, bond_scale=1.0, bond_rule=False,
-                 angle_rule=False, exo_sat_lever=False):
+                 angle_rule=False, exo_sat_lever=False, ring_sat_lever=False):
         """
         Initializes the description of the rows of z_matrix.
 
@@ -116,6 +123,8 @@ class RowDescription:
             The angle rule.
         :param exo_sat_lever:
             The lever on the exocyclic dihedrals of saturated rings.
+        :param ring_sat_lever:
+            The lever on the ring torsions of saturated rings.
         """
 
         assert_msg_critical(float(bond_scale) > 0.0,
@@ -128,7 +137,7 @@ class RowDescription:
         impropers = [tuple(int(x) for x in d) for d in z_matrix['impropers']]
 
         self.key = (float(bond_scale), bool(bond_rule), bool(angle_rule),
-                    bool(exo_sat_lever))
+                    bool(exo_sat_lever), bool(ring_sat_lever))
 
         types = self._atom_types(bonds, labels)
         ring = {frozenset(b) for b, r in zip(bonds, self._ring_bond_flags(bonds)) if r}
@@ -154,13 +163,15 @@ class RowDescription:
                 cls.append('angle H')
             else:
                 cls.append('angle chain')
-        exo_sat = []
+        exo_sat, ring_sat = [], []
         groups = {}
         for r, (i, j, k, l) in enumerate(dihedrals):
             central = frozenset((j, k)) in ring
             ends = frozenset((i, j)) in ring and frozenset((k, l)) in ring
             if central and ends:
                 cls.append('proper ring')
+                if not (types['sp2'][j] and types['sp2'][k]):
+                    ring_sat.append(dihedral_start + r)
             elif central:
                 cls.append('proper exo')
                 if not (types['sp2'][j] and types['sp2'][k]):
@@ -200,6 +211,8 @@ class RowDescription:
         self.const_weight[bond_rows] *= float(bond_scale)
         if exo_sat_lever and exo_sat:
             self.const_weight[np.array(exo_sat)] *= LEVER_EXO_SAT
+        if ring_sat_lever and ring_sat:
+            self.const_weight[np.array(ring_sat)] *= LEVER_RING_SAT
 
         # rotor groups: every non-ring central bond; m from the end groups
         self.groups = []

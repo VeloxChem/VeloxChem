@@ -71,6 +71,17 @@ H2O2_Z_MATRIX = {
 
 DATABASE = 'im_database_0.h5'
 
+# bromochlorofluoromethane: a stereocentre, whose mirror image is the other
+# enantiomer (mirror_symmetry is refused)
+CHFCLBR_XYZ = """5
+
+C    0.000000   0.000000   0.000000
+H    0.629312   0.629312   0.629312
+F   -0.779423  -0.779423   0.779423
+Cl  -1.021910   1.021910  -1.021910
+Br   1.120069  -1.120069  -1.120069
+"""
+
 # ---------------------------------------------------------------------------
 # QM: PBE/def2-SVP
 # ---------------------------------------------------------------------------
@@ -213,17 +224,23 @@ class TestEntryChecks:
     @pytest.mark.parametrize('settings', [
         {'use_inverse_bond_length': False, 'use_eq_bond_length': True, 'bond_rule': True},
         {'use_inverse_bond_length': False, 'use_eq_bond_length': True, 'rotor_form': 'c5'},
+        {'use_inverse_bond_length': False, 'use_eq_bond_length': True, 'ring_sat_lever': True},
         {'rotor_form': 'b2'},
         {'bond_scale': 0.0},
         {'permutation_symmetry': 'yes'},
         {'permutation_symmetry': 'methyl', 'exclude_non_core': True},
-    ], ids=['eq-bond_rule', 'eq-rotor_form', 'rotor_form', 'bond_scale', 'permutation_symmetry',
-            'permutation-exclude_non_core'])
+        {'mirror_symmetry': 'yes'},
+        {'mirror_symmetry': True, 'exclude_non_core': True},
+    ], ids=['eq-bond_rule', 'eq-rotor_form', 'eq-ring_sat_lever', 'rotor_form', 'bond_scale',
+            'permutation_symmetry', 'permutation-exclude_non_core', 'mirror_symmetry',
+            'mirror-exclude_non_core'])
     def test_invalid_row_description_is_refused(self, tmp_path, settings):
         """
         The row description needs inverse or plain bonds and valid switch
         values; the permutation symmetry a valid kind and the permuted atoms
-        in the weights. set_up_the_system refuses the settings before any QM.
+        in the weights; the mirror symmetry True or False (the string 'yes'
+        is refused) and the swapped atoms in the weights. set_up_the_system
+        refuses the settings before any QM.
         """
 
         with working_directory(tmp_path):
@@ -240,13 +257,15 @@ class TestEntryChecks:
         interpolation settings in set_up_the_system; every interpolation
         driver of the construction (collector, radius fit, seed stage, xTB
         mirror) gets them from this dictionary, and the history of the
-        database records it. The permutation symmetry is accepted together
-        with the radius fit.
+        database records it. The permutation and mirror symmetries are
+        accepted together with the radius fit (H2O2 has no tetrahedral
+        centre: its mirror images need no relabelling).
         """
 
         switches = {'bond_scale': 100.0, 'bond_rule': True, 'angle_rule': True,
-                    'exo_sat_lever': True, 'rotor_form': 'c5', 'c5_window_deg': 160.0,
-                    'permutation_symmetry': 'all'}
+                    'exo_sat_lever': True, 'ring_sat_lever': True, 'rotor_form': 'c5',
+                    'c5_window_deg': 160.0, 'permutation_symmetry': 'all',
+                    'mirror_symmetry': True}
 
         with working_directory(tmp_path):
             generator = pbe_generator(use_opt_confidence_radius=[True, 'multi_grad', 0.5, 0.3], **switches)
@@ -257,6 +276,25 @@ class TestEntryChecks:
             assert frozen[name] == value
         assert generator.sampling_states_interpolation_settings[0]['rotor_form'] == 'c5'
         assert generator.drivers['gs'][0].calls == 0
+
+    def test_mirror_symmetry_is_refused_for_a_stereocentre(self, tmp_path):
+        """
+        A molecule with a stereocentre has no mirror image that the dynamics
+        can reach (it is the other enantiomer): set_up_the_system refuses
+        mirror_symmetry before any QM. Without it the same set-up passes.
+        """
+
+        chiral = Molecule.read_xyz_string(CHFCLBR_XYZ)
+        with working_directory(tmp_path):
+            generator = pbe_generator(mirror_symmetry=True)
+            with pytest.raises(VeloxChemError, match='mirror_symmetry'):
+                generator.set_up_the_system(chiral)
+            plain = pbe_generator()
+            plain.set_up_the_system(chiral)
+
+        assert generator.drivers['gs'][0].calls == 0
+        assert plain.states_interpolation_settings[0]['mirror_symmetry'] is False
+        assert not (tmp_path / DATABASE).exists()
 
     @pytest.mark.parametrize('setting', ['ring_pucker_constraints', 'reset_to_added_point'])
     def test_insertion_switches_must_be_true_or_false(self, tmp_path, setting):

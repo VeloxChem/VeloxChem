@@ -35,6 +35,7 @@ from time import time
 from xml.dom import minidom
 import xml.etree.ElementTree as ET
 import numpy as np
+import h5py
 import sys
 from sys import stdout
 import random
@@ -89,6 +90,10 @@ class OpenMMIMDynamics:
         - cutoff: the nonbonded cutoff in nm (periodic systems).
         - linking_atom_distance: the C-H distance of linking atoms in
           angstrom (QM/MM partition inside the molecule).
+        - delta_baseline: None (default) or the XtbDriver of a delta
+          database (IMForceFieldGenerator.delta_baseline): its energy and
+          gradient are added to the interpolation. A database that holds
+          QM - baseline is refused without it, and the other way round.
 
     Set by create_system_from_molecule and run_immm
         - molecule, labels: the molecule and its atom labels.
@@ -173,6 +178,8 @@ class OpenMMIMDynamics:
         # QM Region parameters
         self.im_drivers = {}
         self.use_symmetry = True
+        # delta learning: the xTB baseline of a delta database (None: off)
+        self.delta_baseline = None
         self.symmetry_information = None
         self.excitation_pulse = (-1, 0)
         self.current_state = None
@@ -478,6 +485,18 @@ class OpenMMIMDynamics:
             else:
                 mw_inv_sqrt_masses = None
             driver_object.impes_coordinate.inv_sqrt_masses = mw_inv_sqrt_masses
+            # a delta database (QM - baseline, file attribute 'msi_delta_baseline')
+            # needs its baseline
+            with h5py.File(self.interpolation_settings[root]['imforcefield_file'], 'r') as h5f:
+                stored = h5f.attrs.get('msi_delta_baseline', None)
+            if isinstance(stored, bytes):
+                stored = stored.decode('utf-8')
+            expected = None if self.delta_baseline is None else f'xtb:{self.delta_baseline.get_method()}'
+            assert_msg_critical(
+                stored == expected,
+                f"OpenMMIMDynamics: the database holds {'QM data' if stored is None else 'QM - ' + str(stored)}, "
+                f"but delta_baseline is {expected}; set delta_baseline to the baseline of the database.")
+            driver_object.delta_baseline = self.delta_baseline
             if root == 0:
                 driver_object.symmetry_information = self.symmetry_information['gs']
             else:
