@@ -1,12 +1,18 @@
+from pathlib import Path
 import inspect
 import pickle
 
 from mpi4py import MPI
+import pytest
 
 from veloxchem.veloxchemlib import BasisFunction
 from veloxchem.veloxchemlib import AtomBasis
+from veloxchem.veloxchemlib import mpi_master
+from veloxchem.errorhandler import VeloxChemError
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.molecule import Molecule
+from veloxchem.mpitask import MpiTask
+from veloxchem.outputstream import OutputStream
 
 
 class TestMolecularBasis:
@@ -198,6 +204,32 @@ class TestMolecularBasis:
                                            ostream=None)
         assert a_basis.has_ecp()
         assert a_basis.get_number_of_ecp_core_electrons() == [0, 28]
+
+    def test_ghost_atom_does_not_share_ecp(self):
+
+        # a ghost atom (Bq_I) has the basis functions of iodine but no ECP; it
+        # does not share the atom basis of a real iodine atom with the def2
+        # ECP, whichever of the two comes first
+        real_first = Molecule.read_molecule_string(
+            """H     0.000   0.000   0.000
+               I     0.000   0.000   1.610
+               Bq_I  0.000   0.000   6.000""")
+        ghost_first = Molecule.read_molecule_string(
+            """Bq_I  0.000   0.000   6.000
+               H     0.000   0.000   0.000
+               I     0.000   0.000   1.610""")
+
+        basis = MolecularBasis.read(real_first, 'def2-svp', ostream=None)
+        assert basis.get_number_of_ecp_core_electrons() == [0, 28, 0]
+        assert list(real_first.get_effective_nuclear_charges(basis)) == [
+            1.0, 25.0, 0.0
+        ]
+
+        basis = MolecularBasis.read(ghost_first, 'def2-svp', ostream=None)
+        assert basis.get_number_of_ecp_core_electrons() == [0, 0, 28]
+        assert list(ghost_first.get_effective_nuclear_charges(basis)) == [
+            0.0, 1.0, 25.0
+        ]
 
     def test_read_dict_with_atom_basis_labels(self):
 
@@ -894,6 +926,212 @@ class TestMolecularBasis:
                                       ostream=None,
                                       auxiliary_basis=True)
             assert not aux.has_ecp()
+
+    def get_hi(self):
+
+        return Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               I   0.000   0.000   1.610""")
+
+    def test_read_use_ecp(self):
+
+        mol = self.get_hi()
+
+        # a def2 basis set always gets DEF2-ECP and an ANO basis set never
+        # does; use_ecp decides for the other basis sets
+        ref_core_electrons = {
+            'auto': {
+                'sto-3g': [0, 0],
+                'def2-svp': [0, 28],
+                'ano-rcc-mb': [0, 0]
+            },
+            True: {
+                'sto-3g': [0, 28],
+                'def2-svp': [0, 28],
+                'ano-rcc-mb': [0, 0]
+            },
+            False: {
+                'sto-3g': [0, 0],
+                'def2-svp': [0, 28],
+                'ano-rcc-mb': [0, 0]
+            },
+        }
+
+        values = {
+            'auto': ['auto', 'AUTO'],
+            True: [True, 'yes', 'True', 'y'],
+            False: [False, 'no', 'False', 'n'],
+        }
+
+        for key, use_ecp_values in values.items():
+            for use_ecp in use_ecp_values:
+                for label, ref in ref_core_electrons[key].items():
+                    basis = MolecularBasis.read(mol,
+                                                label,
+                                                ostream=None,
+                                                use_ecp=use_ecp)
+                    assert basis.get_number_of_ecp_core_electrons() == ref
+
+        # the default is 'auto'
+        basis = MolecularBasis.read(mol, 'sto-3g', ostream=None)
+        assert not basis.has_ecp()
+
+    def test_read_use_ecp_atom_basis_labels(self):
+
+        mol = Molecule.read_molecule_string(
+            """I   0.000   0.000   0.000  ano-rcc-mb
+               I   0.000   0.000   2.670
+               I   0.000   0.000   5.340  def2-svp""")
+
+        # each atom follows the rule of its own basis set
+        basis = MolecularBasis.read(mol, 'sto-3g', ostream=None, use_ecp='yes')
+        assert basis.get_number_of_ecp_core_electrons() == [0, 28, 28]
+
+        basis = MolecularBasis.read(mol, 'sto-3g', ostream=None, use_ecp='no')
+        assert basis.get_number_of_ecp_core_electrons() == [0, 0, 28]
+
+        # read_dict passes use_ecp on to read
+        basis = MolecularBasis.read_dict(mol,
+                                         'sto-3g', {'1': 'sto-3g'},
+                                         ostream=None,
+                                         use_ecp='yes')
+        assert basis.get_number_of_ecp_core_electrons() == [28, 28, 28]
+
+    def test_read_use_ecp_auxiliary_basis(self):
+
+        mol = self.get_hi()
+
+        for use_ecp in ('auto', 'yes', 'no'):
+            aux = MolecularBasis.read(mol,
+                                      'def2-universal-jkfit',
+                                      ostream=None,
+                                      auxiliary_basis=True,
+                                      use_ecp=use_ecp)
+            assert not aux.has_ecp()
+
+    def test_read_use_ecp_dummy_and_ghost_atoms(self):
+
+        # a dummy atom (Bq) and a ghost atom (Bq_I) have identifier 0 and get
+        # no ECP; the ghost atom has the basis functions of iodine
+        dummy = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               I   0.000   0.000   1.610
+               Bq  0.000   0.000   4.000""")
+        ghost = Molecule.read_molecule_string("""H     0.000   0.000   0.000
+               Bq_I  0.000   0.000   1.610""")
+
+        for label in ('def2-svp', 'sto-3g'):
+            for use_ecp in ('auto', 'yes', 'no'):
+                basis = MolecularBasis.read(dummy,
+                                            label,
+                                            ostream=None,
+                                            use_ecp=use_ecp)
+                core_electrons = basis.get_number_of_ecp_core_electrons()
+                assert core_electrons[2] == 0
+
+                basis = MolecularBasis.read(ghost,
+                                            label,
+                                            ostream=None,
+                                            use_ecp=use_ecp)
+                assert not basis.has_ecp()
+                assert basis.basis_sets()[1].get_identifier() == 53
+
+        # with use_ecp, as with a def2 basis set, a ghost atom does not share
+        # the ECP of a real atom of its element, whichever comes first
+        real_first = Molecule.read_molecule_string(
+            """H     0.000   0.000   0.000
+               I     0.000   0.000   1.610
+               Bq_I  0.000   0.000   6.000""")
+        ghost_first = Molecule.read_molecule_string(
+            """Bq_I  0.000   0.000   6.000
+               H     0.000   0.000   0.000
+               I     0.000   0.000   1.610""")
+
+        basis = MolecularBasis.read(real_first,
+                                    'sto-3g',
+                                    ostream=None,
+                                    use_ecp='yes')
+        assert basis.get_number_of_ecp_core_electrons() == [0, 28, 0]
+
+        basis = MolecularBasis.read(ghost_first,
+                                    'sto-3g',
+                                    ostream=None,
+                                    use_ecp='yes')
+        assert basis.get_number_of_ecp_core_electrons() == [0, 0, 28]
+
+    @staticmethod
+    def read_basis_output(molecule, label, use_ecp, fname):
+
+        # each rank writes its own output file
+        ostream = OutputStream(fname)
+        MolecularBasis.read(molecule, label, ostream=ostream, use_ecp=use_ecp)
+        ostream.close()
+        return Path(fname).read_text()
+
+    def test_read_use_ecp_warnings(self, tmp_path):
+
+        mol = self.get_hi()
+        fname = tmp_path / 'basis.out'
+
+        out = self.read_basis_output(mol, 'def2-svp', 'no', fname)
+        assert 'use_ecp: no does not apply to DEF2-SVP; DEF2-ECP is used' in out
+
+        out = self.read_basis_output(mol, 'ano-rcc-mb', 'yes', fname)
+        warning = 'use_ecp: yes does not apply to ANO-RCC-MB; DEF2-ECP is not used'
+        assert warning in out
+
+        # no warning when use_ecp is followed, or when no atom is from Rb on
+        h2o = self.get_h2o()
+        for m, label, use_ecp in [(mol, 'sto-3g', 'yes'),
+                                  (mol, 'def2-svp', 'yes'),
+                                  (mol, 'def2-svp', 'auto'),
+                                  (h2o, 'def2-svp', 'no'),
+                                  (h2o, 'ano-s-mb', 'yes')]:
+            out = self.read_basis_output(m, label, use_ecp, fname)
+            assert 'Atomic Basis' in out
+            assert 'Warning' not in out
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_read_use_ecp_invalid(self):
+
+        with pytest.raises(VeloxChemError,
+                           match='parse_bool: invalid boolean input'):
+            MolecularBasis.read(self.get_hi(),
+                                'sto-3g',
+                                ostream=None,
+                                use_ecp='maybe')
+
+    def test_read_use_ecp_input_file(self, tmp_path):
+
+        # use_ecp: yes forces DEF2-ECP on iodine with the all-electron STO-3G
+        # basis set
+        inp_text = """@jobs
+        task: scf
+        @end
+
+        @method settings
+        basis: sto-3g
+        use_ecp: yes
+        @end
+
+        @molecule
+        charge: 0
+        multiplicity: 1
+        xyz:
+        H   0.000   0.000   0.000
+        I   0.000   0.000   1.610
+        @end
+        """
+
+        # the input file is read on the master rank only
+        comm = MPI.COMM_WORLD
+        inpfile = None
+        if comm.Get_rank() == mpi_master():
+            inpfile = str(tmp_path / 'hi_sto3g_forced_def2_ecp.inp')
+            Path(inpfile).write_text(inp_text)
+        inpfile = comm.bcast(inpfile, root=mpi_master())
+
+        task = MpiTask([inpfile, None])
+        assert task.ao_basis.get_number_of_ecp_core_electrons() == [0, 28]
 
     @staticmethod
     def get_atom_rows(bas_str):

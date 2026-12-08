@@ -300,6 +300,7 @@ class EnsembleDriver:
         """
         basis_set = self.method_dict.get('basis')
         basis_path = self.method_dict.get('basis_path', '.')
+        use_ecp = self.method_dict.get('use_ecp', 'auto')
         if basis_set is None:
             raise ValueError(
                 "EnsembleDriver: missing 'basis' in @method settings.")
@@ -307,7 +308,7 @@ class EnsembleDriver:
         method_options = {
             key: val
             for key, val in self.method_dict.items()
-            if key not in {'basis', 'basis_path', 'pe_options'}
+            if key not in {'basis', 'basis_path', 'use_ecp', 'pe_options'}
         }
 
         # the @pe group sets the fika embedding of every snapshot
@@ -341,6 +342,7 @@ class EnsembleDriver:
             property_options=property_options,
             potdir=self.output_dir,
             basis_path=basis_path,
+            use_ecp=use_ecp,
             pe_options=pe_options,
         )
 
@@ -683,6 +685,7 @@ class EnsembleDriver:
         qm_multiplicity: int | None = None,
         embedding_method: str = "fika",
         basis_path: str | Path = ".",
+        use_ecp: str | bool = "auto",
         pe_options: dict | None = None,
     ):
         """
@@ -726,6 +729,9 @@ class EnsembleDriver:
             polarizability in a potfile is an error.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
+        :param use_ecp: (str or bool)
+            Whether atoms from Rb on are given DEF2-ECP, as in
+            MolecularBasis.read ('auto', 'yes', 'no', True or False).
         :param pe_options: (dict)
             Options of the fika embedding as in the @pe input group (the keys
             of fika_pe_input_keys, values as in an input file, e.g.
@@ -839,7 +845,10 @@ class EnsembleDriver:
                     f"Incompatible QM charge ({snap_qm_charge}) and multiplicity"
                     f"({snap_qm_multiplicity}) for frame {frame}."
                 )
-            basis = MolecularBasis.read(molecule, basis_set, str(basis_path))
+            basis = MolecularBasis.read(molecule,
+                                        basis_set,
+                                        str(basis_path),
+                                        use_ecp=use_ecp)
 
             pe_coords = np.asarray(snap.get("pe_coords", []), dtype=float)
             npe_coords = np.asarray(snap.get("npe_coords", []), dtype=float)

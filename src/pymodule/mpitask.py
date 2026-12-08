@@ -176,12 +176,17 @@ class MpiTask:
 
                 basis_name = self.input_dict['method_settings']['basis'].upper()
 
+                use_ecp = self.input_dict['method_settings'].get(
+                    'use_ecp', 'auto')
+
                 if ('molecule' in self.input_dict and
                     ('xyz' in self.input_dict['molecule'] or
                      'xyzfile' in self.input_dict['molecule'])):
                     self.ao_basis = MolecularBasis.read(self.molecule,
-                                                        basis_name, basis_path,
-                                                        self.ostream)
+                                                        basis_name,
+                                                        basis_path,
+                                                        self.ostream,
+                                                        use_ecp=use_ecp)
 
                     if self.ao_basis.has_ecp():
                         min_basis_label = 'AO-START-GUESS-FOR-ECP'

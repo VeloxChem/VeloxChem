@@ -864,9 +864,11 @@ class ScfDriver:
         if not self._use_start_orbitals:
             self._ref_mol_orbs = None
         if self.restart:
-            self.restart = self.validate_checkpoint(molecule.get_element_ids(),
-                                                    basis.get_label(),
-                                                    self.scf_type)
+            self.restart = self.validate_checkpoint(
+                molecule.get_element_ids(),
+                basis.get_label(),
+                self.scf_type,
+                ecp_core_electrons=basis.get_number_of_ecp_core_electrons())
 
         # check molecule
         molecule_sanity_check(molecule, self.scf_type)
@@ -1597,10 +1599,14 @@ class ScfDriver:
         self.cpcm_drv.cpcm_q = self.comm.bcast(self.cpcm_drv.cpcm_q,
                                                root=mpi_master())
 
-    def validate_checkpoint(self, nuclear_charges, basis_set, scf_type):
+    def validate_checkpoint(self,
+                            nuclear_charges,
+                            basis_set,
+                            scf_type,
+                            ecp_core_electrons=None):
         """
         Validates the checkpoint file by checking nuclear charges, basis set,
-        and SCF type.
+        ECP core electrons and SCF type.
 
         Method and environment settings are intentionally ignored because the
         checkpoint orbitals only provide the initial guess.
@@ -1612,6 +1618,9 @@ class ScfDriver:
         :param scf_type:
             The type of SCF calculation (restricted, unrestricted, or
             restricted_openshell).
+        :param ecp_core_electrons:
+            The number of ECP core electrons of each atom, or None to not
+            compare them.
 
         :return:
             Validity of the checkpoint file.
@@ -1623,9 +1632,12 @@ class ScfDriver:
         if self.rank == mpi_master():
             if (isinstance(checkpoint_file, str) and
                     Path(checkpoint_file).is_file()):
-                valid = MolecularOrbitals.match_hdf5(checkpoint_file,
-                                                     nuclear_charges, basis_set,
-                                                     scf_type)
+                valid = MolecularOrbitals.match_hdf5(
+                    checkpoint_file,
+                    nuclear_charges,
+                    basis_set,
+                    scf_type,
+                    ecp_core_electrons=ecp_core_electrons)
 
         valid = self.comm.bcast(valid, root=mpi_master())
 

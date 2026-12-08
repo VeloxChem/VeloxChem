@@ -323,6 +323,12 @@ def create_hdf5(fname, molecule, basis, dft_func_label, potfile_text):
         hf.create_dataset('atom_basis_labels_flattened',
                           data=np.bytes_(atom_basis_labels_flattened))
 
+        # The number of ECP core electrons of each atom records which atoms
+        # got DEF2-ECP; with use_ecp, the basis set labels alone do not.
+        hf.create_dataset('ecp_core_electrons',
+                          data=np.array(
+                              basis.get_number_of_ecp_core_electrons()))
+
         hf.create_dataset('dft_func_label', data=np.bytes_([dft_func_label]))
 
         hf.create_dataset('potfile_text', data=np.bytes_([potfile_text]))
@@ -642,6 +648,32 @@ def read_molecule_and_basis(fname):
                 int(np.array(h5f.get("spin_multiplicity"))[0]))
 
         basis_set_label = np.array(h5f.get("basis_set"))[0].decode("utf-8")
-        basis = MolecularBasis.read(molecule, basis_set_label, verbose=False)
+
+        # A file without ecp_core_electrons was written before use_ecp
+        # existed, when only def2 basis sets got DEF2-ECP ('auto'). Otherwise
+        # the basis set is read with the use_ecp value that gives the stored
+        # ECP core electrons.
+        if "ecp_core_electrons" in h5f:
+            ecp_core_electrons = [
+                int(x) for x in np.array(h5f.get("ecp_core_electrons"))
+            ]
+            basis = None
+            for use_ecp in ('auto', 'yes', 'no'):
+                trial_basis = MolecularBasis.read(molecule,
+                                                  basis_set_label,
+                                                  verbose=False,
+                                                  use_ecp=use_ecp)
+                if (trial_basis.get_number_of_ecp_core_electrons() ==
+                        ecp_core_electrons):
+                    basis = trial_basis
+                    break
+            assert_msg_critical(
+                basis is not None,
+                f'read_molecule_and_basis: the ECP core electrons stored in '
+                f'{fname!r} do not match the basis set {basis_set_label}')
+        else:
+            basis = MolecularBasis.read(molecule,
+                                        basis_set_label,
+                                        verbose=False)
 
     return molecule, basis

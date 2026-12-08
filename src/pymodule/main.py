@@ -470,9 +470,14 @@ def _main_body():
                         # not an irc
                         if not ('irc' in opt_dict and opt_dict['irc']):
                             # check validity of checkpoint
+                            ecp_core_electrons = (
+                                task.ao_basis.get_number_of_ecp_core_electrons(
+                                ))
                             use_checkpoint_geometry = scf_drv.validate_checkpoint(
                                 task.molecule.get_element_ids(),
-                                task.ao_basis.get_label(), scf_drv.scf_type)
+                                task.ao_basis.get_label(),
+                                scf_drv.scf_type,
+                                ecp_core_electrons=ecp_core_electrons)
 
             if not use_checkpoint_geometry:
                 scf_results = scf_drv.compute(task.molecule, task.ao_basis,
@@ -994,9 +999,12 @@ def _main_body():
         if task.molecule.number_of_atoms() == 0:
             molecules = chg_drv.read_multiple_molecules()
             basis_name = task.input_dict['method_settings']['basis'].upper()
+            use_ecp = task.input_dict['method_settings'].get('use_ecp', 'auto')
             basis_sets = [
-                MolecularBasis.read(mol, basis_name, verbose=False)
-                for mol in molecules
+                MolecularBasis.read(mol,
+                                    basis_name,
+                                    verbose=False,
+                                    use_ecp=use_ecp) for mol in molecules
             ]
             chg_drv.compute(molecules, basis_sets)
         else:

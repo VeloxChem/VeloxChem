@@ -295,8 +295,10 @@ class OptimizationDriver:
             basis = args[0]
             if self.restart:
                 valid_chkpnt = self.grad_drv.scf_driver.validate_checkpoint(
-                    molecule.get_element_ids(), basis.get_label(),
-                    self.grad_drv.scf_driver.scf_type)
+                    molecule.get_element_ids(),
+                    basis.get_label(),
+                    self.grad_drv.scf_driver.scf_type,
+                    ecp_core_electrons=basis.get_number_of_ecp_core_electrons())
                 if valid_chkpnt:
                     if self.rank == mpi_master():
                         molecule, basis = read_molecule_and_basis(

@@ -1,6 +1,7 @@
 from pathlib import Path
 from copy import deepcopy
 
+import h5py
 import numpy as np
 import pytest
 from mpi4py import MPI
@@ -14,7 +15,7 @@ from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.scfrestopendriver import ScfRestrictedOpenDriver
 from veloxchem.scfunrestdriver import ScfUnrestrictedDriver
 from veloxchem.dispersionmodel import DispersionModel
-from veloxchem.resultsio import read_molecule_and_basis
+from veloxchem.resultsio import create_hdf5, read_molecule_and_basis
 from veloxchem.inputparser import unparse_input, read_unparsed_input_from_hdf5
 from veloxchem.errorhandler import VeloxChemError
 
@@ -170,6 +171,113 @@ class TestScfDriverMiscellaneous:
             assert third_drv._ref_mol_orbs is not None
             assert third_results["scf_energy"] == pytest.approx(
                 first_results["scf_energy"], abs=1.0e-10)
+
+    @staticmethod
+    def get_hi_and_basis(label, use_ecp):
+
+        molecule = Molecule.read_molecule_string("""H   0.000   0.000   0.000
+               I   0.000   0.000   1.610""")
+        basis = MolecularBasis.read(molecule,
+                                    label,
+                                    ostream=None,
+                                    use_ecp=use_ecp)
+
+        return molecule, basis
+
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_use_ecp_checkpoint_and_restart(self, tmp_path, ri):
+
+        filename = str(tmp_path / 'hi_use_ecp')
+        checkpoint_file = Path(f'{filename}_scf.h5')
+
+        # To avoid inconsistency across MPI ranks
+        comm = MPI.COMM_WORLD
+        filename = comm.bcast(filename, root=mpi_master())
+        checkpoint_file = comm.bcast(checkpoint_file, root=mpi_master())
+
+        def set_filename(drv):
+            drv.filename = filename
+
+        molecule, ecp_basis = self.get_hi_and_basis('sto-3g', 'yes')
+        first_drv, first_results = self.run_hf_scf(molecule, ecp_basis, ri,
+                                                   set_filename)
+        assert first_results is not None
+        assert not first_drv.restart
+
+        # the basis set read back from the checkpoint file has the ECP that
+        # use_ecp: yes gave it
+        if self.is_master():
+            new_molecule_not_used, new_basis = read_molecule_and_basis(
+                str(checkpoint_file))
+            assert new_basis.get_number_of_ecp_core_electrons() == [0, 28]
+            assert new_basis == ecp_basis
+
+        # the same ECP: the checkpoint is used
+        second_drv, second_results = self.run_hf_scf(molecule, ecp_basis, ri,
+                                                     set_filename)
+        assert second_drv.restart
+        if self.is_master():
+            assert second_results['scf_energy'] == pytest.approx(
+                first_results['scf_energy'], abs=1.0e-10)
+
+        # use_ecp changed: the checkpoint is not used
+        molecule, ae_basis = self.get_hi_and_basis('sto-3g', 'no')
+        third_drv, third_results = self.run_hf_scf(molecule, ae_basis, ri,
+                                                   set_filename)
+        assert third_results is not None
+        assert not third_drv.restart
+
+    def test_read_molecule_and_basis_without_ecp_core_electrons(self, tmp_path):
+
+        # a file written before ecp_core_electrons was stored is read as with
+        # use_ecp: auto
+        if not self.is_master():
+            return
+
+        molecule, basis = self.get_hi_and_basis('def2-svp', 'auto')
+        fname = str(tmp_path / 'hi_without_ecp_core_electrons.h5')
+        create_hdf5(fname, molecule, basis, 'HF', '')
+        with h5py.File(fname, 'a') as hf:
+            del hf['ecp_core_electrons']
+
+        new_molecule_not_used, new_basis = read_molecule_and_basis(fname)
+        assert new_basis.get_number_of_ecp_core_electrons() == [0, 28]
+        assert new_basis == basis
+
+        # the ECP core electrons are not compared for such a file
+        for ecp_core_electrons in ([0, 28], [0, 0]):
+            assert MolecularOrbitals.match_hdf5(
+                fname,
+                molecule.get_element_ids(),
+                'DEF2-SVP',
+                'restricted',
+                ecp_core_electrons=ecp_core_electrons)
+
+        # they are compared for a file that has them
+        create_hdf5(fname, molecule, basis, 'HF', '')
+        for ecp_core_electrons, match in (([0, 28], True), ([0, 0], False)):
+            assert MolecularOrbitals.match_hdf5(
+                fname,
+                molecule.get_element_ids(),
+                'DEF2-SVP',
+                'restricted',
+                ecp_core_electrons=ecp_core_electrons) == match
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_read_molecule_and_basis_ecp_core_electrons_mismatch(
+            self, tmp_path):
+
+        # no use_ecp value gives a def2 basis set without the ECP of iodine
+        molecule, basis = self.get_hi_and_basis('def2-svp', 'auto')
+        fname = str(tmp_path / 'hi_ecp_core_electrons_mismatch.h5')
+        create_hdf5(fname, molecule, basis, 'HF', '')
+        with h5py.File(fname, 'a') as hf:
+            hf['ecp_core_electrons'][...] = [0, 0]
+
+        with pytest.raises(VeloxChemError,
+                           match='do not match the basis set DEF2-SVP'):
+            read_molecule_and_basis(fname)
 
     @pytest.mark.parametrize('ri', [False, True])
     def test_explicit_checkpoint_file_overrides_filename(self, tmp_path, ri):

@@ -35,7 +35,7 @@ from os import environ
 from pathlib import Path
 
 from .errorhandler import assert_msg_critical
-from .inputparser import InputParser
+from .inputparser import InputParser, parse_bool
 from .outputstream import OutputStream
 from .veloxchemlib import AtomBasis
 from .veloxchemlib import BasisFunction
@@ -439,13 +439,55 @@ def _get_atom_bas_label(basis_name,
     return atom_bas_label
 
 
+def _parse_use_ecp(use_ecp):
+    """
+    Parses the use_ecp option of MolecularBasis.read.
+
+    :param use_ecp:
+        'auto', or a boolean given as True/False or as a string that
+        parse_bool accepts ('yes', 'no', 'true', 'false', 'y', 'n').
+
+    :return:
+        'auto', True or False.
+    """
+
+    if isinstance(use_ecp, str) and use_ecp.strip().lower() == 'auto':
+        return 'auto'
+
+    return parse_bool(use_ecp.strip() if isinstance(use_ecp, str) else use_ecp)
+
+
+def _atom_uses_def2_ecp(atom_bas_label, use_ecp):
+    """
+    Determines whether an atom of an element from Rb on is given DEF2-ECP.
+
+    :param atom_bas_label:
+        The basis set label of the atom, in upper case.
+    :param use_ecp:
+        'auto', True or False, as returned by _parse_use_ecp.
+
+    :return:
+        Whether the atom is given DEF2-ECP.
+    """
+
+    # A def2 basis set for elements from Rb on was made for DEF2-ECP and
+    # describes only the electrons outside its core. An ANO basis set is
+    # all-electron.
+    if atom_bas_label.startswith('DEF2-'):
+        return True
+    if atom_bas_label.startswith('ANO-'):
+        return False
+    return (use_ecp is True)
+
+
 @staticmethod
 def _MolecularBasis_read(molecule,
                          basis_name,
                          basis_path='.',
                          ostream=None,
                          verbose=False,
-                         auxiliary_basis=False):
+                         auxiliary_basis=False,
+                         use_ecp='auto'):
     """
     Reads AO basis set from file for given molecule.
 
@@ -464,6 +506,14 @@ def _MolecularBasis_read(molecule,
         one of the resolution of the identity. Every atom is then given the
         named basis set, and the basis set labels of the atoms in the molecule,
         which name their orbital basis sets, are not applied.
+    :param use_ecp:
+        Whether atoms from Rb on are given DEF2-ECP. 'auto' gives it to the
+        atoms with a def2 basis set. True (or 'yes') also gives it to the
+        atoms with other basis sets, except ANO basis sets. False (or 'no')
+        gives it to no other atoms. Atoms with a def2 basis set always get
+        DEF2-ECP and atoms with an ANO basis set never do; a warning is
+        printed when this overrides True or False. An auxiliary basis set
+        never gets DEF2-ECP.
 
     :return:
         The molecular basis set.
@@ -475,6 +525,8 @@ def _MolecularBasis_read(molecule,
         else:
             ostream = OutputStream(None)
 
+    use_ecp = _parse_use_ecp(use_ecp)
+
     basis_dict = {}
 
     atom_basis_labels = []
@@ -484,19 +536,36 @@ def _MolecularBasis_read(molecule,
         atom_basis_labels.append(bas_label)
         atom_basis_elements.append(bas_elem)
 
-    # need to check whether there are atoms that requires ECP
-    # for now hard-code for elem_id >= 37 for DEF2-ECP
-    # An auxiliary (fitting) basis set is not given the ECP, which belongs to
-    # the orbital basis set it is used with.
-    need_def2_ecp = False
+    # DEF2-ECP has entries from Rb (Z = 37) on. An auxiliary (fitting) basis
+    # set is not given the ECP, which belongs to the orbital basis set it is
+    # used with. Dummy and ghost atoms have identifier 0 and get no ECP.
     ecp_elem_id_mininum = 37
+    def2_ecp_per_atom = []
+    overridden_labels = []
     for idx, elem_id in enumerate(molecule.get_identifiers()):
+        if auxiliary_basis or elem_id < ecp_elem_id_mininum:
+            def2_ecp_per_atom.append(False)
+            continue
         atom_bas_label = _get_atom_bas_label(basis_name, atom_basis_labels, idx,
                                              auxiliary_basis)
-        if (not auxiliary_basis) and (elem_id >= ecp_elem_id_mininum) and (
-                atom_bas_label.startswith('DEF2-')):
-            need_def2_ecp = True
-            break
+        gets_def2_ecp = _atom_uses_def2_ecp(atom_bas_label, use_ecp)
+        def2_ecp_per_atom.append(gets_def2_ecp)
+        # use_ecp is 'auto', True or False (from _parse_use_ecp); a True or
+        # False that the basis set overrides is reported below
+        if (use_ecp != 'auto' and gets_def2_ecp != use_ecp and
+                atom_bas_label not in overridden_labels):
+            overridden_labels.append(atom_bas_label)
+    need_def2_ecp = any(def2_ecp_per_atom)
+
+    for label in overridden_labels:
+        if use_ecp:
+            ostream.print_warning(
+                f'use_ecp: yes does not apply to {label}; DEF2-ECP is not used')
+        else:
+            ostream.print_warning(
+                f'use_ecp: no does not apply to {label}; DEF2-ECP is used')
+    if overridden_labels:
+        ostream.print_blank()
 
     # read atom basis sets defined in molecule
     for atom_bas_label in set(atom_basis_labels):
@@ -538,10 +607,12 @@ def _MolecularBasis_read(molecule,
             atom_basis = _read_atom_basis(basis_dict[atom_bas_label][basis_key],
                                           basis_elem_id, atom_bas_label)
 
-        if need_def2_ecp and (elem_id >= ecp_elem_id_mininum) and (
-                atom_bas_label.startswith('DEF2-')):
+        if def2_ecp_per_atom[idx]:
             elem_name = atom_basis_elements[idx]
             ecp_key = 'atomecp_{}'.format(elem_name.lower())
+            assert_msg_critical(
+                ecp_key in basis_dict['DEF2-ECP'],
+                f'MolecularBasis.read: DEF2-ECP has no ECP for {elem_name}')
             atom_ecp = _read_atom_ecp(basis_dict['DEF2-ECP'][ecp_key], elem_id,
                                       'DEF2-ECP')
             atom_basis.set_ecp_potential(atom_ecp)
@@ -559,7 +630,8 @@ def _MolecularBasis_read_dict(molecule,
                               basis_name,
                               basis_dict,
                               basis_path='.',
-                              ostream=None):
+                              ostream=None,
+                              use_ecp='auto'):
     """
     Reads AO basis set from file for given molecule, with the basis sets of
     selected atoms given in a dictionary.
@@ -576,6 +648,8 @@ def _MolecularBasis_read_dict(molecule,
         Path to the basis set.
     :param ostream:
         The output stream.
+    :param use_ecp:
+        Whether atoms from Rb on are given DEF2-ECP, as in MolecularBasis.read.
 
     :return:
         The molecular basis set.
@@ -594,7 +668,8 @@ def _MolecularBasis_read_dict(molecule,
     return MolecularBasis.read(labelled_molecule,
                                basis_name,
                                basis_path=basis_path,
-                               ostream=ostream)
+                               ostream=ostream,
+                               use_ecp=use_ecp)
 
 
 @staticmethod
