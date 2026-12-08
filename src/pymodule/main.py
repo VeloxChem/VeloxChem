@@ -999,10 +999,13 @@ def _main_body():
         if task.molecule.number_of_atoms() == 0:
             molecules = chg_drv.read_multiple_molecules()
             basis_name = task.input_dict['method_settings']['basis'].upper()
+            basis_path = task.input_dict['method_settings'].get(
+                'basis_path', '.')
             use_ecp = task.input_dict['method_settings'].get('use_ecp', 'auto')
             basis_sets = [
                 MolecularBasis.read(mol,
                                     basis_name,
+                                    basis_path,
                                     verbose=False,
                                     use_ecp=use_ecp) for mol in molecules
             ]
