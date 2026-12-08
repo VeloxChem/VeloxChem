@@ -868,7 +868,11 @@ class ScfDriver:
                 molecule.get_element_ids(),
                 basis.get_label(),
                 self.scf_type,
-                ecp_core_electrons=basis.get_number_of_ecp_core_electrons())
+                ecp_core_electrons=basis.get_number_of_ecp_core_electrons(),
+                atom_basis_names=[
+                    basis.basis_sets()[i].get_name()
+                    for i in basis.basis_sets_indices()
+                ])
 
         # check molecule
         molecule_sanity_check(molecule, self.scf_type)
@@ -1621,7 +1625,8 @@ class ScfDriver:
                             nuclear_charges,
                             basis_set,
                             scf_type,
-                            ecp_core_electrons=None):
+                            ecp_core_electrons=None,
+                            atom_basis_names=None):
         """
         Validates the checkpoint file by checking nuclear charges, basis set,
         ECP core electrons and SCF type.
@@ -1639,6 +1644,9 @@ class ScfDriver:
         :param ecp_core_electrons:
             The number of ECP core electrons of each atom, or None to not
             compare them.
+        :param atom_basis_names:
+            The basis set name of each atom, for a legacy file without
+            ecp_core_electrons, or None to not check such a file.
 
         :return:
             Validity of the checkpoint file.
@@ -1655,7 +1663,8 @@ class ScfDriver:
                     nuclear_charges,
                     basis_set,
                     scf_type,
-                    ecp_core_electrons=ecp_core_electrons)
+                    ecp_core_electrons=ecp_core_electrons,
+                    atom_basis_names=atom_basis_names)
 
         valid = self.comm.bcast(valid, root=mpi_master())
 

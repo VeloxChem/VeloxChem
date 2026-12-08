@@ -227,6 +227,51 @@ class TestScfDriverMiscellaneous:
         assert third_results is not None
         assert not third_drv.restart
 
+    @pytest.mark.parametrize('basis_dict', [{}, {'1': 'def2-svp'}])
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_use_ecp_legacy_checkpoint_not_used(self, tmp_path, basis_dict, ri):
+
+        # A checkpoint file without ecp_core_electrons, written with STO-3G
+        # on iodine and no ECP, is not used for an SCF with use_ecp: yes.
+        # basis_dict gives hydrogen def2-svp (MIXED-BASIS-SETS).
+        filename = str(tmp_path / 'hi_legacy')
+        checkpoint_file = Path(f'{filename}_scf.h5')
+
+        # To avoid inconsistency across MPI ranks
+        comm = MPI.COMM_WORLD
+        filename = comm.bcast(filename, root=mpi_master())
+        checkpoint_file = comm.bcast(checkpoint_file, root=mpi_master())
+
+        def set_filename(drv):
+            drv.filename = filename
+
+        molecule, basis_not_used = self.get_hi_and_basis('sto-3g', 'auto')
+        ae_basis = MolecularBasis.read_dict(molecule,
+                                            'sto-3g',
+                                            basis_dict,
+                                            ostream=None)
+        assert ae_basis.get_number_of_ecp_core_electrons() == [0, 0]
+        first_drv_not_used, first_results = self.run_hf_scf(
+            molecule, ae_basis, ri, set_filename)
+        assert first_results is not None
+
+        if self.is_master():
+            with h5py.File(checkpoint_file, 'a') as hf:
+                del hf['ecp_core_electrons']
+        comm.barrier()
+
+        ecp_basis = MolecularBasis.read_dict(molecule,
+                                             'sto-3g',
+                                             basis_dict,
+                                             ostream=None,
+                                             use_ecp='yes')
+        assert ecp_basis.get_number_of_ecp_core_electrons() == [0, 28]
+        assert ecp_basis.get_label() == ae_basis.get_label()
+        second_drv, second_results = self.run_hf_scf(molecule, ecp_basis, ri,
+                                                     set_filename)
+        assert second_results is not None
+        assert not second_drv.restart
+
     def test_read_molecule_and_basis_without_ecp_core_electrons(self, tmp_path):
 
         # a file written before ecp_core_electrons was stored is read as with
@@ -244,14 +289,71 @@ class TestScfDriverMiscellaneous:
         assert new_basis.get_number_of_ecp_core_electrons() == [0, 28]
         assert new_basis == basis
 
-        # the ECP core electrons are not compared for such a file
-        for ecp_core_electrons in ([0, 28], [0, 0]):
-            assert MolecularOrbitals.match_hdf5(
+        def match_without_ecp_core_electrons(fname,
+                                             label,
+                                             current_basis,
+                                             with_names=True):
+            names = [
+                current_basis.basis_sets()[i].get_name()
+                for i in current_basis.basis_sets_indices()
+            ]
+            return MolecularOrbitals.match_hdf5(
                 fname,
                 molecule.get_element_ids(),
-                'DEF2-SVP',
+                label,
                 'restricted',
-                ecp_core_electrons=ecp_core_electrons)
+                ecp_core_electrons=(
+                    current_basis.get_number_of_ecp_core_electrons()),
+                atom_basis_names=(names if with_names else None))
+
+        # with a def2 basis set such a file matches under every use_ecp value
+        for use_ecp in ('auto', 'yes', 'no'):
+            molecule, current_basis = self.get_hi_and_basis('def2-svp', use_ecp)
+            assert match_without_ecp_core_electrons(fname, 'DEF2-SVP',
+                                                    current_basis)
+
+        # with a basis set that is not def2 such a file had no ECP
+        molecule, ae_basis = self.get_hi_and_basis('sto-3g', 'auto')
+        ae_fname = str(tmp_path / 'hi_sto3g_without_ecp_core_electrons.h5')
+        create_hdf5(ae_fname, molecule, ae_basis, 'HF', '')
+        with h5py.File(ae_fname, 'a') as hf:
+            del hf['ecp_core_electrons']
+        for use_ecp, match in (('auto', True), ('yes', False), ('no', True)):
+            molecule, current_basis = self.get_hi_and_basis('sto-3g', use_ecp)
+            assert match_without_ecp_core_electrons(ae_fname, 'STO-3G',
+                                                    current_basis) == match
+
+        # without atom_basis_names such a file is accepted
+        molecule, ecp_basis = self.get_hi_and_basis('sto-3g', 'yes')
+        assert match_without_ecp_core_electrons(ae_fname,
+                                                'STO-3G',
+                                                ecp_basis,
+                                                with_names=False)
+
+        # with MIXED-BASIS-SETS the basis set of each atom decides: an ECP on
+        # iodine matches with def2-svp on iodine, not with sto-3g
+        mixed_basis = MolecularBasis.read_dict(molecule,
+                                               'sto-3g', {'2': 'def2-svp'},
+                                               ostream=None)
+        assert mixed_basis.get_label() == 'MIXED-BASIS-SETS'
+        mixed_fname = str(tmp_path / 'hi_mixed_without_ecp_core_electrons.h5')
+        create_hdf5(mixed_fname, molecule, mixed_basis, 'HF', '')
+        with h5py.File(mixed_fname, 'a') as hf:
+            del hf['ecp_core_electrons']
+        for basis_dict, use_ecp, match in (
+            ({'2': 'def2-svp'}, 'yes', True),
+            ({'1': 'def2-svp'}, 'auto', True),
+            ({'1': 'def2-svp'}, 'yes', False),
+        ):
+            current_basis = MolecularBasis.read_dict(molecule,
+                                                     'sto-3g',
+                                                     basis_dict,
+                                                     ostream=None,
+                                                     use_ecp=use_ecp)
+            assert current_basis.get_label() == 'MIXED-BASIS-SETS'
+            assert match_without_ecp_core_electrons(mixed_fname,
+                                                    'MIXED-BASIS-SETS',
+                                                    current_basis) == match
 
         # they are compared for a file that has them
         create_hdf5(fname, molecule, basis, 'HF', '')

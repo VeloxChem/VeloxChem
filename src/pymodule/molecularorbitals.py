@@ -620,7 +620,8 @@ class MolecularOrbitals:
                    basis_set,
                    scf_type,
                    label='',
-                   ecp_core_electrons=None):
+                   ecp_core_electrons=None,
+                   atom_basis_names=None):
         """
         Checks if the hdf5 file matches the given nuclear charges and basis set.
 
@@ -638,6 +639,9 @@ class MolecularOrbitals:
         :param ecp_core_electrons:
             The number of ECP core electrons of each atom, or None to not
             compare them.
+        :param atom_basis_names:
+            The basis set name of each atom, for a legacy file without
+            ecp_core_electrons, or None to not check such a file.
 
         :return:
             Whether the hdf5 file matches the given nuclear charges and basis set.
@@ -662,15 +666,25 @@ class MolecularOrbitals:
             h5_basis_set = hf.get('basis_set')[0].decode('utf-8')
             match_basis_set = (h5_basis_set.upper() == basis_set.upper())
 
-        # A file without ecp_core_electrons was written before use_ecp existed
-        # and is accepted, as before.
         match_ecp = True
-        if ecp_core_electrons is not None and 'ecp_core_electrons' in hf:
-            h5_ecp_core_electrons = np.array(hf.get('ecp_core_electrons'))
-            ref_ecp_core_electrons = np.array(ecp_core_electrons)
-            match_ecp = (
-                h5_ecp_core_electrons.shape == ref_ecp_core_electrons.shape and
-                (h5_ecp_core_electrons == ref_ecp_core_electrons).all())
+        if ecp_core_electrons is not None:
+            if 'ecp_core_electrons' in hf:
+                h5_ecp_core_electrons = np.array(hf.get('ecp_core_electrons'))
+                ref_ecp_core_electrons = np.array(ecp_core_electrons)
+                match_ecp = (h5_ecp_core_electrons.shape
+                             == ref_ecp_core_electrons.shape and
+                             (h5_ecp_core_electrons
+                              == ref_ecp_core_electrons).all())
+            elif atom_basis_names is not None:
+                # Prevent an ECP mismatch with a legacy checkpoint file
+                # without ecp_core_electrons, as in a rerun with use_ecp 'yes'
+                # and a heavy element with a non-def2 basis set.
+                names_with_ecp = [
+                    name for name, n_core in zip(
+                        atom_basis_names, ecp_core_electrons) if n_core > 0
+                ]
+                match_ecp = all(
+                    name.upper().startswith('DEF2-') for name in names_with_ecp)
 
         match_scf_type = False
         if (prefix + 'scf_type') in hf:

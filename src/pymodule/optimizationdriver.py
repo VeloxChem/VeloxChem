@@ -298,7 +298,11 @@ class OptimizationDriver:
                     molecule.get_element_ids(),
                     basis.get_label(),
                     self.grad_drv.scf_driver.scf_type,
-                    ecp_core_electrons=basis.get_number_of_ecp_core_electrons())
+                    ecp_core_electrons=basis.get_number_of_ecp_core_electrons(),
+                    atom_basis_names=[
+                        basis.basis_sets()[i].get_name()
+                        for i in basis.basis_sets_indices()
+                    ])
                 if valid_chkpnt:
                     if self.rank == mpi_master():
                         molecule, basis = read_molecule_and_basis(
