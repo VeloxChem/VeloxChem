@@ -515,9 +515,17 @@ def _MolecularBasis_read(molecule,
         printed when this overrides True or False. An auxiliary basis set
         never gets DEF2-ECP.
 
+    When no output stream is given and verbose is False, only these warnings
+    are printed, to standard output; an output stream created with
+    OutputStream(None) prints nothing.
+
     :return:
         The molecular basis set.
     """
+
+    # A use_ecp that the basis set overrides is reported even without an
+    # output stream, since the basis set then differs from the one asked for.
+    print_warnings = (ostream is None and not verbose)
 
     if ostream is None:
         if verbose:
@@ -559,11 +567,14 @@ def _MolecularBasis_read(molecule,
 
     for label in overridden_labels:
         if use_ecp:
-            ostream.print_warning(
+            warn_msg = (
                 f'use_ecp: yes does not apply to {label}; DEF2-ECP is not used')
         else:
-            ostream.print_warning(
-                f'use_ecp: no does not apply to {label}; DEF2-ECP is used')
+            warn_msg = f'use_ecp: no does not apply to {label}; DEF2-ECP is used'
+        if print_warnings:
+            print(f'* Warning * MolecularBasis.read: {warn_msg}')
+        else:
+            ostream.print_warning(warn_msg)
     if overridden_labels:
         ostream.print_blank()
 
@@ -647,16 +658,13 @@ def _MolecularBasis_read_dict(molecule,
     :param basis_path:
         Path to the basis set.
     :param ostream:
-        The output stream.
+        The output stream, or None as in MolecularBasis.read.
     :param use_ecp:
         Whether atoms from Rb on are given DEF2-ECP, as in MolecularBasis.read.
 
     :return:
         The molecular basis set.
     """
-
-    if ostream is None:
-        ostream = OutputStream(None)
 
     # MolecularBasis.read takes the basis set labels of the atoms from the
     # molecule; a copy of the molecule is given the basis sets in basis_dict

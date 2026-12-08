@@ -266,7 +266,7 @@ class TestScfDriverMiscellaneous:
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')
     def test_read_molecule_and_basis_ecp_core_electrons_mismatch(
-            self, tmp_path):
+            self, tmp_path, capsys):
 
         # no use_ecp value gives a def2 basis set without the ECP of iodine
         molecule, basis = self.get_hi_and_basis('def2-svp', 'auto')
@@ -275,9 +275,13 @@ class TestScfDriverMiscellaneous:
         with h5py.File(fname, 'a') as hf:
             hf['ecp_core_electrons'][...] = [0, 0]
 
+        capsys.readouterr()
         with pytest.raises(VeloxChemError,
                            match='do not match the basis set DEF2-SVP'):
             read_molecule_and_basis(fname)
+
+        # the trial reads, including use_ecp: no on DEF2-SVP, print nothing
+        assert 'Warning' not in capsys.readouterr().out
 
     @pytest.mark.parametrize('ri', [False, True])
     def test_explicit_checkpoint_file_overrides_filename(self, tmp_path, ri):

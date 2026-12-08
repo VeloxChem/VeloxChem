@@ -1089,6 +1089,33 @@ class TestMolecularBasis:
             assert 'Atomic Basis' in out
             assert 'Warning' not in out
 
+    def test_read_use_ecp_warnings_without_ostream(self, capsys):
+
+        mol = self.get_hi()
+
+        # without an output stream, only the warnings are printed, to
+        # standard output
+        MolecularBasis.read(mol, 'def2-svp', use_ecp='no')
+        out = capsys.readouterr().out
+        assert ('* Warning * MolecularBasis.read: use_ecp: no does not apply '
+                'to DEF2-SVP; DEF2-ECP is used') in out
+        assert 'Reading basis set' not in out
+
+        # read_dict passes no output stream on to read
+        MolecularBasis.read_dict(mol, 'ano-rcc-mb', {}, use_ecp='yes')
+        out = capsys.readouterr().out
+        assert ('* Warning * MolecularBasis.read: use_ecp: yes does not apply '
+                'to ANO-RCC-MB; DEF2-ECP is not used') in out
+
+        # nothing is printed when use_ecp is followed, or with an output
+        # stream created with OutputStream(None)
+        MolecularBasis.read(mol, 'def2-svp', use_ecp='yes')
+        MolecularBasis.read(mol,
+                            'def2-svp',
+                            ostream=OutputStream(None),
+                            use_ecp='no')
+        assert capsys.readouterr().out == ''
+
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')
     def test_read_use_ecp_invalid(self):

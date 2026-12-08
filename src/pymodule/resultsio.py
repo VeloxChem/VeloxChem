@@ -39,6 +39,7 @@ from ._version import __version__
 from .errorhandler import assert_msg_critical
 from .molecule import Molecule
 from .molecularbasis import MolecularBasis
+from .outputstream import OutputStream
 
 
 def _get_atomic_property_description(label, key):
@@ -652,7 +653,8 @@ def read_molecule_and_basis(fname):
         # A file without ecp_core_electrons was written before use_ecp
         # existed, when only def2 basis sets got DEF2-ECP ('auto'). Otherwise
         # the basis set is read with the use_ecp value that gives the stored
-        # ECP core electrons.
+        # ECP core electrons. A trial read prints no warning about a use_ecp
+        # that the basis set overrides.
         if "ecp_core_electrons" in h5f:
             ecp_core_electrons = [
                 int(x) for x in np.array(h5f.get("ecp_core_electrons"))
@@ -661,7 +663,7 @@ def read_molecule_and_basis(fname):
             for use_ecp in ('auto', 'yes', 'no'):
                 trial_basis = MolecularBasis.read(molecule,
                                                   basis_set_label,
-                                                  verbose=False,
+                                                  ostream=OutputStream(None),
                                                   use_ecp=use_ecp)
                 if (trial_basis.get_number_of_ecp_core_electrons() ==
                         ecp_core_electrons):
