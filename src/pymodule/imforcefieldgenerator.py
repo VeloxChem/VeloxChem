@@ -57,6 +57,7 @@ from .molecularbasis import MolecularBasis
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .impermutations import mirror_relabelling
+from .imbaseline import NO_BASELINE, check_database_baseline
 from .imdatabasepointcollecter import IMDatabasePointCollecter
 from .mmforcefieldgenerator import MMForceFieldGenerator
 from .conformergenerator import ConformerGenerator
@@ -99,13 +100,11 @@ class IMForceFieldGenerator:
         - drivers: {'gs': (energy, gradient, Hessian driver), 'es': None}.
         - sampling_driver: {'gs': the xTB triple of the sampling pre-screen}
           (the ground-state triple itself for XtbDriver).
-        - delta_baseline: None (default) or an XtbDriver: delta learning.
-          The datapoints hold E_QM - E_xTB with its gradient and Hessian,
-          and every interpolation adds the xTB energy and gradient back
-          (InterpolationDriver.delta_baseline); weights and Taylor models
-          are unchanged. Needs an existing database that holds QM - xTB
-          (convert_database_to_delta; the seed stage computes QM data
-          only), and use_opt_confidence_radius[0] = False.
+        - baseline: an MSIBaseline (imbaseline.py). Default NoBaseline, the
+          direct MSI. Delta MSI: baseline = DeltaBaseline(XtbDriver)
+          (imdeltabaseline.py); an existing database of another baseline is
+          refused before any QM, and so are the seed stage and the
+          confidence-radius fit if the baseline does not support them.
         - gs_basis_set_label: Basis set of the ground state. Default:
           'def2-svp' (ignored by xTB).
         - es_basis_set_label: Basis set of excited states (not used).
@@ -357,6 +356,7 @@ class IMForceFieldGenerator:
         'sampling_structures': 'The seed structures come from the conformer generator (add_conformal_structures).',
         'datafile': 'The database files are given to set_up_the_system (imforcefieldfiles).',
         'density_of_datapoints': 'The number of datapoints per root is states_data_point_density.',
+        'delta_baseline': 'Use baseline = DeltaBaseline(XtbDriver) (imdeltabaseline.py).',
     }
 
     # keys of sampling_settings read by the xTB pre-screening of the collector
@@ -528,8 +528,8 @@ class IMForceFieldGenerator:
         self.sampling_imforcefieldfiles = None
         self.sampling_states_interpolation_settings = {root: None for root in roots_to_follow}
 
-        # delta learning: the xTB baseline of the interpolation (None: off)
-        self.delta_baseline = None
+        # the baseline of the interpolation (NoBaseline: the direct MSI), see the class docstring
+        self.baseline = NO_BASELINE
         # well-tempered metadynamics of the construction dynamics (layout in the class docstring)
         self.metadynamics_settings = None
 
@@ -1440,180 +1440,6 @@ class IMForceFieldGenerator:
 
             samp_dp.write_hdf5(sampling_file, label)
 
-    def _delta_baseline_label(self):
-        """
-        The label of delta_baseline stored in a delta database, e.g.
-        'xtb:gfn2', or None without delta learning.
-        """
-
-        if self.delta_baseline is None:
-            return None
-        return f'xtb:{self.delta_baseline.get_method()}'
-
-    def _check_delta_database(self, datafile):
-        """
-        Checks before any QM that the database matches delta_baseline (file
-        attribute 'msi_delta_baseline', written by convert_database_to_delta;
-        absent in a QM database). With delta learning, also that
-        delta_baseline is an XtbDriver, the confidence-radius fit is off and
-        the database exists.
-
-        :param datafile:
-            The database file.
-        """
-
-        if self.delta_baseline is not None:
-            assert_msg_critical(
-                isinstance(self.delta_baseline, XtbDriver),
-                'IMForceFieldGenerator: delta_baseline must be an XtbDriver '
-                f'(got {type(self.delta_baseline).__name__}).')
-            assert_msg_critical(
-                not self.use_opt_confidence_radius[0],
-                'IMForceFieldGenerator: delta_baseline is not supported with the '
-                'confidence-radius fit; set use_opt_confidence_radius[0] = False.')
-            assert_msg_critical(
-                Path(datafile).is_file(),
-                f'IMForceFieldGenerator: delta_baseline needs an existing database ({datafile}) '
-                'that holds QM - baseline: the seed stage computes QM data only. Convert a seed '
-                'database with convert_database_to_delta.')
-        if not Path(datafile).is_file():
-            return
-        with h5py.File(datafile, 'r') as h5f:
-            stored = h5f.attrs.get('msi_delta_baseline', None)
-        if isinstance(stored, bytes):
-            stored = stored.decode('utf-8')
-        assert_msg_critical(
-            stored == self._delta_baseline_label(),
-            f'IMForceFieldGenerator: the database {datafile} holds '
-            f"{'QM data' if stored is None else 'QM - ' + str(stored)}, but delta_baseline is "
-            f'{self._delta_baseline_label()}. Set delta_baseline to the baseline of the database, '
-            'or convert a QM database with convert_database_to_delta (into a new file).')
-
-    def convert_database_to_delta(self, source_file, target_file, molecule):
-        """
-        Writes a copy of a QM database for delta learning with delta_baseline:
-        every datapoint gets E - E_b, g - g_b and H - H_b of the baseline at its
-        geometry, in the metric in which the point stores its Cartesian
-        gradient and Hessian (mass-weighted or not), and new internal gradient
-        and Hessian. Geometry, z-matrix, important coordinates and confidence
-        radius are copied, and so are the file attributes; the attribute
-        'msi_delta_baseline' names the baseline. source_file is not changed,
-        target_file must not exist. Call it before set_up_the_system, which
-        then reads the z-matrix from target_file.
-
-        :param source_file:
-            The QM database.
-        :param target_file:
-            The new delta database.
-        :param molecule:
-            The molecule (atom labels, charge and multiplicity of the points).
-
-        :return:
-            The number of converted datapoints.
-        """
-
-        assert_msg_critical(
-            isinstance(self.delta_baseline, XtbDriver),
-            'IMForceFieldGenerator: convert_database_to_delta needs delta_baseline '
-            '(an XtbDriver).')
-        source = Path(source_file).resolve()
-        target = Path(target_file).resolve()
-        assert_msg_critical(source.is_file(), f'IMForceFieldGenerator: database {source} not found.')
-        assert_msg_critical(
-            not target.exists(),
-            f'IMForceFieldGenerator: {target} exists; convert_database_to_delta writes a new file.')
-
-        with h5py.File(source, 'r') as h5f:
-            file_attrs = dict(h5f.attrs)
-            keys = list(h5f.keys())
-        assert_msg_critical(
-            'msi_delta_baseline' not in file_attrs,
-            f'IMForceFieldGenerator: {source} holds QM - {file_attrs.get("msi_delta_baseline")} already.')
-
-        # the bond mode of the database, from the names of the energy datasets
-        modes = set()
-        for key in keys:
-            for mode in ('rinv', 'eq', 'r'):
-                if key.endswith(f'_{mode}_dihedral_energy'):
-                    modes.add(mode)
-                    break
-        assert_msg_critical(
-            len(modes) == 1,
-            f'IMForceFieldGenerator: {source} needs datapoints of one bond mode (found {sorted(modes)}).')
-        mode = modes.pop()
-        settings = {'use_inverse_bond_length': mode == 'rinv', 'use_eq_bond_length': mode == 'eq',
-                    'imforcefield_file': str(source)}
-
-        reader = InterpolationDriver(ostream=self.ostream)
-        reader.update_settings(settings)
-        labels, _ = reader.read_labels()
-        labels = sorted(labels, key=lambda x: int(x.split('_')[1]))
-
-        atom_labels = molecule.get_labels()
-        masses = molecule.get_masses().copy()
-        inv_sqrt_masses = 1.0 / np.sqrt(np.repeat(masses, 3))
-        hessian_driver = XtbHessianDriver(self.delta_baseline)
-        baseline_ostream = self.delta_baseline.ostream
-
-        self.ostream.print_info(
-            f'Converting {len(labels)} datapoints of {source} to QM - {self._delta_baseline_label()} '
-            f'({target})')
-        self.ostream.flush()
-
-        for label in labels:
-            point = InterpolationDatapoint()
-            point.update_settings(settings)
-            point.read_hdf5(source, label)
-
-            coordinates = np.asarray(point.cartesian_coordinates, dtype=np.float64).reshape(-1, 3)
-            assert_msg_critical(
-                coordinates.shape[0] == len(atom_labels),
-                f'IMForceFieldGenerator: {label} has {coordinates.shape[0]} atoms, the molecule '
-                f'{len(atom_labels)}.')
-            point_molecule = Molecule(atom_labels, coordinates, 'au')
-            point_molecule.set_charge(molecule.get_charge())
-            point_molecule.set_multiplicity(molecule.get_multiplicity())
-
-            baseline_ostream.mute()
-            try:
-                self.delta_baseline.compute(point_molecule)
-                energy_b = float(self.delta_baseline.get_energy())
-                gradient_b = np.array(self.delta_baseline.get_gradient(), dtype=np.float64).reshape(-1)
-                hessian_driver.compute(point_molecule)
-                hessian_b = np.array(hessian_driver.hessian, dtype=np.float64)
-            finally:
-                baseline_ostream.unmute()
-
-            # the metric of the stored Cartesian gradient and Hessian
-            with h5py.File(source, 'r') as h5f:
-                mass_weighted = bool(h5f[point.point_label + '_cartesian_gradient'].attrs.get(
-                    'mass_weighted', False))
-            weights = inv_sqrt_masses if mass_weighted else np.ones_like(inv_sqrt_masses)
-            point.inv_sqrt_masses = inv_sqrt_masses if mass_weighted else None
-
-            ndof = gradient_b.size
-            gradient_shape = np.shape(point.gradient)
-            hessian_shape = np.shape(point.hessian)
-            point.energy = float(point.energy) - energy_b
-            point.gradient = (np.asarray(point.gradient, dtype=np.float64).reshape(-1) -
-                              weights * gradient_b).reshape(gradient_shape)
-            point.hessian = (np.asarray(point.hessian, dtype=np.float64).reshape(ndof, ndof) -
-                             (weights[:, None] * hessian_b.reshape(ndof, ndof)) *
-                             weights[None, :]).reshape(hessian_shape)
-            point.internal_coordinates = None
-            point.transform_gradient_and_hessian()
-            point.write_hdf5(target, label)
-
-        with h5py.File(target, 'a') as h5f:
-            for key, value in file_attrs.items():
-                h5f.attrs[key] = value
-            h5f.attrs['msi_delta_baseline'] = self._delta_baseline_label()
-
-        self.ostream.print_info(f'Wrote {len(labels)} datapoints (QM - baseline) to {target}')
-        self.ostream.flush()
-
-        return len(labels)
-
     def _write_database_metadata(self, datafile, event, states_basis=None):
         """
         Appends the construction settings to the history stored in the HDF5
@@ -1684,7 +1510,7 @@ class IMForceFieldGenerator:
             'seed_duplicate_rmsd_thrsh': self.seed_duplicate_rmsd_thrsh,
             'seed_scan_clash_relief': self.seed_scan_clash_relief,
             'drop_improper_h_dihedrals': self.drop_improper_h_dihedrals,
-            'delta_baseline': self._delta_baseline_label(),
+            'delta_baseline': self.baseline.label,
         }
 
         try:
@@ -1790,14 +1616,24 @@ class IMForceFieldGenerator:
                 'load_system': self.load_system, 'start_collect': self.start_collect, 'roots_to_follow': self.roots_to_follow,
                 'sampling_drivers': self.sampling_driver, 'sampling_settings': self.sampling_settings,
                 'metadynamics': self.metadynamics_settings,
-                'delta_baseline': self.delta_baseline,
+                'baseline': self.baseline,
             }
 
             molecules_to_add_info = []
 
             database_exists = Path(imforcefieldfile).exists()
-            if self.delta_baseline is not None or database_exists:
-                self._check_delta_database(imforcefieldfile)
+            # before any QM: the data of an existing database must belong to the
+            # baseline, and the baseline must support what this run does
+            check_database_baseline(imforcefieldfile, self.baseline, 'IMForceFieldGenerator')
+            assert_msg_critical(
+                database_exists or self.baseline.supports_seed_stage,
+                f'IMForceFieldGenerator: the baseline {self.baseline.label} has no seed stage; '
+                f'start from an existing database ({imforcefieldfile}) converted with the '
+                'convert_database of the baseline.')
+            assert_msg_critical(
+                self.baseline.supports_radius_fit or not self.use_opt_confidence_radius[0],
+                f'IMForceFieldGenerator: the baseline {self.baseline.label} does not support the '
+                'confidence-radius fit; set use_opt_confidence_radius[0] = False.')
             assert_msg_critical(
                 database_exists or not self.seed_conformer_network or self.seed_structures is not None,
                 'IMForceFieldGenerator: seed_conformer_network needs seed structures; set '
@@ -4551,7 +4387,7 @@ class IMForceFieldGenerator:
         impes_driver = InterpolationDriver(self.roots_z_matrix[root])
         impes_driver.update_settings(im_settings[root])
         impes_driver.impes_coordinate.inv_sqrt_masses = inv_sqrt_masses
-        impes_driver.delta_baseline = self.delta_baseline
+        impes_driver.baseline = self.baseline
         if root == 0:
             impes_driver.symmetry_information = self.symmetry_information['gs']
         else:

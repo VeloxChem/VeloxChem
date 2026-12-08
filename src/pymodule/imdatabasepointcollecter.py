@@ -64,6 +64,7 @@ from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .imrowdescription import RowDescription
 from .impermutations import relabelled
+from .imbaseline import MSIBaseline, NO_BASELINE
 from .superimpose import svd_superimpose
 from .imtrustradiusoptimizer import (IMTrustRadiusOptimizer, IMTrustRadiusPairTerms,
                                      IMTrustRadiusCachedOptimizer)
@@ -151,11 +152,11 @@ class IMDatabasePointCollecter:
         - sampling_drivers, sampling_settings: optional xTB pre-screen of the
           QM checks against a mirror database; only the sampling_settings
           keys 'enabled' and 'e_thrsh_kcal_per_atom' are read; default off.
-        - delta_baseline: optional XtbDriver for delta learning (default
-          None). The interpolation drivers add its energy and gradient, and
-          a new datapoint stores QM - baseline (energy, gradient, Hessian).
-          The database must hold QM - baseline already; not with the
-          confidence-radius fit.
+        - baseline: the MSIBaseline of the database (imbaseline.py; default
+          NoBaseline, the direct MSI). The run's interpolation drivers get
+          it; a new datapoint stores baseline.remove_from of its QM data. The
+          xTB mirror drivers keep NoBaseline. A baseline without
+          supports_radius_fit is refused with the confidence-radius fit.
         - metadynamics: optional well-tempered metadynamics, {'enabled',
           'variables', 'bias_factor' (> 1), 'hill_height_kjmol',
           'hill_frequency' (steps), 'save_frequency', 'bias_dir',
@@ -370,8 +371,8 @@ class IMDatabasePointCollecter:
         self.sampling_driver = None
         self.sampling_impes_drivers = None
 
-        # delta learning: the xTB baseline of the interpolation (None: off)
-        self.delta_baseline = None
+        # the baseline of the interpolation (NoBaseline: the direct MSI)
+        self.baseline = NO_BASELINE
         self.sampling_interpolation_settings = None
 
         self.start_velocities = None
@@ -939,7 +940,7 @@ class IMDatabasePointCollecter:
             self.sampling_driver = dynamics_settings.get('sampling_drivers', None)
             self.sampling_settings = sampling_settings
 
-        self.delta_baseline = dynamics_settings.get('delta_baseline', None)
+        self.baseline = dynamics_settings.get('baseline', NO_BASELINE)
 
     def _build_run_qmmm_runtime_cache(self):
         """
@@ -1122,6 +1123,7 @@ class IMDatabasePointCollecter:
         self.sampling_qm_data_point_dict = {root: [] for root in self.roots_to_follow}
 
         for root in self.roots_to_follow:
+            # the xTB mirror interpolates xTB itself: NoBaseline (default)
             drv = InterpolationDriver(self.root_z_matrix[root], ostream=self.ostream)
             drv.update_settings(self.sampling_interpolation_settings[root])
             drv.symmetry_information = self.impes_drivers[root].symmetry_information
@@ -1214,15 +1216,14 @@ class IMDatabasePointCollecter:
             'IMDatabasePointCollecter: confidence radius optimization mode '
             f"'{opt_radius[1]}' is not implemented; use 'multi_grad'.")
 
-        if self.delta_baseline is not None:
-            assert_msg_critical(
-                isinstance(self.delta_baseline, XtbDriver),
-                'IMDatabasePointCollecter: delta_baseline must be an XtbDriver '
-                f'(got {type(self.delta_baseline).__name__}).')
-            assert_msg_critical(
-                not opt_radius[0],
-                'IMDatabasePointCollecter: delta_baseline is not supported with the '
-                'confidence-radius fit; set use_opt_confidence_radius[0] = False.')
+        assert_msg_critical(
+            isinstance(self.baseline, MSIBaseline),
+            'IMDatabasePointCollecter: baseline must be an MSIBaseline '
+            f'(got {type(self.baseline).__name__}).')
+        assert_msg_critical(
+            self.baseline.supports_radius_fit or not opt_radius[0],
+            f'IMDatabasePointCollecter: the baseline {self.baseline.label} does not support '
+            'the confidence-radius fit; set use_opt_confidence_radius[0] = False.')
 
         assert_msg_critical(
             isinstance(self.non_core_symmetry_groups, dict) and
@@ -1432,7 +1433,7 @@ class IMDatabasePointCollecter:
 
             driver_object.impes_coordinate.inv_sqrt_masses = self.inv_sqrt_masses
             driver_object.symmetry_information = self.non_core_symmetry_groups['gs']
-            driver_object.delta_baseline = self.delta_baseline
+            driver_object.baseline = self.baseline
 
             self.impes_drivers[root] = driver_object
             self._reload_interpolation_root_from_hdf5(root, self.inv_sqrt_masses)
@@ -3398,13 +3399,9 @@ class IMDatabasePointCollecter:
             gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
             hessians = self._compute_hessian(drivers[2], molecule, basis)
 
-            if self.delta_baseline is not None:
-                # delta learning: the datapoint stores QM - baseline
-                energy_b, gradient_b = self.impes_drivers[root].compute_baseline(molecule)
-                hessian_b = self._compute_hessian(XtbHessianDriver(self.delta_baseline), molecule)
-                energies = energies - energy_b
-                gradients = gradients - gradient_b.reshape(gradients.shape)
-                hessians = hessians - hessian_b.reshape(hessians.shape)
+            # the datapoint stores interpolation-space data (NoBaseline: the QM data)
+            energies, gradients, hessians = self.baseline.remove_from(
+                molecule, energies, gradients, hessians)
 
             inv_sqrt_masses = None
             if self.use_mass_weight:
@@ -3462,7 +3459,8 @@ class IMDatabasePointCollecter:
             )
 
             self.ostream.print_blank()
-            energy_kind = 'energy' if self.delta_baseline is None else 'energy QM - baseline'
+            energy_kind = ('energy' if self.baseline.label is None else
+                           f'energy QM - {self.baseline.label}')
             self.ostream.print_header(f"Database expansion: Added point {new_label} to the database of root {root} with {energy_kind} {energies[0]} Hartree.")
             self.ostream.flush()
 

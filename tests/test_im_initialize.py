@@ -9,7 +9,10 @@ entry points and check those files.
 
 Sections, one test class each:
     1  TestEntryChecks     settings that cannot work are refused by
-                           set_up_the_system or compute, before any QM
+                           set_up_the_system or compute, before any QM;
+                           also a database of another baseline (delta MSI)
+                           in the generator and in OpenMMIMDynamics, and the
+                           seed stage and radius fit with a delta baseline
     2  TestDatapointFile   a datapoint is read back from the database as it
                            was written
     3  TestFrozenSettings  settings changed after set_up_the_system are
@@ -52,6 +55,9 @@ from veloxchem.mmforcefieldgenerator import MMForceFieldGenerator
 from veloxchem.interpolationdatapoint import InterpolationDatapoint
 from veloxchem.imforcefieldgenerator import IMForceFieldGenerator
 from veloxchem.imdatabasepointcollecter import IMDatabasePointCollecter
+from veloxchem.openmmimdynamics import OpenMMIMDynamics
+from veloxchem.imbaseline import BASELINE_ATTRIBUTE
+from veloxchem.imdeltabaseline import DeltaBaseline
 
 H2O2_XYZ = """4
 
@@ -181,6 +187,48 @@ def history(filename):
 
     with h5py.File(filename, 'r') as h5f:
         return json.loads(h5f.attrs.get('msi_construction_history', '[]'))
+
+
+class _CountingBaselineEngine:
+    """
+    A baseline engine of DeltaBaseline that counts its calls. The entry
+    checks must refuse before any of them.
+    """
+
+    def __init__(self, label):
+        self.label = label
+        self.calls = 0
+
+    def energy_gradient(self, molecule):
+        self.calls += 1
+        return 0.0, np.zeros((molecule.number_of_atoms(), 3))
+
+    def hessian(self, molecule):
+        self.calls += 1
+        return np.zeros((3 * molecule.number_of_atoms(),) * 2)
+
+
+def write_marked_database(filename, baseline_label):
+    """
+    A database of one datapoint at the input structure, written without QM
+    (E = 0, G = 0, H = 0.5 I, mass-weighted, inverse bonds), that names
+    baseline_label as its baseline in the file attribute (None: a direct
+    database). The entry checks read nothing else of it.
+    """
+
+    molecule = h2o2()
+    datapoint = InterpolationDatapoint(H2O2_Z_MATRIX, ostream=silent())
+    datapoint.update_settings({'use_inverse_bond_length': True, 'use_eq_bond_length': False})
+    datapoint.inv_sqrt_masses = 1.0 / np.sqrt(np.repeat(molecule.get_masses(), 3))
+    datapoint.cartesian_coordinates = molecule.get_coordinates_in_bohr()
+    datapoint.energy, datapoint.gradient, datapoint.hessian = 0.0, np.zeros((4, 3)), 0.5 * np.eye(12)
+    datapoint.confidence_radius = 0.5
+    datapoint.imp_int_coordinates = {'bonds': [], 'angles': [], 'dihedrals': [], 'impropers': []}
+    datapoint.transform_gradient_and_hessian()
+    datapoint.write_hdf5(filename, 'point_1')
+    if baseline_label is not None:
+        with h5py.File(filename, 'a') as h5f:
+            h5f.attrs[BASELINE_ATTRIBUTE] = baseline_label
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +361,101 @@ class TestEntryChecks:
 
         assert generator.drivers['gs'][0].calls == 0
         assert not (tmp_path / DATABASE).exists()
+
+    def test_delta_baseline_has_no_seed_stage(self, tmp_path):
+        """
+        The seed stage writes QM data, so a delta baseline (DeltaBaseline)
+        needs an existing database converted with its convert_database:
+        compute refuses a new database before any QM or baseline call.
+        """
+
+        engine = _CountingBaselineEngine('toy')
+        with working_directory(tmp_path):
+            generator = pbe_generator(baseline=DeltaBaseline(engine, ostream=silent()))
+            generator.set_up_the_system(h2o2())
+            with pytest.raises(VeloxChemError, match='no seed stage'):
+                generator.compute(h2o2())
+
+        assert generator.drivers['gs'][0].calls == 0
+        assert engine.calls == 0
+        assert not (tmp_path / DATABASE).exists()
+
+    @pytest.mark.parametrize('stored, label', [(None, 'toy'), ('toy', None), ('toy', 'other')],
+                             ids=['direct-database-delta-run', 'delta-database-direct-run',
+                                  'delta-database-other-baseline'])
+    def test_database_of_another_baseline_is_refused(self, tmp_path, stored, label):
+        """
+        A database holds QM data (direct MSI) or QM - baseline (file
+        attribute 'msi_delta_baseline'). compute refuses it with another
+        baseline before any QM: the run would interpolate data of another
+        surface without an error. The history gets no restart entry.
+        """
+
+        engine = _CountingBaselineEngine(label)
+        settings = {} if label is None else {'baseline': DeltaBaseline(engine, ostream=silent())}
+        with working_directory(tmp_path):
+            write_marked_database(DATABASE, stored)
+            generator = pbe_generator(**settings)
+            generator.set_up_the_system(h2o2())
+            with pytest.raises(VeloxChemError, match='baseline'):
+                generator.compute(h2o2())
+
+        assert generator.drivers['gs'][0].calls == 0
+        assert engine.calls == 0
+        assert history(tmp_path / DATABASE) == []
+
+    def test_delta_baseline_refuses_the_radius_fit(self, tmp_path):
+        """
+        The radius fit compares Taylor models with QM data and does not yet
+        convert them: compute refuses it with a delta baseline, before any
+        QM, on a database of that baseline.
+        """
+
+        engine = _CountingBaselineEngine('toy')
+        with working_directory(tmp_path):
+            write_marked_database(DATABASE, 'toy')
+            generator = pbe_generator(baseline=DeltaBaseline(engine, ostream=silent()),
+                                      use_opt_confidence_radius=[True, 'multi_grad', 0.5, 0.3])
+            generator.set_up_the_system(h2o2())
+            with pytest.raises(VeloxChemError, match='radius'):
+                generator.compute(h2o2())
+
+        assert generator.drivers['gs'][0].calls == 0
+        assert engine.calls == 0
+        assert history(tmp_path / DATABASE) == []
+
+    @pytest.mark.parametrize('stored, label', [(None, 'toy'), ('toy', None), ('toy', 'other')],
+                             ids=['direct-database-delta-run', 'delta-database-direct-run',
+                                  'delta-database-other-baseline'])
+    def test_frozen_dynamics_refuses_a_database_of_another_baseline(self, tmp_path, stored, label):
+        """
+        OpenMMIMDynamics.run_immm refuses a database of another baseline
+        before the first step (an MM-only set-up).
+        """
+
+        engine = _CountingBaselineEngine(label)
+        settings = {'interpolation_type': 'shepard', 'weightfunction_type': 'cartesian',
+                    'exponent_p': 2, 'exponent_q': 2, 'use_inverse_bond_length': True,
+                    'use_eq_bond_length': False, 'use_tc_weights': False, 'use_mass_weight': True,
+                    'imforcefield_file': DATABASE}
+        with working_directory(tmp_path):
+            write_marked_database(DATABASE, stored)
+            molecule = h2o2()
+            ff_gen = MMForceFieldGenerator(ostream=silent())
+            ff_gen.partial_charges = molecule.get_partial_charges(molecule.get_charge())
+            ff_gen.create_topology(molecule)
+            dynamics = OpenMMIMDynamics(ostream=silent())
+            dynamics.platform = 'Reference'
+            dynamics.use_symmetry = False
+            if label is not None:
+                dynamics.baseline = DeltaBaseline(engine, ostream=silent())
+            dynamics.create_system_from_molecule(molecule, {0: settings}, ff_gen, solvent='gas', qm_atoms='all')
+            with pytest.raises(VeloxChemError, match='baseline'):
+                dynamics.run_immm(ensemble='NVE', nsteps=2, snapshots=1, traj_file='frozen.pdb',
+                                  state_file='frozen.xml', output_file='frozen')
+
+        assert engine.calls == 0
+        assert not (tmp_path / 'frozen.xml').exists()
 
 
 # ---------------------------------------------------------------------------

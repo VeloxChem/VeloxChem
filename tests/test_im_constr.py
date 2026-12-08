@@ -42,6 +42,11 @@ Sections, one test class each:
                          removed, instead of being reset to its start
        TestRingPuckerConstraints   the ring torsions ring_pucker_constraints
                          freezes in the re-optimisation (no QM)
+    5  the delta MSI:
+       TestConstructionWithDeltaBaseline   the tests of TestConstruction on a
+                         construction whose datapoints hold PBE - GFN2-xTB
+                         (DeltaBaseline), started from the converted seed of
+                         the direct construction, without the radius fit
 
 The construction runs with the generator's optimisations as they are: every
 geomeTRIC optimisation of the seed stage starts from an exact Hessian
@@ -79,6 +84,10 @@ from veloxchem.imdatabasepointcollecter import IMDatabasePointCollecter
 from veloxchem.interpolationdatapoint import InterpolationDatapoint
 from veloxchem.interpolationdriver import InterpolationDriver
 from veloxchem.openmmimdynamics import OpenMMIMDynamics
+from veloxchem.xtbdriver import XtbDriver
+from veloxchem.xtbhessiandriver import XtbHessianDriver
+from veloxchem.imbaseline import BASELINE_ATTRIBUTE
+from veloxchem.imdeltabaseline import DeltaBaseline
 from veloxchem.superimpose import svd_superimpose
 from veloxchem.veloxchemlib import bohr_in_angstrom, hartree_in_kcalpermol, hartree_in_kjpermol
 
@@ -366,6 +375,9 @@ class TestConstruction:
 
     # changes to SETTINGS (the subclasses of section 3 run the same tests on other settings)
     settings = {}
+    # QM checks kept as references: before 20 references exist, the radius fit
+    # keeps every check that exceeds a threshold as a reference
+    min_references = 20
 
     @classmethod
     def setup_class(cls):
@@ -458,7 +470,7 @@ class TestConstruction:
                 not_added.append(float(energy_error))
 
         # the references of the file, in the order of the checks
-        assert len(stored['qm_energy']) == len(not_added) >= 20
+        assert len(stored['qm_energy']) == len(not_added) >= self.min_references
         for k, coordinates in enumerate(stored['coordinates']):
             # the printed energy error is the one of the stored energies
             error = abs(stored['qm_energy'][k] - stored['im_energy'][k]) / natoms * hartree_in_kcalpermol()
@@ -527,6 +539,8 @@ class TestConstruction:
             dynamics = OpenMMIMDynamics(ostream=OutputStream(None))
             dynamics.platform = 'Reference'
             dynamics.use_symmetry = False
+            # the baseline of the construction (NoBaseline: the direct MSI)
+            dynamics.baseline = self.generator.baseline
             dynamics.create_system_from_molecule(molecule, {0: settings}, ff_gen, solvent='gas', qm_atoms='all')
             dynamics.run_immm(restart_file='frozen_start.xml', ensemble='NVE', timestep=timestep,
                               nsteps=nsteps, snapshots=10, traj_file='frozen.pdb',
@@ -1010,6 +1024,125 @@ class TestRingPuckerConstraints:
         # about every second ring bond: the central bonds share no atom
         for first, second in combinations(torsions, 2):
             assert not set(first[1:3]) & set(second[1:3])
+
+
+
+# ---------------------------------------------------------------------------
+# 5. The delta MSI
+# ---------------------------------------------------------------------------
+
+
+def gfn2_driver():
+    """The baseline of the delta construction: GFN2-xTB."""
+
+    xtb_driver = XtbDriver(ostream=OutputStream(None))
+    xtb_driver.set_method('gfn2')
+    return xtb_driver
+
+
+def gfn2_data(molecule):
+    """E (Hartree), G ((natoms, 3)) and H ((3N, 3N)) of molecule, GFN2-xTB with fresh drivers."""
+
+    xtb_driver = gfn2_driver()
+    xtb_driver.compute(molecule)
+    hessian_driver = XtbHessianDriver(xtb_driver)
+    hessian_driver.ostream.mute()
+    hessian_driver.compute(molecule)
+    hessian_driver.ostream.unmute()
+    return xtb_driver.get_energy(), np.array(xtb_driver.get_gradient()), np.array(hessian_driver.hessian)
+
+
+@pytest.mark.skipif(not XtbDriver.is_available(), reason='tblite is not installed')
+class TestConstructionWithDeltaBaseline(TestConstruction):
+    """
+    The construction of TestConstruction as a delta MSI: the datapoints hold
+    PBE - GFN2-xTB with its gradient and Hessian (DeltaBaseline of an
+    XtbDriver), and every interpolation adds GFN2 back. A delta baseline has
+    no seed stage and no radius fit (they are refused), so setup_class runs
+    the seed stage of the direct construction (desired_point_density = 1),
+    converts its database with DeltaBaseline.convert_database, and constructs
+    on the converted database with the radius fit off. The QM checks compare
+    PBE with the delta model, so the thresholds and the reference file keep
+    their meaning. Changed known answers: the seed and every datapoint hold
+    PBE - GFN2, no radius fit runs, and there is no minimum number of
+    references (without the fit every check that exceeds a threshold adds a
+    datapoint). The reference run is a direct construction.
+    """
+
+    min_references = 0
+
+    # the reference run is a direct construction
+    test_same_as_reference_run = None
+
+    @classmethod
+    def setup_class(cls):
+
+        cls.workdir = tempfile.TemporaryDirectory()
+        cls.path = Path(cls.workdir.name)
+        seed_path = cls.path / 'direct_seed'
+        seed_path.mkdir()
+        construct(seed_path, desired_point_density=1)
+        baseline = DeltaBaseline(gfn2_driver(), ostream=OutputStream(None))
+        baseline.convert_database(seed_path / DATABASE, cls.path / DATABASE, h2o2())
+        cls.generator = construct(cls.path, baseline=baseline,
+                                  use_opt_confidence_radius=[False, 'multi_grad', 0.5, 0.3])
+        cls.output = (cls.path / 'construction.out').read_text()
+
+    def test_seed_is_the_optimised_minimum(self):
+        """
+        point_1 is the converted seed of the direct seed stage: PBE - GFN2 at
+        the optimised minimum. With the GFN2 gradient added back, its gradient
+        meets geomeTRIC's criterion. The database names its baseline, and the
+        history records the direct seed stage and the delta construction.
+        """
+
+        seed = datapoints(self.path / DATABASE)['point_1']
+        sqrt_masses = np.sqrt(np.repeat(h2o2().get_masses(), 3))
+        _, gradient_b, _ = gfn2_data(molecule_at(seed['coordinates']))
+        entries = history(self.path / DATABASE)
+
+        pbe_gradient = seed['gradient'].reshape(-1) * sqrt_masses + gradient_b.reshape(-1)
+        assert np.max(np.abs(pbe_gradient)) < GEOMETRIC_GMAX
+        with h5py.File(self.path / DATABASE, 'r') as h5f:
+            assert h5f.attrs[BASELINE_ATTRIBUTE] == 'xtb:gfn2'
+        assert [entry['event'] for entry in entries] == ['seed stage finished', 'construction restarted']
+        assert [entry['delta_baseline'] for entry in entries] == [None, 'xtb:gfn2']
+
+    def test_datapoints_hold_the_qm_data(self):
+        """
+        Every datapoint stores PBE - GFN2 (E, and G and H mass-weighted) of its
+        geometry, recomputed here with fresh drivers; the additions of this
+        run are announced with the baseline.
+        """
+
+        stored = datapoints(self.path / DATABASE)
+        announced = re.findall(r'Added point (point_\d+) to the database', self.output)
+
+        assert len(stored) >= 2
+        assert list(stored) == [f'point_{k}' for k in range(1, len(stored) + 1)]
+        # point_1 is the converted seed; every addition of this run once and in this order
+        assert announced == list(stored)[1:]
+        assert self.output.count('with energy QM - xtb:gfn2') == len(announced)
+        assert self.generator.im_results['n_datapoints'] == {0: len(stored)}
+
+        inv_sqrt_masses = 1.0 / np.sqrt(np.repeat(h2o2().get_masses(), 3))
+        for label, point in stored.items():
+            molecule = molecule_at(point['coordinates'])
+            energy, gradient, hessian = pbe_data(molecule)
+            energy_b, gradient_b, hessian_b = gfn2_data(molecule)
+            assert abs(point['energy'] - (energy - energy_b)) < 1.0e-9, label
+            assert np.max(np.abs(point['gradient'].reshape(-1) -
+                                 inv_sqrt_masses * (gradient - gradient_b).reshape(-1))) < 1.0e-6, label
+            assert np.max(np.abs(point['hessian'] -
+                                 np.outer(inv_sqrt_masses, inv_sqrt_masses) * (hessian - hessian_b))) < 1.0e-6, label
+
+    def test_radius_fit_ran(self):
+        """The radius fit is off: every datapoint keeps the initial radius."""
+
+        radii = [point['radius'] for point in datapoints(self.path / DATABASE).values()]
+
+        assert 'Trust-Radius Optimization Result' not in self.output
+        assert radii == [0.5] * len(radii)
 
 
 if __name__ == '__main__':

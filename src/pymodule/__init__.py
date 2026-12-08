@@ -228,6 +228,8 @@ from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .mofbuilder.core.builder import MetalOrganicFrameworkBuilder as MofBuilder
 from .imtrustradiusoptimizer import IMTrustRadiusOptimizer
+from .imbaseline import NoBaseline
+from .imdeltabaseline import DeltaBaseline
 from .conformergenerator import ConformerGenerator
 from .tsguesser import TransitionStateGuesser
 from .reactionmatcher import ReactionMatcher

@@ -44,6 +44,7 @@ from .interpolationdatapoint import (InterpolationDatapoint)
 from .imrowdescription import RowDescription, ROTOR_FORMS
 from .impermutations import (PERMUTATION_KINDS, feasible_operations, permutation_of,
                              relabelled, unrelabelled)
+from .imbaseline import NO_BASELINE
 from .outputstream import OutputStream
 from .veloxchemlib import mpi_master, bohr_in_angstrom
 from .errorhandler import assert_msg_critical
@@ -169,12 +170,10 @@ class InterpolationDriver:
           before the normalisation (mathematically identical).
         - calc_optim_trust_radius: also compute dw/dR and d(grad w)/dR for
           IMTrustRadiusOptimizer.
-        - delta_baseline (None): delta learning. An XtbDriver whose energy
-          and gradient are added to the interpolation, E = E_b + sum_i W_i
-          T_i; the datapoints must then hold E_QM - E_b with its gradient
-          and Hessian (IMForceFieldGenerator.convert_database_to_delta).
-          Weights and Taylor models are unchanged. compute stores E_b and
-          grad E_b in baseline_energy and baseline_gradient.
+        - baseline: an MSIBaseline (imbaseline.py); default NoBaseline, the
+          direct MSI. compute returns baseline.add_to of the interpolation;
+          the diagnosis compares the Taylor models with baseline.remove_from
+          of the QM gradient.
 
     Input objects
         - qm_data_points: the list of InterpolationDatapoint objects, built
@@ -325,11 +324,8 @@ class InterpolationDriver:
         self.mirror_symmetry = False
         self.permutations = None
 
-        # delta learning (None: VeloxChem's own model), see the class docstring
-        self.delta_baseline = None
-        self.baseline_energy = None
-        self.baseline_gradient = None
-        self._baseline_coordinates = None
+        # the baseline of the model (NoBaseline: VeloxChem's own), see the class docstring
+        self.baseline = NO_BASELINE
 
         # General target customized schemes
         self.use_tc_weights = False
@@ -725,44 +721,9 @@ class InterpolationDriver:
             errtxt += self.interpolation_type
             raise ValueError(errtxt)
 
-        if self.delta_baseline is not None:
-            # the datapoints hold QM - baseline: add the baseline back
-            energy_b, gradient_b = self.compute_baseline(molecule)
-            self.impes_coordinate.energy = self.impes_coordinate.energy + energy_b
-            self.impes_coordinate.gradient = self.impes_coordinate.gradient + gradient_b
-
-    def compute_baseline(self, molecule):
-        """
-        Computes the energy and gradient of delta_baseline at the geometry of
-        molecule. The result is reused while the coordinates stay the same.
-
-        :param molecule:
-            The molecule.
-
-        :return:
-            The energy (Hartree) and the gradient (Hartree/bohr, (natoms, 3)).
-        """
-
-        coordinates = molecule.get_coordinates_in_bohr()
-        if (self._baseline_coordinates is None
-                or self._baseline_coordinates.shape != coordinates.shape
-                or not np.array_equal(self._baseline_coordinates, coordinates)):
-            driver = self.delta_baseline
-            driver.ostream.mute()
-            try:
-                driver.compute(molecule)
-            finally:
-                driver.ostream.unmute()
-            energy = driver.get_energy()
-            gradient = driver.get_gradient()
-            assert_msg_critical(
-                energy is not None and gradient is not None,
-                'InterpolationDriver: delta_baseline gave no energy or gradient.')
-            self.baseline_energy = float(energy)
-            self.baseline_gradient = np.array(gradient, dtype=np.float64).reshape(coordinates.shape)
-            self._baseline_coordinates = coordinates.copy()
-
-        return self.baseline_energy, self.baseline_gradient
+        # the model is baseline + interpolation (NoBaseline: the interpolation, unchanged)
+        self.impes_coordinate.energy, self.impes_coordinate.gradient = self.baseline.add_to(
+            molecule, self.impes_coordinate.energy, self.impes_coordinate.gradient)
 
     def shepard_interpolation(self):
         """
@@ -2451,13 +2412,13 @@ class InterpolationDriver:
             if abs(current_angle) < 2.0 or abs(current_angle) > 178.0:
                 constraints_to_exclude.append(tuple(int(x) for x in element))
 
+        # The Taylor models describe the interpolation space: convert the QM
+        # gradient (NoBaseline: unchanged).
+        _, qm_gradient, _ = self.baseline.remove_from(molecule, None, qm_gradient)
+
         # The QM gradient is projected with impes_coordinate.b_matrix, which
         # is mass-weighted exactly when inv_sqrt_masses is set; transform the
         # gradient into the same metric (with the same factors).
-        if self.delta_baseline is not None:
-            # the datapoint models describe QM - baseline
-            qm_gradient = (np.asarray(qm_gradient, dtype=np.float64) -
-                           self.compute_baseline(molecule)[1].reshape(np.shape(qm_gradient)))
         inv_sqrt_masses = self.impes_coordinate.inv_sqrt_masses
         if inv_sqrt_masses is not None:
             qm_gradient_mw = qm_gradient.reshape(-1) * inv_sqrt_masses
