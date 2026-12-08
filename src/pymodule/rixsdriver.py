@@ -270,17 +270,18 @@ class RixsDriver(LinearSolver):
             The molecule object.
         :param basis:
             The AO basis set.
-        :scf_results:
+        :param scf_results:
             The results dictionary from converged SCF wavefunction.
-        :rsp_results:
+        :param rsp_results:
             The linear-response results dictionary.
-        :core_rsp_results:
+        :param core_rsp_results:
             The core-valence-separated (CVS) linear-response
             results dictionary.
 
-        NOTE: To run full diagonalization, do a restricted
+        NOTE: To run full without CVS, do a restricted
               subspace calculation with the full space,
               indicating which orbitals define the core.
+              Or just run hybrid/2x-CPP.
 
         :return:
             Dictionary with cross sections, outgoing photon energy
@@ -295,9 +296,11 @@ class RixsDriver(LinearSolver):
             assert_msg_critical(self.cpp and self.energyloss_frequencies is not None, 
                                 'Relaxation is only implemented for the double-CPP approach.')
 
+        # localize orbitals if requested
         if self.num_localized_orbitals > 0:
             loc_drv = LocalizationDriver(self.comm, self.ostream)
             loc_drv.max_iter = 100
+            # localizes the !first! num_localized_orbitals orbitals
             mo_list = list(range(self.num_localized_orbitals))
             C_loc = loc_drv.compute(molecule, basis, scf_results.get('C_alpha'), mo_list)
             if self.rank == mpi_master():
@@ -844,7 +847,6 @@ class RixsDriver(LinearSolver):
                 )
             self.ostream.print_blank()
 
-            # TODO: enable elastic cross-sections
 
             # CPP solutions at the incoming photon energy, one per component,
             # at w_ex for incident component a
@@ -860,10 +862,21 @@ class RixsDriver(LinearSolver):
                 nov = nocc * nvir
                 nov_core = self.num_core_orbitals * nvir
 
+                #for a in self.components:
+                #    A[a][nov_core:nov] = 0.0
+                #    A[a][nov + nov_core:] = 0.0
                 for a in self.components:
-                    A[a][nov_core:nov] = 0.0
-                    A[a][nov + nov_core:] = 0.0
+                    # keep the core rows
+                    nov_sub = A[a].size // 2
+                    A_core = np.zeros(2 * nov, dtype=A[a].dtype)
+                    A_core[:nov_core] = A[a][:nov_core]
+                    A_core[nov:nov + nov_core] = A[a][nov_sub:nov_sub + nov_core]
+                    A[a] = A_core
 
+            # TODO: enable elastic cross-sections
+            # self.elastic_cross_sections
+            #for a in self.components:
+            #    F_elastic = np.vdot(, A[a])
 
             # pair order (a, b)
             # a = incident, b = outgoing
@@ -1161,9 +1174,15 @@ class RixsDriver(LinearSolver):
                 nov = nocc * nvir
                 nov_core = self.num_core_orbitals * nvir
 
-                for eigvec in core_mats:
-                    eigvec[nov_core:nov] = 0.0
-                    eigvec[nov + nov_core:] = 0.0
+                #for eigvec in core_mats:
+                #    eigvec[nov_core:nov] = 0.0
+                #    eigvec[nov + nov_core:] = 0.0
+                for i, eigvec in enumerate(core_mats):
+                    # keep the core rows
+                    nov_sub = eigvec.size // 2
+                    core_mats[i] = np.zeros(2 * nov, dtype=eigvec.dtype)
+                    core_mats[i][:nov_core] = eigvec[:nov_core]
+                    core_mats[i][nov:nov + nov_core] = eigvec[nov_sub:nov_sub + nov_core]
 
             core_vecs = [(eigvec[:eigvec.size // 2].reshape(nocc, -1), eigvec[eigvec.size // 2:].reshape(nocc, -1)) for eigvec in core_mats]
 
@@ -1287,6 +1306,20 @@ class RixsDriver(LinearSolver):
 
         core_rsp_drv = self._setup_cpp_solver(self.photon_energy, self.gamma,
                                               checkpoint_suffix, lindep_thresh)
+
+        if self.num_core_orbitals > 0 and not (with_focks or self.tamm_dancoff):
+            if self.rank == mpi_master():
+                norb = scf_results['C_alpha'].shape[1]
+            else:
+                norb = None
+            norb = self.comm.bcast(norb, root=mpi_master())
+            nocc = molecule.number_of_alpha_occupied_orbitals(basis)
+
+            core_rsp_drv.restricted_subspace = True
+            core_rsp_drv.num_core_orbitals = self.num_core_orbitals
+            core_rsp_drv.num_valence_orbitals = nocc - max(self.num_core_orbitals,
+                                                           self.num_localized_orbitals)
+            core_rsp_drv.num_virtual_orbitals = norb - nocc
 
         energies_ev = np.array(self.photon_energy) * hartree_in_ev()
         energies_str = ", ".join(f"{ene:.2f}" for ene in energies_ev)
@@ -1804,10 +1837,14 @@ class RixsDriver(LinearSolver):
             
             self.ostream.print_header(cur_str.ljust(str_width))
 
+            if self.shared_subspace:
+                cur_str = 'Shared subspace solve            : Yes'
+                self.ostream.print_header(cur_str.ljust(str_width))
+
             if self.reduced_decomp:
-                cur_str = 'Reduced-space solve              : one decomposition per iteration'
+                cur_str = 'Reduced-space solve              : one decomp. per iter.'
             else:
-                cur_str = 'Reduced-space solve              : one dense solve per frequency'
+                cur_str = 'Reduced-space solve              : one solve per freq.'
             self.ostream.print_header(cur_str.ljust(str_width))
 
         if self.cpp and self.energyloss_frequencies is not None:
@@ -1817,7 +1854,7 @@ class RixsDriver(LinearSolver):
             self.ostream.print_header(cur_str.ljust(str_width))
             loss_ev = np.asarray(self.energyloss_frequencies,
                                  dtype=float) * hartree_in_ev()
-            cur_str = 'Energy-loss frequencies [eV]     : {:.2f} ... {:.2f} ({:d} points)'.format(
+            cur_str = 'Energy-loss frequencies [eV]     : {:.2f} ... {:.2f} ({:d} pts.)'.format(
                 loss_ev.min(), loss_ev.max(), loss_ev.size)
             self.ostream.print_header(cur_str.ljust(str_width))
 

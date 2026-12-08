@@ -60,13 +60,46 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
     # vlxtag: RKS, ECD, CPP
     """
 
+    def __init__(self, comm=None, ostream=None):
+
+        super().__init__(comm, ostream)
+
+        self.restricted_subspace = False
+        self.num_core_orbitals = 0
+        self.num_valence_orbitals = 0
+        self.num_virtual_orbitals = 0
+
+        self._input_keywords['response'].update({
+            'restricted_subspace':
+                ('bool', 'restricted subspace approximation'),
+            'num_core_orbitals': ('int', 'number of involved core-orbitals'),
+            'num_valence_orbitals':
+                ('int', 'number of involved valence orbitals'),
+            'num_virtual_orbitals':
+                ('int', 'number of involved virtual orbitals'),
+        })
+
+    def _grad_to_subspace(self, grad, nocc, norb):
+
+        occ_inds, vir_inds = self._get_excitation_orbital_indices(nocc, norb)
+        vir_inds = [a - nocc for a in vir_inds]
+
+        grad = grad.reshape(2, nocc, norb - nocc)
+
+        return grad[:, occ_inds][:, :, vir_inds].reshape(-1)
+
     def _get_precond(self, orb_ene, nocc, norb, w, d):
         """
         Constructs the preconditioners.
         """
 
         # spawning needed components
-        ediag, sdiag = self.construct_ediag_sdiag_half(orb_ene, nocc, norb)
+        if self.restricted_subspace:
+            ediag, sdiag = self.construct_ediag_sdiag_half(
+                orb_ene, nocc, norb, self.num_core_orbitals,
+                self.num_valence_orbitals, self.num_virtual_orbitals)
+        else:
+            ediag, sdiag = self.construct_ediag_sdiag_half(orb_ene, nocc, norb)
         ediag_sq = ediag**2
         sdiag_sq = sdiag**2
         sdiag_fp = sdiag**4
@@ -206,8 +239,13 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
 
         if not self.nonlinear:
             b_grad = self.get_complex_prop_grad(self.b_operator,
-                                                self.b_components, molecule,
-                                                basis, scf_results)
+                                            self.b_components, molecule,
+                                            basis, scf_results)
+            
+            if self.restricted_subspace and self.rank == mpi_master():
+                b_grad = tuple(
+                    self._grad_to_subspace(v, nocc, norb) for v in b_grad)
+
             if self.rank == mpi_master():
                 v_grad = {
                     (op, w): v for op, v in zip(self.b_components, b_grad)
@@ -581,6 +619,10 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
                                                 self.a_components, molecule,
                                                 basis, scf_results)
 
+            if self.rank == mpi_master() and self.restricted_subspace:
+                a_grad = tuple(
+                    self._grad_to_subspace(v, nocc, norb) for v in a_grad)
+                
             if self.is_converged:
                 if self.rank == mpi_master():
                     va = {op: v for op, v in zip(self.a_components, a_grad)}
@@ -698,7 +740,7 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
             if getattr(self, 'reduced_decomp', False):
                 z = w + 1j * self.damping
                 g = np.hstack((g_realger + 1j * g_imagger,
-                            g_realung + 1j * g_imagung))
+                               g_realung + 1j * g_imagung))
 
                 V = self._red_V
                 c_half = V @ ((V.T @ g) / (1.0 - z * self._red_mu))
@@ -708,7 +750,7 @@ class ComplexResponseSolver(ComplexResponseSolverBase):
                 c[n_ger:n_ger + n_ung] = c_half[n_ger:].real
                 c[n_ger + n_ung:size - n_ger] = c_half[n_ger:].imag
                 c[size - n_ger:] = c_half[:n_ger].imag
-                
+
             else:
                 g = np.zeros(size)
 
