@@ -120,8 +120,11 @@ CMolecularBasis::operator!=(const CMolecularBasis &other) const -> bool
 auto
 CMolecularBasis::add(const CAtomBasis &basis) -> void
 {
-    auto pos = std::ranges::find_if(
-        _basis_sets, [&](const auto &abas) { return (abas.get_name() == basis.get_name()) && (abas.get_identifier() == basis.get_identifier()); });
+    // An atom basis is reused only when it equals the one added, ECP included.
+    // MolecularBasis.read gives a ghost atom (Bq_I) the identifier, name and
+    // functions of its element but no ECP, so it does not share the atom basis
+    // of a real atom of that element that has an ECP.
+    auto pos = std::ranges::find_if(_basis_sets, [&](const auto &abas) { return abas == basis; });
 
     if (pos == _basis_sets.end())
     {
