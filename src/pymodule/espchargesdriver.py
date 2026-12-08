@@ -111,6 +111,14 @@ class EspChargesDriver:
         self.xcfun = None
         self.grid_level = None
         self.solvation_model = None
+        # `None` keeps the default of the SCF driver
+        # (see _set_additional_scf_settings)
+        self.ri = None
+        self.force_ri = None
+        self.ri_auxiliary_basis = None
+        self.dispersion = None
+        self.cpcm_epsilon = None
+        self.smd_solvent = None
 
         # conformers
         self.xyz_file = None
@@ -167,6 +175,15 @@ class EspChargesDriver:
                 'xcfun': ('str_upper', 'exchange-correlation functional'),
                 'grid_level': ('int', 'accuracy level of DFT grid (1-8)'),
                 'solvation_model': ('str', 'solvation model'),
+                'ri': ('bool', 'use RI approximation'),
+                'force_ri': ('bool', 'use RI whatever memory it needs, and '
+                             'RI-JK whatever the number of atoms, without '
+                             'falling back to four-center integrals'),
+                'ri_auxiliary_basis': ('str', 'RI auxiliary basis set'),
+                'dispersion': ('bool', 'use D4 dispersion correction'),
+                'cpcm_epsilon':
+                    ('float', 'dielectric constant of solvent (C-PCM)'),
+                'smd_solvent': ('str', 'solvent name for SMD model'),
             },
         }
 
@@ -206,6 +223,20 @@ class EspChargesDriver:
 
         if 'filename' in esp_dict:
             self.filename = esp_dict['filename']
+
+    def _set_additional_scf_settings(self, scf_drv):
+        """
+        Copies the method settings that are not None onto the SCF driver.
+
+        :param scf_drv:
+            The SCF driver.
+        """
+
+        for key in ('ri', 'force_ri', 'ri_auxiliary_basis', 'dispersion',
+                    'cpcm_epsilon', 'smd_solvent'):
+            val = getattr(self, key)
+            if val is not None:
+                setattr(scf_drv, key, val)
 
     def compute(self, molecule, basis=None, scf_results=None, flag=None):
         """
@@ -355,6 +386,7 @@ class EspChargesDriver:
             scf_drv.xcfun = self.xcfun
             scf_drv.grid_level = self.grid_level
             scf_drv.solvation_model = self.solvation_model
+            self._set_additional_scf_settings(scf_drv)
             scf_results = scf_drv.compute(molecule, basis)
 
         # sanity check
@@ -530,6 +562,7 @@ class EspChargesDriver:
             scf_drv.xcfun = self.xcfun
             scf_drv.grid_level = self.grid_level
             scf_drv.solvation_model = self.solvation_model
+            self._set_additional_scf_settings(scf_drv)
             scf_results = scf_drv.compute(mol, bas)
 
             if output_dir is not None:
