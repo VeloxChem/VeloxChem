@@ -176,14 +176,3 @@ when its molecule can be published; others are run from a directory elsewhere
 | `noradrenaline.xyz` | noradrenaline, C8H11NO3 | 23 |
 | `guanine-2.xyz` | a guanine dimer, C12H14N10O2 | 38 |
 | `tagrisso.xyz` | osimertinib | 70 |
-
-Their sources are not recorded.
-
-## History
-
-The scripts, data and notes that measured the SIMD integral and RI drivers
-during their development (`BENCHMARKS.md`, `benchmarks/scripts/`,
-`benchmarks/data/`) were removed after commit `150f4f5a26`. They describe the
-code as it was in September 2026, compare paths that no longer exist
-(conventional and direct RI-JK), and set driver attributes that were renamed
-or removed. Read them with `git show 150f4f5a26:BENCHMARKS.md`.
