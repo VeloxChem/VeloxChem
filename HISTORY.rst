@@ -88,9 +88,9 @@ Classical methods and workflows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Solvation builder.** Solvates a molecule in a box of explicit solvent with
-  or without equilibration `[5] <https://doi.org/10.1021/acs.jpca.5c03187>`__.
-  Counterions are added for charged solutes, and
-  input files can be generated for GROMACS and OpenMM.
+  or without equilibration. Counterions are added for charged solutes, and
+  input files can be generated for `GROMACS`_ and `OpenMM`_ simulations
+  `[5] <https://doi.org/10.1021/acs.jpca.5c03187>`__.
 - **MOF builder.** Builds molecular dynamics-ready models of metal–organic
   frameworks, including defective and multivariate systems, from topology
   identifiers and linker structures, and generates the force field topologies
@@ -142,3 +142,5 @@ References
 
 .. _Libxc: https://gitlab.com/libxc/libxc
 .. _geomeTRIC: https://github.com/leeping/geomeTRIC
+.. _GROMACS: https://gitlab.com/gromacs/gromacs
+.. _OpenMM: https://github.com/openmm/openmm
