@@ -40,6 +40,7 @@ from .visualizationdriver import VisualizationDriver
 from .lreigensolver import LinearResponseEigenSolver
 from .densityviewer import DensityViewer
 from .errorhandler import assert_msg_critical
+from .sanitychecks import excited_state_spin_sanity_check
 from .mathutils import symmetric_matrix_function
 from .resultsio import read_results
 
@@ -107,6 +108,8 @@ class ExcitedStateAnalysisDriver:
 
         assert_msg_critical(self.fragment_dict is not None,
                             'fragment_dict not defined ')
+
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
 
         num_exc_states = len(rsp_results['eigenvalues'])
 
@@ -256,6 +259,8 @@ class ExcitedStateAnalysisDriver:
         assert_msg_critical(
             scf_results['scf_type'] == 'restricted',
             f'{type(self).__name__}: open-shell is not yet supported')
+
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
 
         if (any(key.startswith('eigenvector') for key in rsp_results) and
                 'formatted' not in rsp_results):

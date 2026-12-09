@@ -37,6 +37,7 @@ from .lreigensolver import LinearResponseEigenSolver
 from .visualizationdriver import VisualizationDriver
 from .densityviewer import DensityViewer
 from .errorhandler import assert_msg_critical
+from .sanitychecks import excited_state_spin_sanity_check
 from .mathutils import symmetric_matrix_function
 from .valetanalyzerhelper import (_valet_compute_transition_matrix,
                                   _valet_get_subgroup_colors,
@@ -143,6 +144,8 @@ class ValetAnalyzer:
 
         assert_msg_critical(scf_results['scf_type'] == 'restricted',
                             'ValetAnalyzer does not yet support open-shell.')
+
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
 
         num_states = len(rsp_results['eigenvalues'])
         assert_msg_critical(1 <= state_index and state_index <= num_states,
@@ -421,6 +424,8 @@ class ValetAnalyzer:
         assert_msg_critical(self._subgroups is not None,
                             'ValetAnalyzer: subgroups are required for transition diagram.')
 
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
+
         if height is None:
             height = int(width * 0.6)
 
@@ -537,6 +542,8 @@ class ValetAnalyzer:
             self._subgroups is not None,
             'ValetAnalyzer.show: Must provide subgroups via initialize() or set_subgroups().'
         )
+
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
 
         assert_msg_critical('py3Dmol' in sys.modules,
                             'py3Dmol is required for interactive viewer.')

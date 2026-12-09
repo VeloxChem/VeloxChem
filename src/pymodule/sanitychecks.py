@@ -357,7 +357,9 @@ def excited_state_spin_sanity_check(obj, rsp_results=None, rsp_drv=None):
     singlet excited states only.
 
     :param obj:
-        The object (driver) that takes the excited states.
+        The object (driver) that takes the excited states. An object without
+        a communicator (ExcitedStateAnalysisDriver, ValetAnalyzer) holds the
+        results itself.
     :param rsp_results:
         A dictionary containing the linear response results, read on the
         master rank, or None.
@@ -367,10 +369,14 @@ def excited_state_spin_sanity_check(obj, rsp_results=None, rsp_drv=None):
 
     spin = getattr(rsp_drv, 'spin', 'singlet')
 
-    if obj.rank == mpi_master():
+    comm = getattr(obj, 'comm', None)
+
+    if comm is None or comm.Get_rank() == mpi_master():
         if spin == 'singlet' and rsp_results:
             spin = rsp_results.get('spin', 'singlet')
-    spin = obj.comm.bcast(spin, root=mpi_master())
+
+    if comm is not None:
+        spin = comm.bcast(spin, root=mpi_master())
 
     assert_msg_critical(
         spin == 'singlet',
