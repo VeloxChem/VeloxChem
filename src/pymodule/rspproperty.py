@@ -396,6 +396,14 @@ class ResponseProperty:
 
             self._rsp_driver = ThreePATransitionDriver(self.comm, self.ostream)
 
+        # Only TdaEigenSolver takes the spin keyword; parse_input skips a
+        # keyword a driver does not know, which would give singlet results.
+        spin = str(self._rsp_dict.get('spin', 'singlet')).lower()
+        assert_msg_critical(
+            spin == 'singlet' or isinstance(self._rsp_driver, TdaEigenSolver),
+            'ResponseProperty: triplet excited states are only implemented ' +
+            'for the Tamm-Dancoff approximation with a restricted reference')
+
         # Set driver print level
         self._rsp_driver.print_level = self.print_level
 

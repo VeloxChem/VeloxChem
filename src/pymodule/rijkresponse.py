@@ -819,3 +819,87 @@ def ri_jk_fock_matrices(solver, basis, dens_factors, exchange_scaling_factor,
         del args, focks
 
     return fock_arrays
+
+
+def ri_jk_exchange_matrices(solver, basis, dens_factors,
+                            exchange_scaling_factor,
+                            erf_exchange_scaling_factor=0.0):
+    """
+    Computes the scaled exchange for a batch of factorized densities, without
+    the Coulomb term.
+
+    The triplet excitations of a closed-shell reference take the exchange
+    alone: the spin-integrated transition density of a triplet is zero, and
+    so is its Coulomb matrix.
+
+    :param solver:
+        The solver holding the B vectors and the response driver.
+    :param basis:
+        The AO basis set.
+    :param dens_factors:
+        The factors as (left, rights), the shape of a trial vector of the
+        Tamm-Dancoff approximation.
+    :param exchange_scaling_factor:
+        The fraction of exact exchange.
+    :param erf_exchange_scaling_factor:
+        The coefficient of the exchange of the attenuated operator, as for
+        ri_jk_fock_matrices.
+
+    :return:
+        The exchange matrices as numpy arrays, one for each density: the
+        exchange scaled by exchange_scaling_factor plus the attenuated one
+        scaled by erf_exchange_scaling_factor. This is what ri_jk_fock_matrices
+        subtracts from twice the Coulomb.
+    """
+
+    check_ri_jk_not_lent(solver)
+
+    assert_msg_critical(
+        len(dens_factors) == 2,
+        f'{type(solver).__name__}: the exchange alone is formed for ' +
+        'factors as (left, rights) only')
+
+    drv = solver._ri_jk_response_drv
+    bq = solver._ri_jk_drv.get_bq_vectors()
+    aux = solver._ri_jk_aux_basis
+
+    attenuated = (erf_exchange_scaling_factor != 0.0)
+
+    bq_erf = solver._ri_jk_drv.get_bq_vectors_erf() if attenuated else None
+
+    left, rights = dens_factors
+
+    nao = basis.get_dimensions_of_basis()
+    nvec = left.shape[1]
+
+    # The chunks are those of a Fock build of the same densities, whose
+    # exchange part is this call.
+    count = _max_densities(solver, nao, nvec, 1, 1, 1)
+
+    exchange_arrays = []
+
+    for start, end in get_ri_chunks(len(rights), count):
+        _note_peak(solver, nao, nvec, 1, 1, 1, end - start)
+
+        packed_left = _packed(left)
+        packed_rights = [_packed(r) for r in rights[start:end]]
+
+        if attenuated:
+            # returned with its scaling
+            exchanges = drv.compute_exchange(bq, bq_erf, basis, aux,
+                                             packed_left, packed_rights,
+                                             exchange_scaling_factor,
+                                             erf_exchange_scaling_factor)
+            exchange_arrays += [k.to_numpy() for k in exchanges]
+        else:
+            # returned without scaling
+            exchanges = drv.compute_exchange(bq, basis, aux, packed_left,
+                                             packed_rights)
+            exchange_arrays += [
+                exchange_scaling_factor * k.to_numpy() for k in exchanges
+            ]
+
+        # Freed before the next chunk is formed.
+        del packed_left, packed_rights, exchanges
+
+    return exchange_arrays

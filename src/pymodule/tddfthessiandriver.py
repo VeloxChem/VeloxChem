@@ -35,6 +35,7 @@ import time as tm
 from .dftutils import get_default_grid_level
 from .errorhandler import assert_msg_critical
 from .hessiandriver import HessianDriver
+from .sanitychecks import excited_state_spin_sanity_check
 from .tdaeigensolver import TdaEigenSolver
 from .tddftgradientdriver import TddftGradientDriver
 from .veloxchemlib import mpi_master
@@ -140,6 +141,8 @@ class TddftHessianDriver(HessianDriver):
         :param basis:
             The AO basis set.
         """
+
+        excited_state_spin_sanity_check(self, rsp_drv=self.rsp_driver)
 
         if self.rank == mpi_master():
             self.print_header()

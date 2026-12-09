@@ -97,6 +97,9 @@ auto integrateVxcFockForLdaOpenShell(const CMolecule&                  molecule,
  @param molecularGrid the molecular grid.
  @param screeningThresholdForGTOValues the screening threshold for GTO values.
  @param xcFunctional the exchange-correlation functional.
+ @param spin "singlet" or "triplet": the spin of the excitations the
+ perturbed densities belong to. A perturbed density is the alpha part; its
+ beta part is equal to it for a singlet and opposite to it for a triplet.
  */
 auto integrateFxcFockForLdaClosedShell(const std::vector<double*>&       aoFockPointers,
                                        const CMolecule&                  molecule,
@@ -105,7 +108,8 @@ auto integrateFxcFockForLdaClosedShell(const std::vector<double*>&       aoFockP
                                        const std::vector<const double*>& gsDensityPointers,
                                        const CMolecularGrid&             molecularGrid,
                                        const double                      screeningThresholdForGTOValues,
-                                       const CXCFunctional&              xcFunctional) -> void;
+                                       const CXCFunctional&              xcFunctional,
+                                       const std::string&                spin) -> void;
 
 /**
  Integrates second-order LDA exchange-correlation functional contribution

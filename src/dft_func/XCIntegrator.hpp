@@ -125,6 +125,9 @@ class CXCIntegrator
      @param gsDensityPointers the pointers to ground state density matrices.
      @param molecularGrid the molecular grid.
      @param xcFuncLabel the label of exchange-correlation functional.
+     @param spin "singlet" or "triplet": the spin of the excitations the
+     perturbed densities belong to, for a closed-shell ground state (one
+     ground-state density). "triplet" is taken for LDA and GGA only.
      */
     auto integrateFxcFock(const std::vector<double*>&       aoFockPointers,
                           const CMolecule&                  molecule,
@@ -132,7 +135,8 @@ class CXCIntegrator
                           const std::vector<const double*>& rwDensityPointers,
                           const std::vector<const double*>& gsDensityPointers,
                           const CMolecularGrid&             molecularGrid,
-                          const std::string&                xcFuncLabel) const -> void;
+                          const std::string&                xcFuncLabel,
+                          const std::string&                spin = "singlet") const -> void;
 
     /**
      Integrates second-order exchange-correlation functional contribution to AO
@@ -145,6 +149,9 @@ class CXCIntegrator
      @param gsDensityPointers the pointers to ground state density matrices.
      @param molecularGrid the molecular grid.
      @param fvxc the exchange-correlation functional.
+     @param spin "singlet" or "triplet": the spin of the excitations the
+     perturbed densities belong to, for a closed-shell ground state (one
+     ground-state density). "triplet" is taken for LDA and GGA only.
      */
     auto integrateFxcFock(const std::vector<double*>&       aoFockPointers,
                           const CMolecule&                  molecule,
@@ -152,7 +159,8 @@ class CXCIntegrator
                           const std::vector<const double*>& rwDensityPointers,
                           const std::vector<const double*>& gsDensityPointers,
                           const CMolecularGrid&             molecularGrid,
-                          const CXCFunctional&              fvxc) const -> void;
+                          const CXCFunctional&              fvxc,
+                          const std::string&                spin = "singlet") const -> void;
 
     /**
      Integrates third-order exchange-correlation functional contribution to AO

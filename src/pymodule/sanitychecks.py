@@ -350,6 +350,33 @@ def nonlinear_response_environment_sanity_check(obj):
     # the SCF as a static one-electron term, with no driver attribute
 
 
+def excited_state_spin_sanity_check(obj, rsp_results=None, rsp_drv=None):
+    """
+    Checks that the excited states are singlets. TdaEigenSolver with spin
+    'triplet' puts 'spin' into its results; the drivers that call this take
+    singlet excited states only.
+
+    :param obj:
+        The object (driver) that takes the excited states.
+    :param rsp_results:
+        A dictionary containing the linear response results, read on the
+        master rank, or None.
+    :param rsp_drv:
+        The linear response driver, or None.
+    """
+
+    spin = getattr(rsp_drv, 'spin', 'singlet')
+
+    if obj.rank == mpi_master():
+        if spin == 'singlet' and rsp_results:
+            spin = rsp_results.get('spin', 'singlet')
+    spin = obj.comm.bcast(spin, root=mpi_master())
+
+    assert_msg_critical(
+        spin == 'singlet',
+        f'{type(obj).__name__}: triplet excited states are not implemented')
+
+
 def rsp_results_solvation_sanity_check(obj, rsp_results):
     """
     Checks response results for C-PCM information.

@@ -38,6 +38,8 @@ import sys
 import os
 
 from .veloxchemlib import mpi_master
+from .veloxchemlib import parse_xc_func
+from .veloxchemlib import xcfun as xcfun_enum
 from .mpitask import MpiTask
 from .molecularbasis import MolecularBasis
 from .scfrestdriver import ScfRestrictedDriver
@@ -435,6 +437,38 @@ def _main_body():
     if run_scf:
         assert_msg_critical(task.molecule.number_of_atoms(),
                             'Molecule: no atoms found in molecule')
+
+        # Triplet excited states come from TdaEigenSolver only, and nothing
+        # computes their gradient or Hessian. Checked here, before the SCF.
+        rsp_input = task.input_dict.get('response', {})
+        rsp_spin = str(rsp_input.get('spin', 'singlet')).lower()
+        if rsp_spin != 'singlet':
+            assert_msg_critical(
+                rsp_spin == 'triplet',
+                'Response: spin is singlet or triplet')
+            assert_msg_critical(
+                task_type == 'response' and scf_type == 'restricted' and
+                str(rsp_input.get('property', '')).lower()
+                in ['absorption', 'uv-vis', 'ecd'] and
+                'frequencies' not in rsp_input and
+                parse_bool(rsp_input.get('tamm_dancoff', False)),
+                'Response: triplet excited states are only implemented ' +
+                'for the Tamm-Dancoff approximation with a restricted ' +
+                'reference')
+            assert_msg_critical(
+                not any(key in task.input_dict for key in [
+                    'orbital_response', 'gradient', 'vibrational',
+                    'optimize_excited_state'
+                ]),
+                'Response: gradients and Hessians of triplet excited ' +
+                'states are not implemented')
+            xc_label = str(method_dict.get('xcfun', 'hf'))
+            if xc_label.lower() != 'hf':
+                assert_msg_critical(
+                    parse_xc_func(xc_label.upper()).get_func_type() !=
+                    xcfun_enum.mgga,
+                    'Response: triplet excited states are not implemented ' +
+                    'for meta-GGA functionals')
 
         scf_dict = (dict(task.input_dict['scf'])
                     if 'scf' in task.input_dict else {})

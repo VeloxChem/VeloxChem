@@ -667,8 +667,14 @@ integrateFxcFockForGgaClosedShell(const std::vector<double*>&       aoFockPointe
                                   const std::vector<const double*>& gsDensityPointers,
                                   const CMolecularGrid&             molecularGrid,
                                   const double                      screeningThresholdForGTOValues,
-                                  const CXCFunctional&              xcFunctional) -> void
+                                  const CXCFunctional&              xcFunctional,
+                                  const std::string&                spin) -> void
 {
+    // the beta part of a perturbed density is its alpha part times this sign:
+    // 1 for a singlet, -1 for a triplet
+
+    const double rw_beta_sign = (spin == "triplet") ? -1.0 : 1.0;
+
     CMultiTimer timer;
 
     timer.start("Total timing");
@@ -921,14 +927,14 @@ integrateFxcFockForGgaClosedShell(const std::vector<double*>&       aoFockPointe
                         double w = local_weights[g];
 
                         auto rhow_a = rhow[2 * g + 0];
-                        auto rhow_b = rhow[2 * g + 1];
+                        auto rhow_b = rw_beta_sign * rhow[2 * g + 1];
 
                         auto rhowgrad_ax = rhowgrad[6 * g + 0];
                         auto rhowgrad_ay = rhowgrad[6 * g + 1];
                         auto rhowgrad_az = rhowgrad[6 * g + 2];
-                        auto rhowgrad_bx = rhowgrad[6 * g + 3];
-                        auto rhowgrad_by = rhowgrad[6 * g + 4];
-                        auto rhowgrad_bz = rhowgrad[6 * g + 5];
+                        auto rhowgrad_bx = rw_beta_sign * rhowgrad[6 * g + 3];
+                        auto rhowgrad_by = rw_beta_sign * rhowgrad[6 * g + 4];
+                        auto rhowgrad_bz = rw_beta_sign * rhowgrad[6 * g + 5];
 
                         auto rhograd_ax = rhograd[6 * g + 0];
                         auto rhograd_ay = rhograd[6 * g + 1];

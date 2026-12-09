@@ -248,8 +248,15 @@ class TdaEigenSolverBase(LinearSolver):
 
         self.ostream.print_warning(
             f'The lowest TDA excitation energy is at most {lowest:.2e} a.u.')
-        self.ostream.print_warning(
-            'Check whether the SCF solution is a true minimum.')
+        if getattr(self, 'spin', 'singlet') == 'triplet':
+            # the triplet TDA matrix is the average of the Hessians for real
+            # and imaginary triplet orbital rotations
+            self.ostream.print_warning(
+                'Check whether the SCF solution is stable towards ' +
+                'spin-unrestricted orbital rotations.')
+        else:
+            self.ostream.print_warning(
+                'Check whether the SCF solution is a true minimum.')
         self.ostream.print_blank()
         self.ostream.flush()
 
@@ -385,6 +392,21 @@ class TdaEigenSolverBase(LinearSolver):
 
         return new_rsp_drv
 
+    @staticmethod
+    def _check_singlet_spectrum(rsp_results):
+        """
+        Checks that the results hold singlet excited states, whose spectrum
+        is plotted. The intensities of triplet excited states are zero.
+
+        :param rsp_results:
+            The dictionary containing the linear response results.
+        """
+
+        assert_msg_critical(
+            rsp_results.get('spin', 'singlet') == 'singlet',
+            'Spectra are plotted for singlet excited states only; the ' +
+            'intensities of triplet excited states are zero.')
+
     def plot_xas(self,
                  rsp_results,
                  broadening_type="lorentzian",
@@ -403,6 +425,8 @@ class TdaEigenSolverBase(LinearSolver):
         :param ax:
             The matplotlib axis to plot on.
         """
+
+        self._check_singlet_spectrum(rsp_results)
 
         assert_msg_critical(
             not getattr(self, 'restricted_subspace', False),
@@ -435,6 +459,8 @@ class TdaEigenSolverBase(LinearSolver):
             The matplotlib axis to plot on.
         """
 
+        self._check_singlet_spectrum(rsp_results)
+
         assert_msg_critical(
             not getattr(self, 'restricted_subspace', False),
             'Plotting spectrum for restricted_subspace is not implemented.')
@@ -466,6 +492,8 @@ class TdaEigenSolverBase(LinearSolver):
             The matplotlib axis to plot on.
         """
 
+        self._check_singlet_spectrum(rsp_results)
+
         assert_msg_critical(
             not getattr(self, 'restricted_subspace', False),
             'Plotting spectrum for restricted_subspace is not implemented.')
@@ -496,6 +524,8 @@ class TdaEigenSolverBase(LinearSolver):
         :param ax:
             The matplotlib axis to plot on.
         """
+
+        self._check_singlet_spectrum(rsp_results)
 
         assert_msg_critical(
             not getattr(self, 'restricted_subspace', False),

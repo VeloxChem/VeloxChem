@@ -54,6 +54,7 @@ from .riresponse import release_ri_jk
 from .riresponse import release_ri_j
 from .rijkresponse import initialize_ri_jk
 from .rijkresponse import ri_jk_fock_matrices
+from .rijkresponse import ri_jk_exchange_matrices
 from .rijkresponse import ri_jk_fock_matrices_unrestricted
 from .rijresponse import initialize_ri_j
 from .rijresponse import ri_j_coulomb_matrices
@@ -665,10 +666,11 @@ class LinearSolver:
             'tamm_dancoff',
         }
 
-        # for backward compatibility
+        # for backward compatibility; such files predate the spin keyword of
+        # TdaEigenSolver and hold singlet excited states
         with h5py.File(checkpoint_file, 'r') as h5f:
             if ('response_settings' not in h5f or 'method_settings' not in h5f):
-                return True
+                return getattr(self, 'spin', 'singlet') == 'singlet'
 
         checkpoint_rsp_input = read_unparsed_input_from_hdf5(
             checkpoint_file, group_name='response_settings')
@@ -681,6 +683,11 @@ class LinearSolver:
         for key in excluded_rsp_keys:
             checkpoint_rsp_input.pop(key, None)
             current_rsp_input.pop(key, None)
+
+        # Checkpoint files written before TdaEigenSolver had the spin keyword
+        # hold singlet excited states.
+        if 'spin' in current_rsp_input and 'spin' not in checkpoint_rsp_input:
+            checkpoint_rsp_input['spin'] = 'singlet'
 
         # ri_coulomb and ri_jk are not method keywords, but older checkpoint
         # files hold them. They follow from ri and xcfun, which are compared.
@@ -2581,7 +2588,8 @@ class LinearSolver:
                       profiler=None,
                       comm=None,
                       dens_factors=None,
-                      cpcm_non_equilibrium=None):
+                      cpcm_non_equilibrium=None,
+                      spin='singlet'):
         """
         Computes Fock/Fxc matrix (2e part) for linear response calculation.
 
@@ -2613,10 +2621,27 @@ class LinearSolver:
             Whether the C-PCM response of a density uses the optical
             dielectric constant: one bool for all densities, or one for each
             density; None for non_equilibrium_solv of the solver.
+        :param spin:
+            'singlet' or 'triplet': the spin of the excitations the densities
+            belong to. A density is the alpha part of a closed-shell
+            transition density; its beta part is equal to it for a singlet and
+            opposite to it for a triplet. Only TdaEigenSolver passes
+            'triplet'.
 
         :return:
             The Fock matrix (2e part).
         """
+
+        assert_msg_critical(
+            spin in ('singlet', 'triplet'),
+            f'{type(self).__name__}._comp_lr_fock: spin is singlet or triplet')
+
+        # The beta part of a triplet transition density is opposite to its
+        # alpha part, and its total density is zero: the Coulomb matrix and
+        # the terms formed from the total density (PE, C-PCM, GOSTSHYP) are
+        # zero. The exchange is that of the alpha part; the XC kernel takes
+        # both parts.
+        triplet = (spin == 'triplet')
 
         if comm is None:
             comm = self.comm
@@ -2700,11 +2725,26 @@ class LinearSolver:
         # The SIMD RI-J driver takes the whole batch too: every density is
         # fitted against the same integrals, and the right-hand sides of the
         # fittings are reduced in one collective for the batch rather than one
-        # per density.
-        use_ri_coulomb = (self._uses_ri_coulomb() and fock_type == 'j')
+        # per density. A triplet has no Coulomb term.
+        use_ri_coulomb = (self._uses_ri_coulomb() and fock_type == 'j' and
+                          not triplet)
 
-        if use_ri_coulomb:
+        # A triplet has no Coulomb term and a pure functional no exact
+        # exchange: the two-electron part is zero.
+        triplet_zero = (triplet and fock_type == 'j')
+
+        if triplet_zero:
+            fock_arrays = [np.zeros(d.shape) for d in dens]
+
+        elif use_ri_coulomb:
             fock_arrays = ri_j_coulomb_matrices(self, dens, comm)
+
+        elif use_ri_jk and triplet:
+            fock_arrays = [
+                -k for k in ri_jk_exchange_matrices(
+                    self, basis, dens_factors, exchange_scaling_factor,
+                    erf_k_coef if need_omega else 0.0)
+            ]
 
         elif use_ri_jk:
             # For a range-separated hybrid the attenuated exchange is
@@ -2715,7 +2755,9 @@ class LinearSolver:
                 basis, dens_factors, exchange_scaling_factor,
                 erf_k_coef if need_omega else 0.0)
 
-        for idx in range(0 if (use_ri_jk or use_ri_coulomb) else num_densities):
+        four_center = not (use_ri_jk or use_ri_coulomb or triplet_zero)
+
+        for idx in range(num_densities if four_center else 0):
             if self.ri_coulomb:
                 assert_msg_critical(
                     fock_type == 'j',
@@ -2725,11 +2767,21 @@ class LinearSolver:
             den_mat_for_fock = make_matrix(basis, mat_t.general)
             den_mat_for_fock.set_values(dens[idx])
 
-            fock_mat = fock_drv.compute(screening, den_mat_for_fock,
-                                        fock_type, exchange_scaling_factor,
-                                        0.0, thresh_int)
+            if triplet:
+                # the scaled exchange alone
+                fock_mat = fock_drv.compute(screening, den_mat_for_fock, 'kx',
+                                            exchange_scaling_factor, 0.0,
+                                            thresh_int)
 
-            fock_np = fock_mat.to_numpy()
+                fock_np = -fock_mat.to_numpy()
+
+            else:
+                fock_mat = fock_drv.compute(screening, den_mat_for_fock,
+                                            fock_type, exchange_scaling_factor,
+                                            0.0, thresh_int)
+
+                fock_np = fock_mat.to_numpy()
+
             fock_mat = Matrix()
 
             if fock_type == 'j':
@@ -2762,13 +2814,19 @@ class LinearSolver:
             if self.xc_screening_threshold is not None:
                 xc_drv.set_screening_threshold(self.xc_screening_threshold)
 
-            xc_drv.integrate_fxc_fock(fock_arrays, molecule, basis, dens,
-                                      gs_density, molgrid, self.xcfun)
+            xc_drv.integrate_fxc_fock(fock_arrays,
+                                      molecule,
+                                      basis,
+                                      dens,
+                                      gs_density,
+                                      molgrid,
+                                      self.xcfun,
+                                      spin=spin)
 
             if profiler is not None:
                 profiler.add_timing_info('FockXC', tm.time() - t0)
 
-        if self._pe:
+        if self._pe and not triplet:
             t0 = tm.time()
             for idx in range(num_densities):
                 # closed-shell density only
@@ -2780,7 +2838,7 @@ class LinearSolver:
             if profiler is not None:
                 profiler.add_timing_info('FockPE', tm.time() - t0)
 
-        if self._cpcm:
+        if self._cpcm and not triplet:
 
             t0 = tm.time()
 
@@ -2804,7 +2862,7 @@ class LinearSolver:
             if profiler is not None:
                 profiler.add_timing_info('FockCPCM', tm.time() - t0)
 
-        if self._gostshyp:
+        if self._gostshyp and not triplet:
 
             t0 = tm.time()
             gs_dm = gs_dm_gost[0]
@@ -3809,6 +3867,9 @@ class LinearSolver:
 
         if nstates is not None:
             cur_str = 'Number of States                : ' + str(nstates)
+            self.ostream.print_header(cur_str.ljust(str_width))
+        if getattr(self, 'spin', 'singlet') == 'triplet':
+            cur_str = 'Spin of Excited States          : Triplet'
             self.ostream.print_header(cur_str.ljust(str_width))
         if n_freqs is not None:
             cur_str = 'Number of Frequencies           : ' + str(n_freqs)
@@ -5050,8 +5111,9 @@ class LinearSolver:
             vis_drv.compute(cubic_grid, molecule, basis, nto_coefs, ind_occ)
 
             if self.rank == mpi_master():
-                occ_cube_name = '{:s}_S{:d}_NTO_H{:d}{:s}.cube'.format(
-                    base_fname, root + 1, i_nto + 1, nto_spin[:1])
+                occ_cube_name = '{:s}_{:s}{:d}_NTO_H{:d}{:s}.cube'.format(
+                    base_fname, self._get_state_letter(), root + 1, i_nto + 1,
+                    nto_spin[:1])
                 vis_drv.write_data(occ_cube_name, cubic_grid, molecule, 'nto',
                                    ind_occ, cube_spin_str)
                 filenames.append(occ_cube_name)
@@ -5065,8 +5127,9 @@ class LinearSolver:
             vis_drv.compute(cubic_grid, molecule, basis, nto_coefs, ind_vir)
 
             if self.rank == mpi_master():
-                vir_cube_name = '{:s}_S{:d}_NTO_P{:d}{:s}.cube'.format(
-                    base_fname, root + 1, i_nto + 1, nto_spin[:1])
+                vir_cube_name = '{:s}_{:s}{:d}_NTO_P{:d}{:s}.cube'.format(
+                    base_fname, self._get_state_letter(), root + 1, i_nto + 1,
+                    nto_spin[:1])
                 vis_drv.write_data(vir_cube_name, cubic_grid, molecule, 'nto',
                                    ind_vir, cube_spin_str)
                 filenames.append(vir_cube_name)
@@ -5181,8 +5244,8 @@ class LinearSolver:
         vis_drv.compute(cubic_grid, molecule, basis, dens_DA, 0, 'alpha')
 
         if self.rank == mpi_master():
-            detach_cube_name = '{:s}_S{:d}_detach.cube'.format(
-                base_fname, root + 1)
+            detach_cube_name = '{:s}_{:s}{:d}_detach.cube'.format(
+                base_fname, self._get_state_letter(), root + 1)
             vis_drv.write_data(detach_cube_name, cubic_grid, molecule,
                                'detachment', 0, 'alpha')
             filenames.append(detach_cube_name)
@@ -5194,8 +5257,8 @@ class LinearSolver:
         vis_drv.compute(cubic_grid, molecule, basis, dens_DA, 1, 'alpha')
 
         if self.rank == mpi_master():
-            attach_cube_name = '{:s}_S{:d}_attach.cube'.format(
-                base_fname, root + 1)
+            attach_cube_name = '{:s}_{:s}{:d}_attach.cube'.format(
+                base_fname, self._get_state_letter(), root + 1)
             vis_drv.write_data(attach_cube_name, cubic_grid, molecule,
                                'attachment', 1, 'alpha')
             filenames.append(attach_cube_name)
@@ -5359,6 +5422,19 @@ class LinearSolver:
 
         return excitation_details
 
+    def _get_state_letter(self):
+        """
+        Gets the letter that labels the excited states.
+
+        :return:
+            'T' for triplet excited states (the spin of TdaEigenSolver set to
+            'triplet'), 'S' otherwise.
+        """
+
+        if getattr(self, 'spin', 'singlet') == 'triplet':
+            return 'T'
+        return 'S'
+
     def _print_transition_dipoles(self, title, trans_dipoles):
         """
         Prints transition dipole moments to output stream.
@@ -5369,7 +5445,7 @@ class LinearSolver:
             The transition dipole moments.
         """
 
-        spin_str = 'S'
+        spin_str = self._get_state_letter()
 
         valstr = title
         self.ostream.print_header(valstr.ljust(92))
@@ -5394,7 +5470,7 @@ class LinearSolver:
             The dictionary containing response results.
         """
 
-        spin_str = 'S'
+        spin_str = self._get_state_letter()
 
         valstr = title
         self.ostream.print_header(valstr.ljust(92))
@@ -5419,7 +5495,7 @@ class LinearSolver:
             The dictionary containing response results.
         """
 
-        spin_str = 'S'
+        spin_str = self._get_state_letter()
 
         valstr = title
         self.ostream.print_header(valstr.ljust(92))

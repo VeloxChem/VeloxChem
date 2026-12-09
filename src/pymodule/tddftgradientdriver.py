@@ -60,7 +60,8 @@ from .profiler import Profiler
 from .inputparser import parse_input
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
                            get_ri_auxiliary_basis,
-                           dft_and_ri_sanity_check)
+                           dft_and_ri_sanity_check,
+                           excited_state_spin_sanity_check)
 
 
 class TddftGradientDriver(GradientDriver):
@@ -231,6 +232,9 @@ class TddftGradientDriver(GradientDriver):
         molecule_sanity_check(molecule)
         scf_results_sanity_check(self, self._scf_drv.scf_tensors)
         dft_and_ri_sanity_check(self, 'compute')
+        excited_state_spin_sanity_check(self,
+                                        rsp_results=rsp_results,
+                                        rsp_drv=rsp_drv)
 
         # TODO: replace with a sanity check?
         if isinstance(rsp_drv, TdaEigenSolver):

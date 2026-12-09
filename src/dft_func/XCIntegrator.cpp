@@ -133,11 +133,12 @@ CXCIntegrator::integrateFxcFock(const std::vector<double*>&       aoFockPointers
                                 const std::vector<const double*>& rwDensityPointers,
                                 const std::vector<const double*>& gsDensityPointers,
                                 const CMolecularGrid&             molecularGrid,
-                                const std::string&                xcFuncLabel) const -> void
+                                const std::string&                xcFuncLabel,
+                                const std::string&                spin) const -> void
 {
     auto fvxc = vxcfuncs::getExchangeCorrelationFunctional(xcFuncLabel);
 
-    return integrateFxcFock(aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, fvxc);
+    return integrateFxcFock(aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, fvxc, spin);
 }
 
 auto
@@ -147,8 +148,12 @@ CXCIntegrator::integrateFxcFock(const std::vector<double*>&       aoFockPointers
                                 const std::vector<const double*>& rwDensityPointers,
                                 const std::vector<const double*>& gsDensityPointers,
                                 const CMolecularGrid&             molecularGrid,
-                                const CXCFunctional&              fvxc) const -> void
+                                const CXCFunctional&              fvxc,
+                                const std::string&                spin) const -> void
 {
+    errors::assertMsgCritical((spin == "singlet") || (spin == "triplet"),
+                              std::string("XCIntegrator.integrateFxcFock: spin is singlet or triplet"));
+
     auto xcfuntype = fvxc.getFunctionalType();
 
     if (gsDensityPointers.size() == 1)
@@ -156,15 +161,20 @@ CXCIntegrator::integrateFxcFock(const std::vector<double*>&       aoFockPointers
         if (xcfuntype == xcfun::lda)
         {
             xcintlda::integrateFxcFockForLdaClosedShell(
-                aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, _screeningThresholdForGTOValues, fvxc);
+                aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, _screeningThresholdForGTOValues, fvxc, spin);
         }
         else if (xcfuntype == xcfun::gga)
         {
             xcintgga::integrateFxcFockForGgaClosedShell(
-                aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, _screeningThresholdForGTOValues, fvxc);
+                aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, _screeningThresholdForGTOValues, fvxc, spin);
         }
         else if (xcfuntype == xcfun::mgga)
         {
+            // the closed-shell meta-GGA kernel sums the alpha-alpha and
+            // alpha-beta derivatives for a singlet
+            errors::assertMsgCritical(spin == "singlet",
+                                      std::string("XCIntegrator.integrateFxcFock: Triplet not implemented for meta-GGA"));
+
             xcintmgga::integrateFxcFockForMetaGgaClosedShell(
                 aoFockPointers, molecule, basis, rwDensityPointers, gsDensityPointers, molecularGrid, _screeningThresholdForGTOValues, fvxc);
         }
@@ -177,6 +187,11 @@ CXCIntegrator::integrateFxcFock(const std::vector<double*>&       aoFockPointers
     }
     else
     {
+        // spin applies to a closed-shell ground state; the open-shell
+        // integration takes alpha and beta perturbed densities of their own
+        errors::assertMsgCritical(spin == "singlet",
+                                  std::string("XCIntegrator.integrateFxcFock: Triplet needs one ground-state density"));
+
         if (xcfuntype == xcfun::lda)
         {
             xcintlda::integrateFxcFockForLdaOpenShell(

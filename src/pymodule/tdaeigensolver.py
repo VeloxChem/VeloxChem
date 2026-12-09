@@ -35,7 +35,9 @@ import time as tm
 import math
 
 from .veloxchemlib import mpi_master, rotatory_strength_in_cgs
+from .veloxchemlib import hartree_in_ev
 from .veloxchemlib import denmat
+from .veloxchemlib import xcfun as xcfun_enum
 from .aodensitymatrix import AODensityMatrix
 from .profiler import Profiler
 from .tdaeigensolverbase import TdaEigenSolverBase
@@ -74,6 +76,7 @@ class TdaEigenSolver(TdaEigenSolverBase):
           the restricted subspace.
         - num_virtual_orbitals: The number of virtual orbitals involved in
           the restricted subspace.
+        - spin: The spin of the excited states, 'singlet' or 'triplet'.
 
         The other instance variables are those of TdaEigenSolverBase.
     """
@@ -90,7 +93,11 @@ class TdaEigenSolver(TdaEigenSolverBase):
         self.num_virtual_orbitals = 0
         self.num_valence_orbitals = 0
 
+        # spin of the excited states
+        self.spin = 'singlet'
+
         self._input_keywords['response'].update({
+            'spin': ('str_lower', 'spin of excited states: singlet, triplet'),
             'restricted_subspace':
                 ('bool', 'restricted subspace approximation'),
             'num_valence_orbitals':
@@ -134,6 +141,17 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
         # check DFT and RI setup
         dft_and_ri_sanity_check(self, 'compute')
+
+        # check spin of excited states
+        assert_msg_critical(
+            self.spin in ('singlet', 'triplet'),
+            f'{type(self).__name__}: spin is singlet or triplet')
+
+        if self.spin == 'triplet' and self._dft:
+            assert_msg_critical(
+                self.xcfun.get_func_type() != xcfun_enum.mgga,
+                f'{type(self).__name__}: triplet excitations are not ' +
+                'implemented for meta-GGA functionals')
 
         # check pe setup
         pe_sanity_check(self, molecule=molecule)
@@ -286,9 +304,15 @@ class TdaEigenSolver(TdaEigenSolverBase):
                                                       molecule, basis)
                     tfactors = self._get_trans_density_factors(
                         trial_mat, scf_results, molecule, basis)
-                    fock = self._comp_lr_fock(tdens, molecule, basis, eri_dict,
-                                              dft_dict, pe_dict, profiler,
-                                              dens_factors=tfactors)
+                    fock = self._comp_lr_fock(tdens,
+                                              molecule,
+                                              basis,
+                                              eri_dict,
+                                              dft_dict,
+                                              pe_dict,
+                                              profiler,
+                                              dens_factors=tfactors,
+                                              spin=self.spin)
                     if self.rank == mpi_master():
                         sig_mat = self._get_sigmas(fock, scf_results, molecule,
                                                    basis, trial_mat)
@@ -321,9 +345,15 @@ class TdaEigenSolver(TdaEigenSolverBase):
                                               basis)
             tfactors = self._get_trans_density_factors(trial_mat, scf_results,
                                                        molecule, basis)
-            fock = self._comp_lr_fock(tdens, molecule, basis, eri_dict,
-                                      dft_dict, pe_dict, profiler,
-                                      dens_factors=tfactors)
+            fock = self._comp_lr_fock(tdens,
+                                      molecule,
+                                      basis,
+                                      eri_dict,
+                                      dft_dict,
+                                      pe_dict,
+                                      profiler,
+                                      dens_factors=tfactors,
+                                      spin=self.spin)
 
             profiler.start_timer('ReducedSpace')
 
@@ -408,8 +438,16 @@ class TdaEigenSolver(TdaEigenSolverBase):
             eigvals, rnorms = self.solver.get_eigenvalues()
             eigvecs = self.solver.ritz_vectors.copy()
 
-            trans_dipoles = self._comp_trans_dipoles(integrals, eigvals,
-                                                     eigvecs, mo_occ, mo_vir)
+            if self.spin == 'triplet':
+                # the spin-integrated transition density of a triplet is zero
+                trans_dipoles = {
+                    'electric': np.zeros((self.nstates, 3)),
+                    'velocity': np.zeros((self.nstates, 3)),
+                    'magnetic': np.zeros((self.nstates, 3)),
+                }
+            else:
+                trans_dipoles = self._comp_trans_dipoles(
+                    integrals, eigvals, eigvecs, mo_occ, mo_vir)
 
             oscillator_strengths = (2.0 / 3.0) * np.sum(
                 trans_dipoles['electric']**2, axis=1) * eigvals
@@ -425,6 +463,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
         dens_cube_files = []
 
         excitation_details = []
+
+        state_letter = self._get_state_letter()
 
         for s in range(self.nstates):
             if self.rank == mpi_master() and self._is_converged:
@@ -454,7 +494,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
             if self.nto and self._is_converged:
                 self.ostream.print_info(
-                    'Running NTO analysis for S{:d}...'.format(s + 1))
+                    'Running NTO analysis for {:s}{:d}...'.format(
+                        state_letter, s + 1))
                 self.ostream.flush()
 
                 if self.rank == mpi_master():
@@ -466,7 +507,7 @@ class TdaEigenSolver(TdaEigenSolverBase):
                     nto_lambdas.append(nto_lam[lam_start:lam_end])
 
                     # Add the NTO to the final hdf5 file.
-                    nto_label = f'NTO_S{s + 1}'
+                    nto_label = f'NTO_{state_letter}{s + 1}'
                     if final_h5_fname is not None:
                         nto_mo.write_hdf5(final_h5_fname,
                                           label=f'rsp/nto/{nto_label}_')
@@ -483,8 +524,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
             if self.detach_attach and self._is_converged:
                 self.ostream.print_info(
-                    'Running detachment/attachment analysis for S{:d}...'.
-                    format(s + 1))
+                    'Running detachment/attachment analysis for {:s}{:d}...'.
+                    format(state_letter, s + 1))
                 self.ostream.flush()
 
                 if self.rank == mpi_master():
@@ -493,7 +534,7 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
                     # Add the detachment and attachment density matrices
                     # to the final hdf5 file
-                    state_label = f'S{s + 1}'
+                    state_label = f'{state_letter}{s + 1}'
                     if final_h5_fname is not None:
                         write_detach_attach_to_hdf5(final_h5_fname, state_label,
                                                     dens_D, dens_A)
@@ -561,7 +602,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
             if self.save_solutions and final_h5_fname is not None:
                 full_solutions_keys = [
-                    'S{:d}'.format(s + 1) for s in range(self.nstates)
+                    '{:s}{:d}'.format(state_letter, s + 1)
+                    for s in range(self.nstates)
                 ]
                 write_rsp_results_to_hdf5(
                     final_h5_fname,
@@ -569,6 +611,8 @@ class TdaEigenSolver(TdaEigenSolverBase):
 
             # add rsp type
             ret_dict.update({'rsp_type': 'tda'})
+
+            ret_dict['spin'] = self.spin
 
             if self.nto:
                 ret_dict['nto_lambdas'] = nto_lambdas
@@ -608,6 +652,36 @@ class TdaEigenSolver(TdaEigenSolverBase):
         else:
             # not converged
             return {}
+
+    def _print_results(self, results):
+        """
+        Prints results to output stream. For triplet excited states only the
+        excitation energies and the character of the excitations are printed:
+        their transition moments are zero.
+
+        :param results:
+            The dictionary containing response results.
+        """
+
+        if self.spin != 'triplet':
+            super()._print_results(results)
+            return
+
+        title = 'Triplet Excitation Energies'
+        self.ostream.print_header(title.ljust(92))
+        self.ostream.print_header(('-' * len(title)).ljust(92))
+        for s, e in enumerate(results['eigenvalues']):
+            valstr = 'Excited State {:>5s}: '.format('T' + str(s + 1))
+            valstr += '{:15.8f} a.u. '.format(e)
+            valstr += '{:12.5f} eV'.format(e * hartree_in_ev())
+            self.ostream.print_header(valstr.ljust(92))
+        self.ostream.print_blank()
+        self.ostream.print_info(
+            'Transition moments to triplet states are zero by spin ' +
+            'symmetry (no spin-orbit coupling).')
+        self.ostream.print_blank()
+
+        self._print_excitation_details('Character of excitations:', results)
 
     def _get_mo_occ_and_mo_vir(self, scf_results, nocc):
         """

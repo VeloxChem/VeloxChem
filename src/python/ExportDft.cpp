@@ -132,7 +132,8 @@ CXCIntegrator_integrate_fxc_fock(const CXCIntegrator&                    self,
                                  const std::vector<py::array_t<double>>& rwDensityArrays,
                                  const std::vector<py::array_t<double>>& gsDensityArrays,
                                  const CMolecularGrid&                   molecularGrid,
-                                 const CXCFunctional&                    fvxc) -> void
+                                 const CXCFunctional&                    fvxc,
+                                 const std::string&                      spin) -> void
 {
     auto        num_focks   = static_cast<int>(aoFockArrays.size());
     auto        num_rw_dens = static_cast<int>(rwDensityArrays.size());
@@ -153,7 +154,7 @@ CXCIntegrator_integrate_fxc_fock(const CXCIntegrator&                    self,
     auto fock_pointers    = arrays_to_mutable_pointers(aoFockArrays);
     auto rw_dens_pointers = arrays_to_const_pointers(rwDensityArrays);
     auto gs_dens_pointers = arrays_to_const_pointers(gsDensityArrays);
-    self.integrateFxcFock(fock_pointers, molecule, basis, rw_dens_pointers, gs_dens_pointers, molecularGrid, fvxc);
+    self.integrateFxcFock(fock_pointers, molecule, basis, rw_dens_pointers, gs_dens_pointers, molecularGrid, fvxc, spin);
 }
 
 static auto
@@ -515,11 +516,20 @@ export_dft(py::module& m)
                const std::vector<py::array_t<double>>& rwDensityArrays,
                const std::vector<py::array_t<double>>& gsDensityArrays,
                const CMolecularGrid&                   molecularGrid,
-               const std::string&                      xcFuncLabel) -> void {
+               const std::string&                      xcFuncLabel,
+               const std::string&                      spin) -> void {
                 auto fvxc = vxcfuncs::getExchangeCorrelationFunctional(xcFuncLabel);
-                CXCIntegrator_integrate_fxc_fock(self, aoFockArrays, molecule, basis, rwDensityArrays, gsDensityArrays, molecularGrid, fvxc);
+                CXCIntegrator_integrate_fxc_fock(self, aoFockArrays, molecule, basis, rwDensityArrays, gsDensityArrays, molecularGrid, fvxc, spin);
             },
-            "Integrates 2nd-order exchange-correlation contribution.")
+            "Integrates 2nd-order exchange-correlation contribution. spin is 'singlet' or 'triplet' (closed-shell ground state, LDA or GGA) for the excitations the perturbed densities belong to.",
+            py::arg("fock_arrays"),
+            py::arg("molecule"),
+            py::arg("basis"),
+            py::arg("rw_density_arrays"),
+            py::arg("gs_density_arrays"),
+            py::arg("molecular_grid"),
+            py::arg("xc_func_label"),
+            py::arg("spin") = "singlet")
         .def(
             "integrate_fxc_fock",
             [](const CXCIntegrator&                    self,
@@ -529,10 +539,19 @@ export_dft(py::module& m)
                const std::vector<py::array_t<double>>& rwDensityArrays,
                const std::vector<py::array_t<double>>& gsDensityArrays,
                const CMolecularGrid&                   molecularGrid,
-               const CXCFunctional&                    fvxc) -> void {
-                CXCIntegrator_integrate_fxc_fock(self, aoFockArrays, molecule, basis, rwDensityArrays, gsDensityArrays, molecularGrid, fvxc);
+               const CXCFunctional&                    fvxc,
+               const std::string&                      spin) -> void {
+                CXCIntegrator_integrate_fxc_fock(self, aoFockArrays, molecule, basis, rwDensityArrays, gsDensityArrays, molecularGrid, fvxc, spin);
             },
-            "Integrates 2nd-order exchange-correlation contribution.")
+            "Integrates 2nd-order exchange-correlation contribution. spin is 'singlet' or 'triplet' (closed-shell ground state, LDA or GGA) for the excitations the perturbed densities belong to.",
+            py::arg("fock_arrays"),
+            py::arg("molecule"),
+            py::arg("basis"),
+            py::arg("rw_density_arrays"),
+            py::arg("gs_density_arrays"),
+            py::arg("molecular_grid"),
+            py::arg("xc_functional"),
+            py::arg("spin") = "singlet")
         .def(
             "integrate_kxc_fock",
             [](const CXCIntegrator&                    self,

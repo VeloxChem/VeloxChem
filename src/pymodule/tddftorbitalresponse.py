@@ -44,6 +44,7 @@ from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
                            dft_and_ri_sanity_check, pe_sanity_check,
                            solvation_model_sanity_check,
                            rsp_results_solvation_sanity_check,
+                           excited_state_spin_sanity_check,
                            gostshyp_sanity_check,
                            environment_compatibility_sanity_check)
 
@@ -118,6 +119,8 @@ class TddftOrbitalResponse(CphfSolver):
             The dictionary of results from a converged linear response
             calculation.
         """
+
+        excited_state_spin_sanity_check(self, rsp_results=rsp_results)
 
         super().compute(molecule, basis, scf_tensors, rsp_results)
 
