@@ -39,6 +39,7 @@ import time as tm
 from .veloxchemlib import mpi_master
 from .veloxchemlib import get_number_of_threads
 from .errorhandler import assert_msg_critical
+from ._version import __version__
 
 
 def format_float(value, width, decimals):
@@ -469,6 +470,7 @@ class OutputStream:
         self.print_title('')
         self.print_title('VELOXCHEM')
         self.print_title('AN ELECTRONIC STRUCTURE CODE')
+        self.print_title(f'Version {__version__}')
         self.print_title('')
         self.print_title('Copyright 2018-2026 VeloxChem developers')
         self.print_separator()

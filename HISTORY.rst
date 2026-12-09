@@ -2,8 +2,8 @@
 History
 =======
 
-1.0.0 (<date>)
---------------
+1.0.0 (2026-12-09)
+------------------
 
 VeloxChem was presented in 2020
 `[1] <https://doi.org/10.1002/wcms.1457>`__ as a program for real and complex linear
