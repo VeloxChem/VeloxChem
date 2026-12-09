@@ -23,7 +23,7 @@ Contributors
 * David Carrasco de Busturia
 * Manuel Hodecker
 * Mickael Delcey
-* Karan Ahmadazdeh
+* Karan Ahmadzadeh
 * Erik Vitols
 * Olav Vahtras
 * Juan de Gracia
@@ -56,4 +56,4 @@ Contributors
 * Michael F. Herbst
 * Joe Jordan
 
-The list of contributors was obtained 2026-12-04 by ``git shortlog -sn``
+The list of contributors was obtained 2026-12-09 by ``git shortlog -sn``
