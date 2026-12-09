@@ -2047,7 +2047,8 @@ class RedoxCalculator:
         )
 
     def _get_or_compute_state(self, mol_obj, label: str, file_tag: str = "",
-                              conformer_search: bool = False) -> Optional[GibbsResult]:
+                              conformer_search: bool = False,
+                              screening: bool = False) -> Optional[GibbsResult]:
         """
         Reuse a saved GibbsResult by exact filename first, then by structural
         identity, otherwise compute it.
@@ -2090,7 +2091,8 @@ class RedoxCalculator:
             return existing
         if conformer_search:
             mol_obj = self._conformer_search(mol_obj, label)
-        return self.compute_gibbs(mol_obj, label, file_tag=file_tag)
+        return self.compute_gibbs(mol_obj, label, file_tag=file_tag,
+                                  screening=screening)
 
 
     def _load_existing_run_results(self, file_tag: str = "") -> list[GibbsResult]:
@@ -2174,36 +2176,35 @@ class RedoxCalculator:
 
         log.info("Scanning %d basic site(s) for protonation.", len(basic_atoms))
 
-        best_plus = profile.MH_plus
-        best_rad = profile.MH_rad
-        min_gp = best_plus.g_total if best_plus is not None else float("inf")
-        min_gr = best_rad.g_total if best_rad is not None else float("inf")
+        # Every site: optimisation + solvent SP only (screening). The site
+        # with the lowest solvent SP then gets the Gibbs correction and the
+        # vacuum SP in _select_best_site.
+        plus_results = []
+        rad_results = []
 
         for idx in basic_atoms:
             if profile.MH_plus is None:
-                res_p = self._get_or_compute_state(
+                plus_results.append(self._get_or_compute_state(
                     self.protonate(mol_obj, idx, init_charge + 1),
                     f"MH+_site{idx}",
                     file_tag=run_tag,
                     conformer_search=conformer_search,
-                )
-                if res_p and res_p.g_total < min_gp:
-                    min_gp, best_plus = res_p.g_total, res_p
+                    screening=True,
+                ))
 
             if profile.MH_rad is None:
-                res_r = self._get_or_compute_state(
+                rad_results.append(self._get_or_compute_state(
                     self.protonate(mol_obj, idx, init_charge),
                     f"MH_rad_site{idx}",
                     file_tag=run_tag,
                     conformer_search=conformer_search,
-                )
-                if res_r and res_r.g_total < min_gr:
-                    min_gr, best_rad = res_r.g_total, res_r
+                    screening=True,
+                ))
 
         if profile.MH_plus is None:
-            profile.MH_plus = best_plus
+            profile.MH_plus = self._select_best_site(plus_results, file_tag=run_tag)
         if profile.MH_rad is None:
-            profile.MH_rad = best_rad
+            profile.MH_rad = self._select_best_site(rad_results, file_tag=run_tag)
 
         if profile.MH_plus is None:
             log.warning("No MH_plus state available after protonation scan.")
@@ -2236,36 +2237,34 @@ class RedoxCalculator:
 
         log.info("Scanning %d acidic site(s) for deprotonation.", len(acidic_H))
 
-        best_dep = profile.M_deprot
-        best_dep_rad = profile.M_deprot_rad
-        min_gd = best_dep.g_total if best_dep is not None else float("inf")
-        min_gdr = best_dep_rad.g_total if best_dep_rad is not None else float("inf")
+        # Same screening as for protonation: solvent SP for every site, the
+        # full treatment only for the lowest-energy site.
+        dep_results = []
+        dep_rad_results = []
 
         for h_idx in acidic_H:
             if profile.M_deprot is None:
-                res_d = self._get_or_compute_state(
+                dep_results.append(self._get_or_compute_state(
                     self.deprotonate(mol_obj, h_idx, init_charge - 1),
                     f"M_deprot_site{h_idx}",
                     file_tag=run_tag,
                     conformer_search=conformer_search,
-                )
-                if res_d and res_d.g_total < min_gd:
-                    min_gd, best_dep = res_d.g_total, res_d
+                    screening=True,
+                ))
 
             if profile.M_deprot_rad is None:
-                res_dr = self._get_or_compute_state(
+                dep_rad_results.append(self._get_or_compute_state(
                     self.deprotonate(mol_obj, h_idx, init_charge),
                     f"M_deprot_rad_site{h_idx}",
                     file_tag=run_tag,
                     conformer_search=conformer_search,
-                )
-                if res_dr and res_dr.g_total < min_gdr:
-                    min_gdr, best_dep_rad = res_dr.g_total, res_dr
+                    screening=True,
+                ))
 
         if profile.M_deprot is None:
-            profile.M_deprot = best_dep
+            profile.M_deprot = self._select_best_site(dep_results, file_tag=run_tag)
         if profile.M_deprot_rad is None:
-            profile.M_deprot_rad = best_dep_rad
+            profile.M_deprot_rad = self._select_best_site(dep_rad_results, file_tag=run_tag)
 
         if profile.M_deprot is None:
             log.warning("No M_deprot state available after deprotonation scan.")
@@ -3220,9 +3219,16 @@ class RedoxCalculator:
         vertical_fallback_xyz: Optional[str] = None,
         vertical_fallback_g_corr: Optional[float] = None,
         vertical_fallback_corr_available: bool = True,
+        screening: bool = False,
     ) -> Optional[GibbsResult]:
         """
         Compute the composite Gibbs free energy for one electronic state.
+
+        With ``screening=True`` (used for protonation/deprotonation sites) only
+        the geometry optimisation and the solvent single-point are run; the
+        Gibbs correction and the vacuum single-point are left out
+        (``g_corr = 0``, ``scf_vacuum = 0``) and added later for the
+        lowest-energy site by ``_finish_screened_state``.
 
         Steps
         -----
@@ -3324,12 +3330,13 @@ class RedoxCalculator:
             vertical_fallback_xyz=vertical_fallback_xyz,
             vertical_fallback_g_corr=vertical_fallback_g_corr,
             vertical_fallback_corr_available=vertical_fallback_corr_available,
+            screening=screening,
         )
         
     def _compute_gibbs_in_workdir(
         self, mol_obj, label, file_name_base, charge, mult, workdir,
         vertical_fallback_xyz=None, vertical_fallback_g_corr=None,
-        vertical_fallback_corr_available=True,
+        vertical_fallback_corr_available=True, screening=False,
     ):
         """Inner implementation of compute_gibbs running inside the per-state work directory."""
 
@@ -3385,7 +3392,7 @@ class RedoxCalculator:
         )
 
         scf_opt.xcfun       = self.xcfun_opt
-        scf_opt.ri_jk       = False
+        scf_opt.ri_jk       = True
         scf_opt.max_iter    = 200
         scf_opt.conv_thresh = 1e-5
         scf_opt.dispersion  = True
@@ -3404,9 +3411,6 @@ class RedoxCalculator:
             log.info("  [%s] Step 2: geometry optimisation", label)
             opt_drv              = vlx.OptimizationDriver(scf_opt)
             opt_drv.max_iter     = 150
-            opt_drv.conv_energy  = 1e-5
-            opt_drv.conv_grms    = 3e-4
-            opt_drv.conv_gmax    = 1.2e-3
             opt_drv.conv_maxiter = True
             
 
@@ -3501,6 +3505,13 @@ class RedoxCalculator:
                         label,
                         g_corr,
                     )
+                elif screening:
+                    log.info(
+                        "  [%s] Step 3 skipped: site screening (solvent SP only); "
+                        "g_corr is added later if this site is the best one",
+                        label,
+                    )
+                    g_corr = 0.0
                 elif method == "none":
                     log.info(
                         "  [%s] Step 3 skipped: gibbs_correction_method='none' "
@@ -3508,40 +3519,8 @@ class RedoxCalculator:
                         label,
                     )
                     g_corr = 0.0
-                elif method == "xtb":
-                    g_corr = _xtb_gibbs_correction(
-                        opt_mol,
-                        temperature=self.temperature,
-                    )
-                elif method == "scf":
-                    g_corr = _scf_gibbs_correction(
-                        opt_mol,
-                        basis_name=self.scf_gibbs_basis,
-                        xcfun=self.scf_gibbs_xcfun,
-                        temperature=self.temperature,
-                        ri_jk=False,
-                        dispersion=self.sp_dispersion,
-                        solvation=self.scf_gibbs_solvation,
-                        mult=mult,
-                        smd_solvent=self.smd_solvent,
-                    )
                 else:
-                    raise ValueError(
-                        f"Unsupported gibbs_correction_method {method!r}. "
-                        "Use 'none', 'xtb', or 'scf'."
-                    )
-
-                # Sanity check: thermal correction should be small relative
-                # to molecule size. A broken thermochemistry run can give
-                # wildly wrong values.
-                n_atoms_check = opt_mol.number_of_atoms()
-                g_corr_limit = 0.05 * n_atoms_check
-                if abs(g_corr) > g_corr_limit:
-                    raise ValueError(
-                        f"g_corr = {g_corr:.4f} au exceeds the plausible "
-                        f"limit of +/-{g_corr_limit:.3f} au for a "
-                        f"{n_atoms_check}-atom molecule."
-                    )
+                    g_corr = self._thermal_correction(opt_mol, mult)
                 log.info("  [%s] Step 3 done: g_corr = %.6f au", label, g_corr)
             except Exception as corr_exc:
                 log.warning(
@@ -3556,19 +3535,23 @@ class RedoxCalculator:
                 mm_corr_ok = (g_corr != 0.0)
 
             # ---- DFT single-points --------------------------------------
-            _print0('vac single point')
-            _status("  [%s] vacuum SP starting", label)
-            sp_vac = _run_sp(
-                opt_mol,
-                self.basis_sp,
-                self.xcfun_sp,
-                self.ri_jk,
-                self.sp_dispersion,
-                None,
-                mult,
-                smd_solvent=None)
-            _status("  [%s] vacuum SP returned", label)
-            _print0('vaccum done')
+            if screening:
+                # Site screening: the vacuum SP is only run for the best site.
+                sp_vac = {"scf_energy": 0.0}
+            else:
+                _print0('vac single point')
+                _status("  [%s] vacuum SP starting", label)
+                sp_vac = _run_sp(
+                    opt_mol,
+                    self.basis_sp,
+                    self.xcfun_sp,
+                    self.ri_jk,
+                    self.sp_dispersion,
+                    None,
+                    mult,
+                    smd_solvent=None)
+                _status("  [%s] vacuum SP returned", label)
+                _print0('vaccum done')
             
             
             log.info("  [%s] Step 4: solvent single-point (%s/%s)", label, self.xcfun_sp, self.basis_sp)
@@ -3597,8 +3580,9 @@ class RedoxCalculator:
             # A positive value means the SMD calculation failed silently --
             # most common for anions with diffuse basis sets.
             dg_solv = sp_solv["scf_energy"] - sp_vac["scf_energy"]
-            log.info("  [%s] Solvation energy = %.4f au", label, dg_solv)
-            if dg_solv > 0.001:
+            if not screening:
+                log.info("  [%s] Solvation energy = %.4f au", label, dg_solv)
+            if not screening and dg_solv > 0.001:
                 log.warning(
                     "  [%s] Solvation energy is POSITIVE (%.4f au = %.1f kJ/mol) "
                     "-- the SMD single-point likely did not converge properly. "
@@ -3701,6 +3685,158 @@ class RedoxCalculator:
                 raise
             return None
 
+
+    def _thermal_correction(self, opt_mol, mult: int) -> float:
+        """Gibbs thermal correction (xtb or scf) with the size sanity check."""
+        method = self.gibbs_correction_method
+        if method == "xtb":
+            g_corr = _xtb_gibbs_correction(
+                opt_mol,
+                temperature=self.temperature,
+            )
+        elif method == "scf":
+            g_corr = _scf_gibbs_correction(
+                opt_mol,
+                basis_name=self.scf_gibbs_basis,
+                xcfun=self.scf_gibbs_xcfun,
+                temperature=self.temperature,
+                ri_jk=False,
+                dispersion=self.sp_dispersion,
+                solvation=self.scf_gibbs_solvation,
+                mult=mult,
+                smd_solvent=self.smd_solvent,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported gibbs_correction_method {method!r}. "
+                "Use 'none', 'xtb', or 'scf'."
+            )
+
+        # Sanity check: thermal correction should be small relative
+        # to molecule size. A broken thermochemistry run can give
+        # wildly wrong values.
+        n_atoms_check = opt_mol.number_of_atoms()
+        g_corr_limit = 0.05 * n_atoms_check
+        if abs(g_corr) > g_corr_limit:
+            raise ValueError(
+                f"g_corr = {g_corr:.4f} au exceeds the plausible "
+                f"limit of +/-{g_corr_limit:.3f} au for a "
+                f"{n_atoms_check}-atom molecule."
+            )
+        return g_corr
+
+    @staticmethod
+    def _is_screened_only(result: Optional[GibbsResult]) -> bool:
+        """True for a site result that still lacks g_corr and the vacuum SP."""
+        return result is not None and float(result.scf_vacuum) == 0.0
+
+    def _finish_screened_state(
+        self,
+        result: GibbsResult,
+        file_tag: str = "",
+    ) -> Optional[GibbsResult]:
+        """
+        Add the Gibbs correction and the vacuum single-point to a screened
+        site result (optimised geometry + solvent SP), using the stored
+        geometry and solvent energy, and overwrite its HDF5 file.
+        """
+        import copy
+
+        label = str(result.label)
+        mult = int(result.multiplicity)
+        opt_mol = vlx.Molecule.read_xyz_string(result.geometry_xyz)
+        opt_mol.set_charge(int(result.charge))
+        opt_mol.set_multiplicity(mult)
+        h5_path = self._state_h5_path(opt_mol, label, file_tag=file_tag)
+
+        _status("  [%s] best site: adding Gibbs correction and vacuum SP", label)
+        try:
+            if self.gibbs_correction_method == "none":
+                g_corr = 0.0
+            else:
+                try:
+                    g_corr = self._thermal_correction(opt_mol, mult)
+                    log.info("  [%s] Step 3 done: g_corr = %.6f au", label, g_corr)
+                except Exception as corr_exc:
+                    log.warning(
+                        "  [%s] Gibbs correction failed (%s). "
+                        "Setting g_corr = 0.0 and continuing with E_SP only.",
+                        label, corr_exc,
+                    )
+                    g_corr = 0.0
+
+            sp_vac = _run_sp(
+                opt_mol,
+                self.basis_sp,
+                self.xcfun_sp,
+                self.ri_jk,
+                self.sp_dispersion,
+                None,
+                mult,
+                smd_solvent=None,
+            )
+            e_solv = float(result.scf_solvent)
+            e_vac = float(sp_vac["scf_energy"])
+            log.info("  [%s] Step 5 done: E_vacuum = %.6f au", label, e_vac)
+
+            dg_solv = e_solv - e_vac
+            log.info("  [%s] Solvation energy = %.4f au", label, dg_solv)
+            if dg_solv > 0.001:
+                log.warning(
+                    "  [%s] Solvation energy is POSITIVE (%.4f au = %.1f kJ/mol) "
+                    "-- using the vacuum SP energy for G_total.",
+                    label, dg_solv, dg_solv * 2625.5,
+                )
+                e_solv = e_vac
+
+            finished = copy.deepcopy(result)
+            finished.g_corr = g_corr
+            finished.scf_vacuum = e_vac
+            finished.g_total = e_solv + g_corr
+            finished.mm_corr_available = (g_corr != 0.0)
+
+            _mpi_root_value(lambda: _save_to_h5(h5_path, finished), "HDF5 save")
+            finished = _bcast_from_rank0(finished if _is_rank0() else None)
+            log.info("Finished best site %s  G = %.6f au (%s)",
+                     label, finished.g_total, h5_path)
+            return finished
+
+        except BaseException as exc:
+            log.error("Finishing best site '%s' failed: %s", label, exc,
+                      exc_info=True)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return None
+
+    def _select_best_site(
+        self,
+        results: list,
+        file_tag: str = "",
+    ) -> Optional[GibbsResult]:
+        """
+        Pick the site with the lowest solvent SP energy and make sure it has
+        the Gibbs correction and the vacuum SP. If finishing fails, the
+        screened (SP-only) result is returned and flagged SP-ONLY.
+        """
+        results = [r for r in results if r is not None]
+        if not results:
+            return None
+
+        best = min(results, key=lambda r: float(r.scf_solvent))
+        log.info(
+            "Site screening: %s has the lowest solvent SP energy (%.6f au) "
+            "of %d site(s).",
+            best.label, float(best.scf_solvent), len(results),
+        )
+        if self._is_screened_only(best):
+            finished = self._finish_screened_state(best, file_tag=file_tag)
+            if finished is not None:
+                return finished
+            log.warning(
+                "Using the screened (solvent SP only) result for %s.",
+                best.label,
+            )
+        return best
 
     # ------------------------------------------------------------------
     # Full thermodynamic profile
@@ -4088,16 +4224,16 @@ class pKaCalculator(RedoxCalculator):
         )
 
         if basic_atoms and profile.M:
-            best_plus, min_g = None, float("inf")
+            plus_results = []
             for idx in basic_atoms:
-                res = self._get_or_compute_state(
+                plus_results.append(self._get_or_compute_state(
                     self.protonate(mol_obj, idx, init_charge + 1),
                     f"MH+_site{idx}",
                     file_tag=run_tag,
                     conformer_search=not use_neutral,
-                )
-                if res and res.g_total < min_g:
-                    min_g, best_plus = res.g_total, res
+                    screening=True,
+                ))
+            best_plus = self._select_best_site(plus_results, file_tag=run_tag)
             if best_plus:
                 profile.MH_plus = best_plus
                 profile.pKa_MH_plus = self.pka(
@@ -4106,16 +4242,16 @@ class pKaCalculator(RedoxCalculator):
                 )
 
         if acidic_H and profile.M:
-            best_dep, min_g = None, float("inf")
+            dep_results = []
             for h_idx in acidic_H:
-                res = self._get_or_compute_state(
+                dep_results.append(self._get_or_compute_state(
                     self.deprotonate(mol_obj, h_idx, init_charge - 1),
                     f"M_deprot_site{h_idx}",
                     file_tag=run_tag,
                     conformer_search=not use_neutral,
-                )
-                if res and res.g_total < min_g:
-                    min_g, best_dep = res.g_total, res
+                    screening=True,
+                ))
+            best_dep = self._select_best_site(dep_results, file_tag=run_tag)
             if best_dep:
                 profile.M_deprot = best_dep
                 profile.pKa_M = self.pka(
