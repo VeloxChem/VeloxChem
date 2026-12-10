@@ -54,6 +54,7 @@ from .vibrationalanalysis import VibrationalAnalysis
 from .tddftgradientdriver import TddftGradientDriver
 from .xtbdriver import XtbDriver
 from .xtbgradientdriver import XtbGradientDriver
+from .cuspdriver import CuspDriver, CuspGradientDriver, CuspHessianDriver
 from .openmmdriver import OpenMMDriver
 from .openmmgradientdriver import OpenMMGradientDriver
 from .mmdriver import MMDriver
@@ -234,6 +235,9 @@ class OptimizationDriver:
         elif isinstance(drv, XtbDriver):
             grad_drv = XtbGradientDriver(drv)
 
+        elif isinstance(drv, CuspDriver):
+            grad_drv = CuspGradientDriver(drv)
+
         elif isinstance(drv, OpenMMDriver):
             grad_drv = OpenMMGradientDriver(drv)
 
@@ -242,6 +246,7 @@ class OptimizationDriver:
 
         elif (isinstance(drv, ScfGradientDriver) or
               isinstance(drv, XtbGradientDriver) or
+              isinstance(drv, CuspGradientDriver) or
               isinstance(drv, OpenMMGradientDriver) or
               isinstance(drv, TddftGradientDriver) or
               isinstance(drv, MMGradientDriver)):
@@ -421,6 +426,25 @@ class OptimizationDriver:
             # since geometry is likely changed during an opt calculation
             hessian_drv.cphf_dict = {'restart': False}
             hessian_drv.compute(molecule, args[0])
+            if self.rank == mpi_master():
+                hess_data = hessian_drv.hessian.copy()
+            else:
+                hess_data = None
+            hess_data = self.comm.bcast(hess_data, root=mpi_master())
+
+            hessian_dir = temp_path / f'rank_{self.rank}'
+            hessian_dir.mkdir(parents=True, exist_ok=True)
+            hessian_filename = (hessian_dir / 'hessian.txt').as_posix()
+            np.savetxt(hessian_filename, hess_data)
+            self.hessian = f'file:{hessian_filename}'
+
+        # cusp: the analytic start Hessian of the target state (one cusp run)
+        # instead of geomeTRIC's finite differences of 6N gradients
+        if isinstance(self.grad_drv, CuspGradientDriver) and self.hessian == 'first':
+            hessian_drv = CuspHessianDriver(self.grad_drv.cusp_driver)
+            hessian_drv.ostream.mute()
+            hessian_drv.compute(molecule)
+            hessian_drv.ostream.unmute()
             if self.rank == mpi_master():
                 hess_data = hessian_drv.hessian.copy()
             else:

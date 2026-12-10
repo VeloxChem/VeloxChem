@@ -60,6 +60,7 @@ from .scfhessiandriver import ScfHessianDriver
 from .xtbdriver import XtbDriver
 from .xtbgradientdriver import XtbGradientDriver
 from .xtbhessiandriver import XtbHessianDriver
+from .cuspdriver import CuspDriver, CuspGradientDriver, CuspHessianDriver
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .imrowdescription import RowDescription
@@ -113,8 +114,9 @@ class IMDatabasePointCollecter:
     given):
         - drivers: {'gs': (energy, gradient, Hessian driver), 'es': None};
           ScfRestrictedDriver/ScfUnrestrictedDriver with ScfGradientDriver and
-          ScfHessianDriver, or XtbDriver with XtbGradientDriver and
-          XtbHessianDriver.
+          ScfHessianDriver, XtbDriver with XtbGradientDriver and
+          XtbHessianDriver, or a cusp driver with CuspGradientDriver and
+          CuspHessianDriver.
         - basis_set_label: {'gs': basis label, 'es': ...}; the label is read
           also for xTB drivers.
         - roots_to_follow: must be [0].
@@ -3293,14 +3295,14 @@ class IMDatabasePointCollecter:
         if isinstance(drivers[0], (ScfRestrictedDriver, ScfUnrestrictedDriver)):
             return self._run_optimization(drivers[0], molecule, constraints=constraints,
                                           index_offset=1, compute_args=(basis, scf_results))
-        if isinstance(drivers[0], XtbDriver):
+        if isinstance(drivers[0], (XtbDriver, CuspDriver)):
             return self._run_optimization(drivers[0], molecule, constraints=constraints,
                                           index_offset=1)
         assert_msg_critical(
             False,
             'IMDatabasePointCollecter: unsupported QM driver '
             f'{type(drivers[0]).__name__} for the constrained optimization of '
-            'new datapoints; use ScfRestrictedDriver, ScfUnrestrictedDriver or XtbDriver.')
+            'new datapoints; use ScfRestrictedDriver, ScfUnrestrictedDriver, XtbDriver or a cusp driver.')
 
     def _build_opt_constraint_list(self, constraints, index_offset=1):
         """
@@ -3393,6 +3395,12 @@ class IMDatabasePointCollecter:
         drivers = self.drivers['gs']
 
         for molecule, basis, _, imp_int_coordinates in state_specific_molecules:
+
+            if isinstance(drivers[0], CuspDriver):
+                # one cusp run gives energy, gradient and Hessian; the three calls below read it
+                drivers[0].ostream.mute()
+                drivers[0].compute(molecule, derivative=2)
+                drivers[0].ostream.unmute()
 
             energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
 
@@ -4712,8 +4720,8 @@ class IMDatabasePointCollecter:
         Computes the QM energy with the given driver.
 
         :param qm_driver:
-            The energy driver (XtbDriver, ScfRestrictedDriver or
-            ScfUnrestrictedDriver).
+            The energy driver (XtbDriver, ScfRestrictedDriver,
+            ScfUnrestrictedDriver or a cusp driver).
         :param molecule:
             The molecule.
         :param basis:
@@ -4740,6 +4748,13 @@ class IMDatabasePointCollecter:
                 raise RuntimeError('XTB energy is None on this rank after MPI synchronization.')
             qm_energy = np.array([qm_energy])
 
+        # cusp: the energy is always followed by the gradient here, so both
+        # come from one cusp run (the gradient call reads it)
+        elif isinstance(qm_driver, CuspDriver):
+            qm_driver.ostream.mute()
+            qm_energy = np.array([qm_driver.compute(molecule, derivative=1)['energy']])
+            qm_driver.ostream.unmute()
+
         # restricted SCF
         elif isinstance(qm_driver, ScfRestrictedDriver) or isinstance(qm_driver, ScfUnrestrictedDriver):
             qm_driver.ostream.mute()
@@ -4761,7 +4776,8 @@ class IMDatabasePointCollecter:
         Computes the QM gradient with the given driver.
 
         :param grad_driver:
-            The gradient driver (XtbGradientDriver or ScfGradientDriver).
+            The gradient driver (XtbGradientDriver, ScfGradientDriver or
+            CuspGradientDriver).
         :param molecule:
             The molecule.
         :param basis:
@@ -4784,6 +4800,12 @@ class IMDatabasePointCollecter:
             qm_gradient = np.array([qm_gradient])
             grad_driver.ostream.unmute()
 
+        elif isinstance(grad_driver, CuspGradientDriver):
+            grad_driver.ostream.mute()
+            grad_driver.compute(molecule)
+            qm_gradient = np.array([grad_driver.gradient])
+            grad_driver.ostream.unmute()
+
         elif isinstance(grad_driver, ScfGradientDriver):
             grad_driver.ostream.mute()
             grad_driver.compute(molecule, basis, scf_results)
@@ -4804,7 +4826,8 @@ class IMDatabasePointCollecter:
         Computes the QM Hessian with the given driver.
 
         :param hess_driver:
-            The Hessian driver (XtbHessianDriver or ScfHessianDriver).
+            The Hessian driver (XtbHessianDriver, ScfHessianDriver or
+            CuspHessianDriver).
         :param molecule:
             The molecule.
         :param basis:
@@ -4825,6 +4848,12 @@ class IMDatabasePointCollecter:
             if qm_hessian is None:
                 raise RuntimeError('XTB Hessian is None on this rank after MPI synchronization.')
             qm_hessians = np.array([qm_hessian])
+
+        elif isinstance(hess_driver, CuspHessianDriver):
+            hess_driver.ostream.mute()
+            hess_driver.compute(molecule)
+            qm_hessians = np.array([hess_driver.hessian])
+            hess_driver.ostream.unmute()
 
         elif isinstance(hess_driver, ScfHessianDriver):
             hess_driver.ostream.mute()

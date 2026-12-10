@@ -47,6 +47,7 @@ from copy import deepcopy
 from .xtbdriver import XtbDriver
 from .xtbgradientdriver import XtbGradientDriver
 from .xtbhessiandriver import XtbHessianDriver
+from .cuspdriver import CuspDriver, CuspGradientDriver, CuspHessianDriver
 from .scfrestdriver import ScfRestrictedDriver
 from .scfunrestdriver import ScfUnrestrictedDriver
 from .scfgradientdriver import ScfGradientDriver
@@ -82,8 +83,11 @@ class IMForceFieldGenerator:
     final quality check. Ground state, single MPI rank only.
 
     :param ground_state_driver:
-        The QM energy driver: ScfRestrictedDriver, ScfUnrestrictedDriver or
-        XtbDriver. The gradient and Hessian drivers are created from it.
+        The QM energy driver: ScfRestrictedDriver, ScfUnrestrictedDriver,
+        XtbDriver or a cusp driver (CuspTddftDriver, CuspMrsfDriver,
+        CuspCasscfDriver, CuspCcDriver with model 'cc2'; its target state
+        must be the ground state). The gradient and Hessian drivers are
+        created from it.
     :param roots_to_follow:
         The electronic states (only [0] is supported; default [0]).
     :param comm:
@@ -439,9 +443,25 @@ class IMForceFieldGenerator:
         self.sampling_driver = {'gs': None, 'es': None}
 
         assert_msg_critical(
-            isinstance(ground_state_driver, (ScfRestrictedDriver, ScfUnrestrictedDriver, XtbDriver)),
+            isinstance(ground_state_driver, (ScfRestrictedDriver, ScfUnrestrictedDriver, XtbDriver, CuspDriver)),
             'IMForceFieldGenerator: the ground-state driver must be a ScfRestrictedDriver, '
-            f'ScfUnrestrictedDriver or XtbDriver (got {type(ground_state_driver).__name__}).')
+            f'ScfUnrestrictedDriver, XtbDriver or cusp driver (got {type(ground_state_driver).__name__}).')
+
+        if isinstance(ground_state_driver, CuspDriver):
+            # ground state only: the excited states of the cusp drivers are not
+            # yet supported by the construction
+            assert_msg_critical(
+                ground_state_driver.is_ground_state(),
+                'IMForceFieldGenerator: the cusp driver must target the ground state '
+                f'({ground_state_driver.get_method_label()}).')
+            # the datapoints need analytic gradients and Hessians (cusp has
+            # energies only for CCSD, CCSD(T) and CC3)
+            assert_msg_critical(
+                ground_state_driver.max_derivative() >= 2,
+                'IMForceFieldGenerator: the construction needs analytic gradients and Hessians, which cusp does '
+                f'not provide for {ground_state_driver.get_method_label()}.')
+            self.drivers['gs'] = (ground_state_driver, CuspGradientDriver(ground_state_driver),
+                                  CuspHessianDriver(ground_state_driver))
 
         if isinstance(ground_state_driver, (ScfRestrictedDriver, ScfUnrestrictedDriver)):
             qm_grad_driver = ScfGradientDriver(ground_state_driver)
@@ -1468,8 +1488,13 @@ class IMForceFieldGenerator:
             bond_mode = 'plain'
 
         qm_driver = self.drivers['gs'][0] if self.drivers.get('gs') is not None else None
+        basis_set = (states_basis or {}).get('gs', self.gs_basis_set_label)
         if isinstance(qm_driver, XtbDriver):
             qm_method = getattr(qm_driver, 'xtb_method', None)
+        elif isinstance(qm_driver, CuspDriver):
+            # the cusp driver's own basis set (gs_basis_set_label is not used)
+            qm_method = qm_driver.get_method_label()
+            basis_set = qm_driver.basis
         else:
             qm_method = getattr(qm_driver, 'xcfun', None)
             if qm_method is not None and not isinstance(qm_method, str):
@@ -1487,7 +1512,7 @@ class IMForceFieldGenerator:
             'interpolation_settings': settings,
             'qm_driver': type(qm_driver).__name__ if qm_driver is not None else None,
             'qm_method': qm_method,
-            'basis_set': (states_basis or {}).get('gs', self.gs_basis_set_label),
+            'basis_set': basis_set,
             'energy_threshold_kcal_per_atom': self.energy_threshold,
             'gradient_rmsd_thrsh': self.gradient_rmsd_thrsh,
             'use_opt_confidence_radius': self.use_opt_confidence_radius,
@@ -1717,7 +1742,7 @@ class IMForceFieldGenerator:
                                     self.ostream.print_blank()
                                     self.ostream.flush()
 
-                                elif self.roots_to_follow[0] == 0 and isinstance(self.drivers['gs'][0], XtbDriver):
+                                elif self.roots_to_follow[0] == 0 and isinstance(self.drivers['gs'][0], (XtbDriver, CuspDriver)):
 
                                     opt_results = self._run_optimization(
                                         self.drivers['gs'][0],
@@ -1889,7 +1914,7 @@ class IMForceFieldGenerator:
                         self.ostream.print_blank()
                         self.ostream.flush()
 
-                    elif self.roots_to_follow[0] == 0 and isinstance(self.drivers['gs'][0], XtbDriver):
+                    elif self.roots_to_follow[0] == 0 and isinstance(self.drivers['gs'][0], (XtbDriver, CuspDriver)):
 
                         opt_results = self._run_optimization(
                             self.drivers['gs'][0],
@@ -4431,6 +4456,12 @@ class IMForceFieldGenerator:
             The energies, gradients and Hessians.
         """
 
+        if isinstance(drivers[0], CuspDriver) and with_hessian:
+            # one cusp run gives energy, gradient and Hessian; the three calls below read it
+            drivers[0].ostream.mute()
+            drivers[0].compute(molecule, derivative=2)
+            drivers[0].ostream.unmute()
+
         energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
 
         if isinstance(drivers[0], LinearResponseEigenSolver) or isinstance(drivers[0], TdaEigenSolver):
@@ -4791,6 +4822,13 @@ class IMForceFieldGenerator:
                 raise RuntimeError('XTB energy is None on this rank after MPI synchronization.')
             qm_energy = np.array([qm_energy])
 
+        # cusp: the energy is always followed by the gradient here, so both
+        # come from one cusp run (the gradient call reads it)
+        elif isinstance(qm_driver, CuspDriver):
+            qm_driver.ostream.mute()
+            qm_energy = np.array([qm_driver.compute(molecule, derivative=1)['energy']])
+            qm_driver.ostream.unmute()
+
         # restricted SCF
         elif isinstance(qm_driver, ScfRestrictedDriver) or isinstance(qm_driver, ScfUnrestrictedDriver):
             qm_driver.ostream.mute()
@@ -4838,6 +4876,12 @@ class IMForceFieldGenerator:
             qm_gradient = np.array([qm_gradient])
             grad_driver.ostream.unmute()
 
+        elif isinstance(grad_driver, CuspGradientDriver):
+            grad_driver.ostream.mute()
+            grad_driver.compute(molecule)
+            qm_gradient = np.array([grad_driver.gradient])
+            grad_driver.ostream.unmute()
+
         elif isinstance(grad_driver, ScfGradientDriver):
             grad_driver.ostream.mute()
 
@@ -4883,6 +4927,12 @@ class IMForceFieldGenerator:
             if qm_hessian is None:
                 raise RuntimeError('XTB Hessian is None on this rank after MPI synchronization.')
             qm_hessians = np.array([qm_hessian])
+
+        elif isinstance(hess_driver, CuspHessianDriver):
+            hess_driver.ostream.mute()
+            hess_driver.compute(molecule)
+            qm_hessians = np.array([hess_driver.hessian])
+            hess_driver.ostream.unmute()
 
         elif isinstance(hess_driver, ScfHessianDriver):
             hess_driver.ostream.mute()

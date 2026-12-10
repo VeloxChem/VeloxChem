@@ -138,6 +138,13 @@ from .dispersionmodel import DispersionModel
 from .xtbdriver import XtbDriver
 from .xtbgradientdriver import XtbGradientDriver
 from .xtbhessiandriver import XtbHessianDriver
+from .cuspdriver import CuspDriver
+from .cuspdriver import CuspTddftDriver
+from .cuspdriver import CuspMrsfDriver
+from .cuspdriver import CuspCasscfDriver
+from .cuspdriver import CuspCcDriver
+from .cuspdriver import CuspGradientDriver
+from .cuspdriver import CuspHessianDriver
 from .optimizationdriver import OptimizationDriver
 from .mointsdriver import MOIntegralsDriver
 from .mp2driver import Mp2Driver
