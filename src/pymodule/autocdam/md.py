@@ -35,9 +35,12 @@
 ``pilot`` and ``fast_mode`` presets) and ``run_md`` minimizes, heats (NVT),
 equilibrates the density (NPT) and records production frames in memory.
 
-``run_fep`` decouples the ion from water in two stages (charge, then LJ) with
-VeloxChem's ``SolvationFepDriver``. The explicit 12-6-4 C4 term follows the
-charge schedule, and the vacuum legs are skipped for a rigid CDAM cluster.
+``run_fep`` decouples the ion from water with VeloxChem's
+``SolvationFepDriver`` in two stages: stage 1 scales the ion's charges and LJ
+epsilon off together while a Gaussian soft-core repulsion is switched on, and
+stage 2 switches the soft-core off. The explicit 12-6-4 C4 term follows the
+stage-1 schedule, the number of stage-1 windows depends on the ion's charge
+(``stage1_lambdas``), and the vacuum legs are skipped for a rigid CDAM cluster.
 ``finite_size_correction`` adds the analytical periodic-box and summation
 corrections to the raw FEP result.
 """
@@ -362,9 +365,35 @@ def run_md(system: mm.System,
 NUM_STEPS = 50000
 NUM_SNAPSHOTS = 500
 TIMESTEP_FS = 2.0
-STAGE1_LAMBDAS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,
-                  1.0]  # charge
-STAGE2_LAMBDAS = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0]  # LJ
+# Stage 1 (charges, LJ epsilon and C4 off; soft-core on): uniform windows whose
+# number grows with the ion's charge. With 11 windows (delta-lambda 0.1) the
+# MBAR overlap between neighbouring windows fell below the driver's 0.03
+# threshold for every 3+ and 4+ ion (0.000 for Zr4+), mostly at lambda >= 0.6.
+# 21 windows (0.05) keep it above 0.03 up to 3+ and 31 windows (1/30) for 4+
+# (Mg2+, Cr3+, Y3+, Zr4+, TIP3P, 3 replicates; HFE within 5 kJ/mol of 11 windows).
+STAGE1_WINDOWS_BY_CHARGE = ((3, 21), (4, 31))  # (up to |charge|, windows)
+
+
+def _uniform_lambdas(n_windows: int) -> list[float]:
+    return [round(i / (n_windows - 1), 6) for i in range(n_windows)]
+
+
+def stage1_lambdas(charge: float | None = None) -> list[float]:
+    """The default stage-1 lambdas for an ion of formal ``charge``.
+
+    21 uniform windows up to 3+, 31 from 4+; 21 when the charge is unknown.
+    """
+    q = 0.0 if charge is None else abs(float(charge))
+    windows = STAGE1_WINDOWS_BY_CHARGE[-1][1]
+    for max_charge, n_windows in STAGE1_WINDOWS_BY_CHARGE:
+        if q <= max_charge + 1e-6:
+            windows = n_windows
+            break
+    return _uniform_lambdas(windows)
+
+
+STAGE1_LAMBDAS = stage1_lambdas()  # 21 windows, the default up to 3+
+STAGE2_LAMBDAS = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0]  # soft-core switched off
 DRIVER_OPTIONS = ("num_steps", "num_snapshots", "num_equil_steps",
                   "num_em_steps", "platform")
 # The applied FEP protocol (SolvationFepDriver equilibration defaults included).
@@ -390,11 +419,17 @@ QUICK_DIRTY_FEP_OPTIONS = {
 }
 
 
-def fep_settings(options: dict[str, Any] | None = None) -> dict[str, Any]:
+def fep_settings(options: dict[str, Any] | None = None,
+                 charge: float | None = None) -> dict[str, Any]:
     """The production FEP protocol (or the quick_dirty preset), then explicit
-    overrides."""
+    overrides.
+
+    Without an explicit ``lambdas_stage1`` the stage-1 windows follow the ion's
+    formal ``charge`` (``stage1_lambdas``).
+    """
     options = dict(options or {})
     settings = deepcopy(FEP_DEFAULTS)
+    settings["lambdas_stage1"] = stage1_lambdas(charge)
     if options.get("quick_dirty"):
         settings.update(deepcopy(QUICK_DIRTY_FEP_OPTIONS))
     settings.update(options)
@@ -453,13 +488,15 @@ def is_rigid_cluster(topology) -> bool:
     return len(depth) == n_atoms
 
 
-def _make_driver(fep_options: dict[str, Any], ostream) -> SolvationFepDriver:
+def _make_driver(fep_options: dict[str, Any], ostream,
+                 charge: float | None = None) -> SolvationFepDriver:
     """``SolvationFepDriver`` with the production protocol, overridden by ``fep_options``.
 
     ``DRIVER_OPTIONS``, the lambdas and ``timestep_fs`` are applied; other keys are
-    ignored here.
+    ignored here. ``charge`` (the ion's formal charge) sets the default
+    stage-1 windows.
     """
-    settings = fep_settings(fep_options)
+    settings = fep_settings(fep_options, charge)
     driver = (_QuickMbarFepDriver(ostream=ostream)
               if settings.get("quick_dirty") else
               SolvationFepDriver(ostream=ostream))
@@ -486,7 +523,8 @@ def run_fep(systems, final_state: mm.State | None, work_dir: Path,
     ostream.print_info("Handing CDAM system to SolvationFepDriver...")
     ostream.flush()
     system = systems.solvated_system
-    driver = _make_driver(fep_options, ostream)
+    driver = _make_driver(fep_options, ostream,
+                          (batch.metadata or {}).get("formal_charge"))
     driver.ostream = _FepStatus(ostream, driver)
     PROGRESS_STATUS.set("FEP setup")
 
@@ -496,7 +534,7 @@ def run_fep(systems, final_state: mm.State | None, work_dir: Path,
         # The 12-6-4 C4 term is a separate CustomNonbondedForce,
         # -(1-c4_lambda)*C4_i*C4_j/r^4, unknown to SolvationFepDriver. It is
         # an induced-dipole (charge-driven) attraction, so it is switched off
-        # with the charges: c4_lambda follows lambda in stage 1 and stays 1.0
+        # with the charges and LJ: c4_lambda follows lambda in stage 1 and stays 1.0
         # (off) in stage 2. Without this the decoupled ion keeps an
         # unopposed -C4/r^4 pull on water, giving a wrong HFE or a crash.
         driver.coulomb_global_parameters = ["c4_lambda"]

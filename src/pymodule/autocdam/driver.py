@@ -1377,7 +1377,8 @@ class AutoCDAM:
         options = deepcopy(self.calculator_options)
         options['md_options'] = md_settings(options.get('md_options'))
         if any(t.property_name == 'HFE' for t in self.targets):
-            options['fep_options'] = fep_settings(options.get('fep_options'))
+            options['fep_options'] = fep_settings(
+                options.get('fep_options'), metadata.get('formal_charge'))
         metadata["calculator_options"] = options
         metadata["search_method"] = self.search_method
         gate = self._cheap_first_targets() if self._cheap_first_on() else []
