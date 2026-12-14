@@ -81,6 +81,9 @@ from .models import (print_settings, CalculationResult, FitTarget,
                      default_ostream, aqueous_property, convert_units,
                      PROGRESS_STATUS)
 
+# md_results key carrying the production-MD mean box length (nm) to the HFE step
+MEAN_BOX_KEY = "_mean_box_length_nm"
+
 # ==========================================================================
 # qm
 # ==========================================================================
@@ -361,6 +364,7 @@ class Calculator:
         fep_options = kwargs.get("fep_options", {})
 
         final_state, md_analysis, r1_nm = None, {}, DEFAULT_ION_RADIUS_NM
+        box_nm = None
         equilibrate = "fep" in plan.jobs and fep_options.get(
             "equilibrate_first", True)
         gate, margin = ((self.cheap_first if "fep" in plan.jobs else None) or
@@ -375,6 +379,7 @@ class Calculator:
                 systems, requested + extra, md_options)
             if final_state is None:
                 return self._generate_failed_result(targets, parameters)
+            box_nm = md_results.pop(MEAN_BOX_KEY, None)
             skipped = self._cheap_first_check(md_results, gate, margin)
             for name in extra:
                 md_results.pop(name, None)
@@ -394,7 +399,7 @@ class Calculator:
             self.ostream.flush()
         elif "fep" in plan.jobs:
             self._calculate_hfe(systems, final_state, r1_nm, work_dir,
-                                fep_options, batch, results)
+                                fep_options, batch, results, box_nm=box_nm)
         return results.finish(parameters, md_analysis=md_analysis)
 
     @staticmethod
@@ -518,6 +523,12 @@ class Calculator:
             reference = np.array(positions.value_in_unit(unit.nanometer))
             md_results = analyze_trajectory(trajectory.frames, trajectory.boxes,
                                             topology, md_targets, reference)
+            # Box for the HFE finite-size correction: cube root of the mean
+            # production-MD volume. The last frame alone varies by ~1% between
+            # runs, which moved the correction of a 4+ ion by up to 13 kJ/mol.
+            volumes = [abs(float(np.linalg.det(box))) for box in trajectory.boxes]
+            if volumes:
+                md_results[MEAN_BOX_KEY] = float(np.mean(volumes))**(1.0 / 3.0)
         except Exception as error:
             self.ostream.print_warning(f"Trajectory analysis failed: {error}")
             return None, {}
@@ -559,8 +570,13 @@ class Calculator:
                 results.values[key] = value
 
     def _calculate_hfe(self, systems: OpenMMSystems, final_state, r1_nm,
-                       work_dir, fep_options, batch, results: _Results) -> None:
-        """FEP free energy plus the finite-size correction for this box."""
+                       work_dir, fep_options, batch, results: _Results,
+                       box_nm: float | None = None) -> None:
+        """FEP free energy plus the finite-size correction for this box.
+
+        ``box_nm`` is the production-MD mean box length (cube root of the mean
+        volume); without it the box of ``final_state`` (or the template) is used.
+        """
         meta = results.metadata["HFE"]
         # A number alone does not establish overlap or MBAR convergence; a
         # study quality_check must accept live HFE explicitly.
@@ -584,11 +600,16 @@ class Calculator:
                              batch,
                              ostream=self.ostream)
 
-        if final_state is not None:
-            box = final_state.getPeriodicBoxVectors(asNumpy=True)
+        if box_nm is not None:
+            box_source = "mean of production MD"
         else:
-            box = systems.solvated_system.getDefaultPeriodicBoxVectors()
-        box_nm = box[0][0].value_in_unit(unit.nanometers)
+            if final_state is not None:
+                box = final_state.getPeriodicBoxVectors(asNumpy=True)
+                box_source = "last MD frame"
+            else:
+                box = systems.solvated_system.getDefaultPeriodicBoxVectors()
+                box_source = "template"
+            box_nm = box[0][0].value_in_unit(unit.nanometers)
         density = count_waters(systems.solvated_topology) / box_nm**3
         charge, water_model = batch.metadata["formal_charge"], batch.metadata[
             "water_model"].lower()
@@ -597,7 +618,7 @@ class Calculator:
         print_settings(self.ostream, "HFE Finite-Size Correction", [
             ("Formal Charge", charge),
             ("Water Model", water_model),
-            ("Box Length (x)", f"{box_nm:.4f} nm"),
+            ("Box Length", f"{box_nm:.4f} nm ({box_source})"),
             ("Ion Radius", f"{r1_nm:.4f} nm (" +
              ("RDF onset from MD"
               if final_state is not None else "default, no MD") + ")"),
@@ -620,6 +641,8 @@ class Calculator:
             # the fit
             meta["quality_status"] = "usable"
         meta["analytical_correction_kj_mol"] = correction
+        meta["correction_box_length_nm"] = box_nm
+        meta["correction_box_source"] = box_source
 
     def _generate_failed_result(self, targets: list[FitTarget],
                                 parameters: ParameterSet) -> CalculationResult:
