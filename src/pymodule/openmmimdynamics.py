@@ -37,7 +37,6 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import sys
 from sys import stdout
-import random
 from copy import deepcopy
 
 from .veloxchemlib import mpi_master
@@ -50,6 +49,7 @@ from .solvationbuilder import SolvationBuilder
 from .interpolationdatapoint import InterpolationDatapoint
 from .interpolationdriver import InterpolationDriver
 from .imbaseline import NO_BASELINE, check_database_baseline
+from .immanifolddatabase import check_database_manifold, check_database_state
 
 from .errorhandler import assert_msg_critical
 
@@ -68,6 +68,13 @@ class OpenMMIMDynamics:
     from the HDF5 database of IMForceFieldGenerator, the rest of the system
     by an OpenMM force field. Only the ground state (roots_to_follow = [0])
     and a single MPI rank are supported.
+
+    A single-state database of an excited state (IMForceFieldGenerator with
+    electronic_state, imexcitedstate.py) is read with electronic_state set to
+    its state ('S1', ...); its data stand under root 0 as those of a
+    ground-state database, and the dynamics run on that one adiabatic
+    surface (no hopping). Without electronic_state such a database is
+    refused, and with it a database of another state is refused.
 
     Warning: use_symmetry defaults to True, which excludes the hydrogens of
     CX3 groups (X = H, F, Cl, Br) from the interpolation weights.
@@ -179,8 +186,9 @@ class OpenMMIMDynamics:
         self.use_symmetry = True
         # the baseline of the database (NoBaseline: the direct MSI)
         self.baseline = NO_BASELINE
+        # the state of a single-state database of an excited state ('S1', ...); None: the ground state
+        self.electronic_state = None
         self.symmetry_information = None
-        self.excitation_pulse = (-1, 0)
         self.current_state = None
         self.current_molecule = None
 
@@ -487,6 +495,14 @@ class OpenMMIMDynamics:
             # the data of the database must belong to the baseline
             check_database_baseline(self.interpolation_settings[root]['imforcefield_file'],
                                     self.baseline, 'OpenMMIMDynamics')
+            # and it must be a single-state database (a database of several electronic states,
+            # immanifolddatabase.py, is refused) of the run's state (electronic_state; None: the ground state)
+            if self.electronic_state is None:
+                check_database_manifold(self.interpolation_settings[root]['imforcefield_file'],
+                                        None, 'OpenMMIMDynamics')
+            else:
+                check_database_state(self.interpolation_settings[root]['imforcefield_file'],
+                                     self.electronic_state, 'OpenMMIMDynamics')
             driver_object.baseline = self.baseline
             if root == 0:
                 driver_object.symmetry_information = self.symmetry_information['gs']
@@ -1328,35 +1344,9 @@ class OpenMMIMDynamics:
             self.im_drivers[root].qm_data_points = self.qm_data_point_dict[root]
             self.im_drivers[root].compute(new_molecule)
 
-        transitions = []
-        if len(self.roots_to_follow) > 1:
-            for root_1 in range(0, len(self.roots_to_follow)):
-                for root_2 in range(root_1 + 1, len(self.roots_to_follow)):
-
-                    potential_kjmol = self.im_drivers[self.roots_to_follow[root_1]].impes_coordinate.energy * hartree_in_kjpermol()
-                    potential_kjmol_2 = self.im_drivers[self.roots_to_follow[root_2]].impes_coordinate.energy * hartree_in_kjpermol()
-                    transitions.append((self.roots_to_follow[root_1], self.roots_to_follow[root_2], potential_kjmol - potential_kjmol_2))
-                    self.ostream.print_info(
-                        'Energy difference between roots '
-                        f'{self.roots_to_follow[root_1]} -> '
-                        f'{self.roots_to_follow[root_2]}: '
-                        f'{potential_kjmol_2 - potential_kjmol} kJ/mol')
-                    self.ostream.flush()
-
-                    if abs(potential_kjmol_2 - potential_kjmol) < 20:
-                        # Choose a random integer between 0 and 1
-                        random_integer = random.randint(0, 1)
-                        if random_integer == 1 and self.current_state == self.roots_to_follow[root_1]:
-                            self.current_state = self.roots_to_follow[root_2]
-                        elif random_integer == 1 and self.current_state == self.roots_to_follow[root_2]:
-                            self.current_state = self.roots_to_follow[root_1]
-                        break
-
-        else:
-            self.current_state = self.roots_to_follow[0]
-
-        if len(self.roots_to_follow) > 1 and self.step == self.excitation_pulse[0]:
-            self.current_state = self.excitation_pulse[1]
+        # one surface: the state of the dynamics is the root given to run_immm (the ground state).
+        # A change of state needs a hopping rule; none is implemented here.
+        self.current_state = self.roots_to_follow[0]
 
         potential_kjmol = self.im_drivers[self.current_state].impes_coordinate.energy * hartree_in_kjpermol()
         self.current_gradient = self.im_drivers[self.current_state].impes_coordinate.gradient
@@ -1557,30 +1547,37 @@ class OpenMMIMDynamics:
             return atom_map, ch3_groups, rc_groups
 
         def regroup_by_rotatable_connection(molecule, groups, rotatable_bonds, conn):
-            new_groups = {'gs': [], 'es': [], 'non_rotatable': []}
-            rot_groups = {'gs': [], 'es': []}
+            # The classes of a rotatable bond, by its chemistry. They are rotor
+            # classes, not electronic states: 'single' is an ordinary single
+            # bond; 'conjugated' is a bond with partial double-bond character
+            # (O-C(sp2), sp2-sp2), which turns freely only where the conjugation
+            # is lifted. (They were keyed 'gs' and 'es' before, like the
+            # electronic-state keys of symmetry_information; renamed so that the
+            # two cannot be confused.)
+            new_groups = {'single': [], 'conjugated': [], 'non_rotatable': []}
+            rot_groups = {'single': [], 'conjugated': []}
             labels = molecule.get_labels()
 
-            def determine_state(a1, a2):
+            def determine_rotor_class(a1, a2):
                 neighbors_a1 = sum(conn[a1])
                 neighbors_a2 = sum(conn[a2])
                 element_a1 = labels[a1][0]
                 element_a2 = labels[a2][0]
                 # NH2 rule
                 if (element_a1 == 'N' and neighbors_a1 == 2) or (element_a2 == 'N' and neighbors_a2 == 2):
-                    return 'gs'
+                    return 'single'
 
-                # Oxygen + sp2 carbon → es
+                # Oxygen + sp2 carbon → conjugated
                 if (element_a1 == 'O' and element_a2 == 'C' and neighbors_a2 == 3) or \
                         (element_a2 == 'O' and element_a1 == 'C' and neighbors_a1 == 3):
-                    return 'es'
+                    return 'conjugated'
 
-                # sp2-sp2 → es
+                # sp2-sp2 → conjugated
                 if neighbors_a1 == 3 and neighbors_a2 == 3:
-                    return 'es'
+                    return 'conjugated'
 
-                # default → gs
-                return 'gs'
+                # default → single
+                return 'single'
 
             def determine_similar_groups(groups_to_process):
                 separated_groups = []
@@ -1605,20 +1602,20 @@ class OpenMMIMDynamics:
                 if len(group) > 3:
                     continue
 
-                connected_subgroups = {}  # key: (state, atom in bond), value: atoms in group connected to it
+                connected_subgroups = {}  # key: (rotor class, atom in bond), value: atoms in group connected to it
                 connected_rotatable_bonds = set()
 
                 for atom in group:
                     for a1, a2 in rotatable_bonds:
-                        state = determine_state(a1, a2)
+                        rotor_class = determine_rotor_class(a1, a2)
 
                         if conn[atom, a1] or conn[atom, a2]:
                             connected_rotatable_bonds.add((a1, a2))
 
                         if conn[atom, a1]:
-                            connected_subgroups.setdefault((state, a1), []).append(atom)
+                            connected_subgroups.setdefault((rotor_class, a1), []).append(atom)
                         if conn[atom, a2]:
-                            connected_subgroups.setdefault((state, a2), []).append(atom)
+                            connected_subgroups.setdefault((rotor_class, a2), []).append(atom)
 
                 if len(connected_rotatable_bonds) > 1:
                     new_groups['non_rotatable'].append(group)
@@ -1627,11 +1624,11 @@ class OpenMMIMDynamics:
                 if not connected_subgroups:
                     new_groups['non_rotatable'].append(group)
                 else:
-                    for (state, _), subgroup in connected_subgroups.items():
+                    for (rotor_class, _), subgroup in connected_subgroups.items():
                         subgroup = list(set(subgroup))
-                        if len(subgroup) > 1 and subgroup not in rot_groups[state]:
-                            rot_groups[state].append(sorted(subgroup))
-                            new_groups[state].append(sorted(subgroup))
+                        if len(subgroup) > 1 and subgroup not in rot_groups[rotor_class]:
+                            rot_groups[rotor_class].append(sorted(subgroup))
+                            new_groups[rotor_class].append(sorted(subgroup))
 
             return new_groups, rot_groups
 
@@ -1651,6 +1648,13 @@ class OpenMMIMDynamics:
         self.molecule = molecule
         self.roots_z_matrix = {}
         for root in interpolation_settings.keys():
+
+            # ground state only. (The branches for roots >= 1 that stood below read self.drivers,
+            # which this class never had, so another root ended in an AttributeError.)
+            assert_msg_critical(
+                root == 0,
+                'OpenMMIMDynamics: only the ground state (root 0) is supported; '
+                f'interpolation_settings has the root {root}.')
 
             # generate the z-matrix based for the interpolation database provided
             int_driver = InterpolationDriver()
@@ -1693,44 +1697,20 @@ class OpenMMIMDynamics:
             # reduce the symmetry to only CH3 or CH2 symmetry groups for the time being
             regrouped, rot_groups = regroup_by_rotatable_connection(molecule, symmetry_groups_ref, rotatable_bonds_zero_based, molecule.get_connectivity_matrix())
             dih_list = []
-            if root == 0 or root == 1 and self.drivers['es'] is not None and self.drivers['es'][0].spin_flip:
 
-                non_core_atoms = [element for group in regrouped['gs'] for element in group]
-                core_atoms = [element for element in symmetry_groups[0] if element not in non_core_atoms]
-                angles_to_set, _, _, self.symmetry_dihedral_lists, dih_list = self._adjust_symmetry_dihedrals(molecule, rot_groups['gs'], rotatable_bonds_zero_based, self.roots_z_matrix[root])
-                dihedrals_to_set = {key: [] for key in angles_to_set.keys()}
-                indices_list = []
-                for key, dihedral_list in self.symmetry_dihedral_lists.items():
+            # the symmetry information of the electronic ground state (key 'gs') holds the
+            # rotor groups of the ordinary single bonds (rotor class 'single')
+            non_core_atoms = [element for group in regrouped['single'] for element in group]
+            core_atoms = [element for element in symmetry_groups[0] if element not in non_core_atoms]
+            angles_to_set, _, _, self.symmetry_dihedral_lists, dih_list = self._adjust_symmetry_dihedrals(molecule, rot_groups['single'], rotatable_bonds_zero_based, self.roots_z_matrix[root])
+            dihedrals_to_set = {key: [] for key in angles_to_set.keys()}
+            indices_list = []
+            for key, dihedral_list in self.symmetry_dihedral_lists.items():
 
-                    for i, element in enumerate(self.roots_z_matrix[root]['dihedrals']):
-                        if tuple(sorted(element)) in dihedral_list:
-                            indices_list.append(i)
-                self.symmetry_information['gs'] = [symmetry_groups[0], rot_groups['gs'], regrouped['gs'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, indices_list, self.symmetry_dihedral_lists, dihedrals_to_set, [dihedral_start, dihedral_end]]
-            if root == 1 and self.drivers['es'] is not None and self.drivers['es'][0].spin_flip is False:
-                non_core_atoms = [element for group in regrouped['gs'] for element in group]
-                core_atoms = [element for element in symmetry_groups[0] if element not in non_core_atoms]
-                angles_to_set, _, _, self.symmetry_dihedral_lists, dih_list = self._adjust_symmetry_dihedrals(molecule, rot_groups['gs'], rotatable_bonds_zero_based, self.roots_z_matrix[root])
-                dihedrals_to_set = {key: [] for key in angles_to_set.keys()}
-                indices_list = []
-                for key, dihedral_list in self.symmetry_dihedral_lists.items():
-
-                    for i, element in enumerate(self.roots_z_matrix[root]['dihedrals']):
-                        if tuple(sorted(element)) in dihedral_list:
-                            indices_list.append(i)
-                self.symmetry_information['es'] = [symmetry_groups[0], rot_groups['es'], regrouped['es'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, indices_list, self.symmetry_dihedral_lists, dihedrals_to_set, [dihedral_start, dihedral_end]]
-            if root >= 2 and len(self.symmetry_information['es']) == 0 and self.drivers['es']:
-                non_core_atoms = [element for group in regrouped['es'] for element in group]
-                core_atoms = [element for element in symmetry_groups[0] if element not in non_core_atoms]
-
-                angles_to_set, _, _, self.symmetry_dihedral_lists, dih_list = self._adjust_symmetry_dihedrals(molecule, rot_groups['es'], rotatable_bonds_zero_based, self.roots_z_matrix[root])
-                dihedrals_to_set = {key: [] for key in angles_to_set.keys()}
-                indices_list = []
-                for key, dihedral_list in self.symmetry_dihedral_lists.items():
-
-                    for i, element in enumerate(self.roots_z_matrix[root]['dihedrals']):
-                        if tuple(sorted(element)) in dihedral_list:
-                            indices_list.append(i)
-                self.symmetry_information['es'] = [symmetry_groups[0], rot_groups['es'], regrouped['es'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, indices_list, self.symmetry_dihedral_lists, dihedrals_to_set, [dihedral_start, dihedral_end]]
+                for i, element in enumerate(self.roots_z_matrix[root]['dihedrals']):
+                    if tuple(sorted(element)) in dihedral_list:
+                        indices_list.append(i)
+            self.symmetry_information['gs'] = [symmetry_groups[0], rot_groups['single'], regrouped['single'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, indices_list, self.symmetry_dihedral_lists, dihedrals_to_set, [dihedral_start, dihedral_end]]
 
     def _adjust_symmetry_dihedrals(self, molecule, symmetry_groups, rot_bonds, z_matrix):
 

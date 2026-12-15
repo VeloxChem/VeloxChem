@@ -55,17 +55,16 @@ from .optimizationdriver import OptimizationDriver
 from .scfrestdriver import ScfRestrictedDriver
 from .scfunrestdriver import ScfUnrestrictedDriver
 from .molecularbasis import MolecularBasis
-from .scfgradientdriver import ScfGradientDriver
-from .scfhessiandriver import ScfHessianDriver
 from .xtbdriver import XtbDriver
-from .xtbgradientdriver import XtbGradientDriver
-from .xtbhessiandriver import XtbHessianDriver
-from .cuspdriver import CuspDriver, CuspGradientDriver, CuspHessianDriver
+from .cuspdriver import CuspDriver, CuspRunFailure
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .imrowdescription import RowDescription
 from .impermutations import relabelled
 from .imbaseline import MSIBaseline, NO_BASELINE
+from .immanifolddatabase import check_database_manifold
+from .imqmengine import (compute_qm_energy, compute_qm_gradient, compute_qm_hessian,
+                         prepare_qm_data)
 from .superimpose import svd_superimpose
 from .imtrustradiusoptimizer import (IMTrustRadiusOptimizer, IMTrustRadiusPairTerms,
                                      IMTrustRadiusCachedOptimizer)
@@ -104,6 +103,18 @@ class IMDatabasePointCollecter:
     attributes listed below and calls system_from_molecule, update_settings
     and run_qmmm. Supported scope: one MPI rank and the ground state
     (roots_to_follow == [0]); run_qmmm checks this.
+
+    Excited state (opt-in): with excited_state_monitor (an
+    imexcitedstate.ExcitedStateMonitor, set by the generator with
+    electronic_state) the database is that of one MRSF excited state. Every
+    QM check and every new datapoint is then a tracked cusp run (states file,
+    overlaps with the nearest datapoint and the previous check), assessed
+    (quality record, gap window, quality gate) and logged. A check inside the
+    window or refused gives no datapoint and no reference (failure_action
+    'reset': the trajectory returns to its start; 'continue': it goes on); a
+    refused datapoint is not inserted; a QM run that fails (check,
+    relaxation, datapoint) is logged and the trajectory returns to its start
+    (also with reset_to_added_point). Without the monitor nothing changes.
 
     :param comm:
         The MPI communicator.
@@ -391,6 +402,18 @@ class IMDatabasePointCollecter:
         # (added molecule, number of frozen coordinates) until the restart is done
         self.reset_to_added_point = False
         self._added_point_restart = None
+
+        # opt-in: the construction on one excited state (imexcitedstate.ExcitedStateMonitor, set by the generator
+        # with electronic_state): tracking, quality record, gap window, gate and log of every QM check and datapoint
+        self.excited_state_monitor = None
+        # set when a QM check of an excited state sends the trajectory back to its start (also with
+        # reset_to_added_point)
+        self._force_reset_to_start = False
+        # the QM stage of an excited-state check in progress ('check', 'relaxation', 'datapoint'; for the log of
+        # a failure), the structure of the datapoint being computed, and whether a datapoint was refused
+        self._excited_qm_stage = None
+        self._excited_added_molecule = None
+        self._excited_point_refused = False
 
         # [enabled, mode, initial confidence radius, energy weight e_x];
         # same default as IMForceFieldGenerator.use_opt_confidence_radius
@@ -1263,6 +1286,15 @@ class IMDatabasePointCollecter:
                 'for root 0 (set by update_settings, by the generator and by '
                 'system_from_molecule).')
 
+        # the database must be a single-state database: this class grows one
+        # surface (a database of several electronic states,
+        # immanifolddatabase.py, is refused before any QM)
+        datafile = self.interpolation_settings[0].get('imforcefield_file')
+        if datafile is not None:
+            monitor = self.excited_state_monitor
+            check_database_manifold(datafile, None if monitor is None else monitor.manifold,
+                                    'IMDatabasePointCollecter')
+
     def _print_run_qmmm_header(self, integrator, timestep):
         """
         Prints the simulation parameters of run_qmmm.
@@ -1412,7 +1444,8 @@ class IMDatabasePointCollecter:
             self.allowed_molecules = self.extract_reference_structures_h5(
                 ref_file, self.roots_to_follow, expected_labels=qm_labels,
                 expected_charge=self.molecule.get_charge(),
-                expected_multiplicity=self.molecule.get_multiplicity())
+                expected_multiplicity=self.molecule.get_multiplicity(),
+                expected_state=self._electronic_state())
             self.last_added = len(self.allowed_molecules[self.roots_to_follow[0]]['molecules'])
             self.ostream.print_info(
                 f'Preloaded {self.last_added} QM reference structures from {ref_file}')
@@ -1422,7 +1455,8 @@ class IMDatabasePointCollecter:
         self.ostream.flush()
         self._write_reference_file_metadata(ref_file, qm_labels,
                                             self.molecule.get_charge(),
-                                            self.molecule.get_multiplicity())
+                                            self.molecule.get_multiplicity(),
+                                            electronic_state=self._electronic_state())
 
         for root in self.roots_to_follow:
             driver_object = InterpolationDriver(self.root_z_matrix[root], ostream=self.ostream)
@@ -1440,6 +1474,10 @@ class IMDatabasePointCollecter:
             self.impes_drivers[root] = driver_object
             self._reload_interpolation_root_from_hdf5(root, self.inv_sqrt_masses)
             self.prev_dens_of_points[root] = len(self.qm_data_point_dict[root])
+            if self.excited_state_monitor is not None:
+                # the datapoints are the references of the tracking (those with a states file)
+                for label, datapoint in zip(self.sorted_state_spec_im_labels[root], self.qm_data_point_dict[root]):
+                    self.excited_state_monitor.register_datapoint(label, datapoint.cartesian_coordinates)
 
         if self.sampling_enabled:
             self._initialize_sampling_impes_drivers(self.inv_sqrt_masses)
@@ -2491,17 +2529,25 @@ class IMDatabasePointCollecter:
 
         if self.add_a_point:
 
-            self.point_correlation_check(new_molecule)
+            if self.excited_state_monitor is None:
+                self.point_correlation_check(new_molecule)
+            else:
+                self._excited_state_point_correlation_check(new_molecule)
 
         if self.point_checker == 0:
 
             self.current_state = self.starting_state
-            if self.reset_to_added_point:
+            if self.reset_to_added_point and not self._force_reset_to_start:
                 # continue from the datapoint just added (if it was re-optimised;
                 # otherwise the current structure is the datapoint or a reference)
                 if self._added_point_restart is not None:
                     self._restart_at_added_point(context)
+                    if self.excited_state_monitor is not None:
+                        self.excited_state_monitor.after_reset()
             else:
+                # an excited state: the trajectory has left the last check behind
+                if self.excited_state_monitor is not None:
+                    self.excited_state_monitor.after_reset()
                 # reset the trajectory to its start
                 context.setPositions(self.coordinates[0])
                 if self._metadynamics is not None and self.metadynamics_enabled:
@@ -2511,6 +2557,8 @@ class IMDatabasePointCollecter:
                     context.setVelocitiesToTemperature(self.temperature * 0.5)
                 else:
                     context.setVelocities(self.start_velocities)
+
+            self._force_reset_to_start = False
 
             qm_positions = self._extract_qm_positions_nm(context)
             gradient_2 = self.update_gradient(qm_positions)
@@ -2640,6 +2688,45 @@ class IMDatabasePointCollecter:
 
         return {"skip_full_qm": False, "details": details}
 
+    def _excited_state_point_correlation_check(self, molecule):
+        """
+        The QM check of a construction on an excited state: point_correlation_check,
+        and a QM run that fails for good (the check, the relaxation or the new
+        datapoint; near a crossing cusp may refuse the analytic Hessian or not
+        converge) is logged, gives no datapoint and returns the trajectory to its
+        start. A datapoint that is not inserted (gap window, gate) leaves the
+        confidence radii as they were.
+
+        :param molecule:
+            The molecule of the current conformation.
+        """
+
+        monitor = self.excited_state_monitor
+        driver = monitor.driver
+        radii_fitted = self.confidence_radius_optimized
+        self._excited_point_refused = False
+        self._excited_qm_stage = 'check'
+        saved_failure_mode = driver.failure_mode
+        # the relaxation's runs as well (the tracked runs of the check and the datapoint set it themselves)
+        driver.failure_mode = 'raise'
+        try:
+            self.point_correlation_check(molecule)
+        except CuspRunFailure as failure:
+            failed = self._excited_added_molecule if self._excited_qm_stage == 'datapoint' else molecule
+            monitor.log_failure(self._excited_qm_stage, failed, failure, step=self.step)
+            self.add_a_point = False
+            self._added_point_restart = None
+            self._force_reset_to_start = True
+            self.confidence_radius_optimized = radii_fitted
+            self.skipping_value = 0
+            self.last_point_added = self.point_checker - 1
+            self.point_checker = 0
+            return
+        finally:
+            driver.failure_mode = saved_failure_mode
+        if self._excited_point_refused:
+            self.confidence_radius_optimized = radii_fitted
+
     def point_correlation_check(self, molecule):
         """
         Runs the QM check at the current structure: computes the QM energy and
@@ -2680,8 +2767,17 @@ class IMDatabasePointCollecter:
         self.ostream.flush()
         current_basis = MolecularBasis.read(molecule, self.basis_set_label['gs'])
 
-        qm_energy, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, current_basis)
-        gradients = self._compute_gradient(drivers[1], molecule, current_basis, scf_results, rsp_results)
+        monitor = self.excited_state_monitor
+        if monitor is None:
+            qm_energy, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, current_basis)
+            gradients = self._compute_gradient(drivers[1], molecule, current_basis, scf_results, rsp_results)
+        else:
+            # an excited state: the check writes its states and overlaps them with the nearest datapoint and the
+            # previous check (a failed run raises CuspRunFailure, handled in update_forces)
+            check_file = monitor.next_check_states_file()
+            with monitor.tracked_run(molecule, check_file):
+                qm_energy, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, current_basis)
+                gradients = self._compute_gradient(drivers[1], molecule, current_basis, scf_results, rsp_results)
 
         impes_coordinate = self.impes_drivers[root].impes_coordinate
         grad = gradients[0]
@@ -2702,6 +2798,24 @@ class IMDatabasePointCollecter:
         current_state_difference[root][0] = energy_difference_per_atom
         current_state_difference[root][1] = rmsd_gradient
         state_specific_gradients[root] = [grad, impes_coordinate.gradient]
+
+        if monitor is not None:
+            assessment = monitor.assess(
+                'check', molecule, check_file.stem, step=self.step,
+                numbers={'qm_energy': qm_energy[0], 'msi_energy': impes_coordinate.energy,
+                         'energy_error_kcal_per_atom': energy_difference_per_atom,
+                         'gradient_rmsd_kcal_per_mol_angstrom': rmsd_gradient,
+                         'energy_threshold': self.energy_threshold, 'grad_rmsd_thrsh': self.gradient_rmsd_thrsh,
+                         'msi_gradient': impes_coordinate.gradient, 'qm_gradient': grad})
+            if not assessment.admitted:
+                # inside the gap window or refused by the gate: no datapoint, no reference
+                self.add_a_point = False
+                self.skipping_value = 0
+                if assessment.reasons and monitor.settings['failure_action'] == 'reset':
+                    self._force_reset_to_start = True
+                    self.last_point_added = self.point_checker - 1
+                    self.point_checker = 0
+                return
 
         energy_exceeded = current_state_difference[self.current_state][0] > self.energy_threshold
         gradient_exceeded = current_state_difference[self.current_state][1] > self.gradient_rmsd_thrsh
@@ -2881,6 +2995,8 @@ class IMDatabasePointCollecter:
                         self.ostream.print_line(f"User constraints (1-based): {self._user_constraints()}")
                     self.ostream.flush()
 
+                    if monitor is not None:
+                        self._excited_qm_stage = 'relaxation'
                     opt_results, opt_gradient = self._optimize_with_constraints(
                         drivers, molecule, current_basis, scf_results, constraint_mask)
 
@@ -3393,19 +3509,39 @@ class IMDatabasePointCollecter:
         # point is computed with the ground-state drivers and stored for root 0
         root = 0
         drivers = self.drivers['gs']
+        monitor = self.excited_state_monitor
 
         for molecule, basis, _, imp_int_coordinates in state_specific_molecules:
 
-            if isinstance(drivers[0], CuspDriver):
-                # one cusp run gives energy, gradient and Hessian; the three calls below read it
-                drivers[0].ostream.mute()
-                drivers[0].compute(molecule, derivative=2)
-                drivers[0].ostream.unmute()
+            if monitor is None:
+                # a combined run where the program has one (cusp: one run with the Hessian, read by the calls below)
+                prepare_qm_data(drivers, molecule, with_hessian=True)
 
-            energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
+                energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
 
-            gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
-            hessians = self._compute_hessian(drivers[2], molecule, basis)
+                gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
+                hessians = self._compute_hessian(drivers[2], molecule, basis)
+            else:
+                # an excited state: the run writes the datapoint's states (the reference of later runs), is
+                # assessed (gap window, gate) and a refused point is not inserted
+                new_label = f"point_{len(self.qm_data_point_dict[root]) + 1}"
+                self._excited_qm_stage = 'datapoint'
+                self._excited_added_molecule = molecule
+                with monitor.tracked_run(molecule, monitor.datapoint_states_file(new_label)):
+                    prepare_qm_data(drivers, molecule, with_hessian=True)
+                    energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
+                    gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
+                    hessians = self._compute_hessian(drivers[2], molecule, basis)
+                assessment = monitor.assess('datapoint', molecule, new_label, step=self.step,
+                                            numbers={'qm_energy': energies[0]})
+                if not assessment.admitted:
+                    self._excited_point_refused = True
+                    self._added_point_restart = None
+                    self._force_reset_to_start = True
+                    self.ostream.print_info(f'Datapoint {new_label} not inserted ({"; ".join(assessment.reasons)}); '
+                                            'the trajectory returns to its start.')
+                    self.ostream.flush()
+                    continue
 
             # the datapoint stores interpolation-space data (NoBaseline: the QM data)
             energies, gradients, hessians = self.baseline.remove_from(
@@ -3465,6 +3601,11 @@ class IMDatabasePointCollecter:
                 self.interpolation_settings[root]['imforcefield_file'],
                 new_label
             )
+            if monitor is not None:
+                # the state mark (written by the generator; checked here) and the new reference of later runs
+                monitor.mark_database(self.interpolation_settings[root]['imforcefield_file'],
+                                      'IMDatabasePointCollecter')
+                monitor.register_datapoint(new_label, molecule)
 
             self.ostream.print_blank()
             energy_kind = ('energy' if self.baseline.label is None else
@@ -4717,7 +4858,8 @@ class IMDatabasePointCollecter:
 
     def _compute_energy(self, qm_driver, molecule, basis=None):
         """
-        Computes the QM energy with the given driver.
+        Computes the QM energy with the given driver; see
+        imqmengine.compute_qm_energy, which the generator uses as well.
 
         :param qm_driver:
             The energy driver (XtbDriver, ScfRestrictedDriver,
@@ -4731,49 +4873,13 @@ class IMDatabasePointCollecter:
             The energy as an array of one value (Hartree), the SCF results (SCF
             drivers) and the response results (always None).
         """
-        # Determine the type of energy driver, to be able to
-        # call it correctly.
 
-        qm_energy = None
-        scf_results = None
-        rsp_results = None
-
-        # XTB
-        if isinstance(qm_driver, XtbDriver):
-            qm_driver.ostream.mute()
-            qm_driver.compute(molecule)
-            qm_energy = qm_driver.get_energy()
-            qm_driver.ostream.unmute()
-            if qm_energy is None:
-                raise RuntimeError('XTB energy is None on this rank after MPI synchronization.')
-            qm_energy = np.array([qm_energy])
-
-        # cusp: the energy is always followed by the gradient here, so both
-        # come from one cusp run (the gradient call reads it)
-        elif isinstance(qm_driver, CuspDriver):
-            qm_driver.ostream.mute()
-            qm_energy = np.array([qm_driver.compute(molecule, derivative=1)['energy']])
-            qm_driver.ostream.unmute()
-
-        # restricted SCF
-        elif isinstance(qm_driver, ScfRestrictedDriver) or isinstance(qm_driver, ScfUnrestrictedDriver):
-            qm_driver.ostream.mute()
-            scf_results = qm_driver.compute(molecule, basis)
-            qm_energy = np.array([qm_driver.scf_energy])
-            qm_driver.ostream.unmute()
-            qm_driver.filename = None
-            qm_driver.checkpoint_file = None
-
-        if qm_energy is None:
-            error_txt = "Could not compute the QM energy. "
-            error_txt += "Please define a QM driver."
-            raise ValueError(error_txt)
-
-        return qm_energy, scf_results, rsp_results
+        return compute_qm_energy(qm_driver, molecule, basis)
 
     def _compute_gradient(self, grad_driver, molecule, basis=None, scf_results=None, rsp_results=None):
         """
-        Computes the QM gradient with the given driver.
+        Computes the QM gradient with the given driver; see
+        imqmengine.compute_qm_gradient.
 
         :param grad_driver:
             The gradient driver (XtbGradientDriver, ScfGradientDriver or
@@ -4785,45 +4891,18 @@ class IMDatabasePointCollecter:
         :param scf_results:
             The SCF results (SCF drivers only).
         :param rsp_results:
-            Not used (kept for symmetry with the excited-state drivers).
+            Not used.
 
         :return:
             The gradient as an array of shape (1, natoms, 3) (Hartree/bohr).
         """
 
-        qm_gradient = None
+        return compute_qm_gradient(grad_driver, molecule, basis, scf_results, rsp_results)
 
-        if isinstance(grad_driver, XtbGradientDriver):
-            grad_driver.ostream.mute()
-            grad_driver.compute(molecule)
-            qm_gradient = grad_driver.gradient
-            qm_gradient = np.array([qm_gradient])
-            grad_driver.ostream.unmute()
-
-        elif isinstance(grad_driver, CuspGradientDriver):
-            grad_driver.ostream.mute()
-            grad_driver.compute(molecule)
-            qm_gradient = np.array([grad_driver.gradient])
-            grad_driver.ostream.unmute()
-
-        elif isinstance(grad_driver, ScfGradientDriver):
-            grad_driver.ostream.mute()
-            grad_driver.compute(molecule, basis, scf_results)
-            qm_gradient = grad_driver.gradient
-            qm_gradient = np.array([qm_gradient])
-            grad_driver.ostream.unmute()
-
-        if qm_gradient is None:
-            error_txt = "Could not compute the QM gradient. "
-            error_txt += "Please define a QM gradient driver."
-            raise ValueError(error_txt)
-
-        return qm_gradient
-
-    # TODO: mute outside to save time?
     def _compute_hessian(self, hess_driver, molecule, basis=None):
         """
-        Computes the QM Hessian with the given driver.
+        Computes the QM Hessian with the given driver; see
+        imqmengine.compute_qm_hessian.
 
         :param hess_driver:
             The Hessian driver (XtbHessianDriver, ScfHessianDriver or
@@ -4837,37 +4916,7 @@ class IMDatabasePointCollecter:
             The Hessian as an array of shape (1, 3N, 3N) (Hartree/bohr**2).
         """
 
-        qm_hessians = None
-
-        if isinstance(hess_driver, XtbHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule)
-            qm_hessian = hess_driver.hessian
-            hess_driver.ostream.unmute()
-
-            if qm_hessian is None:
-                raise RuntimeError('XTB Hessian is None on this rank after MPI synchronization.')
-            qm_hessians = np.array([qm_hessian])
-
-        elif isinstance(hess_driver, CuspHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule)
-            qm_hessians = np.array([hess_driver.hessian])
-            hess_driver.ostream.unmute()
-
-        elif isinstance(hess_driver, ScfHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule, basis)
-            qm_hessian = hess_driver.hessian
-            qm_hessians = np.array([qm_hessian])
-            hess_driver.ostream.unmute()
-
-        if qm_hessians is None:
-            error_txt = "Could not compute the QM Hessian. "
-            error_txt += "Please define a QM Hessian driver."
-            raise ValueError(error_txt)
-
-        return qm_hessians
+        return compute_qm_hessian(hess_driver, molecule, basis)
 
     def write_qm_energy_determined_points_h5(
         self,
@@ -5006,7 +5055,7 @@ class IMDatabasePointCollecter:
         h5.attrs['charge'] = float(charge)
         h5.attrs['multiplicity'] = int(multiplicity)
 
-    def _write_reference_file_metadata(self, filename, labels, charge, multiplicity):
+    def _write_reference_file_metadata(self, filename, labels, charge, multiplicity, electronic_state=None):
         """
         Creates the reference file if it does not exist and stores the identity
         of the QM region in it, unless it is already there.
@@ -5019,15 +5068,30 @@ class IMDatabasePointCollecter:
             The molecular charge.
         :param multiplicity:
             The spin multiplicity.
+        :param electronic_state:
+            The excited state of the run ('S1', ...), stored as the attribute
+            'electronic_state'; None (the ground state) stores nothing, as
+            before.
         """
 
         with h5py.File(filename, 'a') as h5:
             h5.require_group('states')
             if 'labels' not in h5.attrs:
                 self._set_reference_metadata(h5, labels, charge, multiplicity)
+            if electronic_state is not None and 'electronic_state' not in h5.attrs:
+                h5.attrs['electronic_state'] = str(electronic_state)
+
+    def _electronic_state(self):
+        """
+        Returns the excited state of the run ('S1', ...), or None for the
+        ground state.
+        """
+
+        monitor = self.excited_state_monitor
+        return None if monitor is None else monitor.state
 
     def extract_reference_structures_h5(self, filename, roots, expected_labels=None,
-                                        expected_charge=None, expected_multiplicity=None):
+                                        expected_charge=None, expected_multiplicity=None, expected_state=None):
         """
         Reads the reference structures of the given roots from a reference file
         (layout in write_qm_energy_determined_points_h5).
@@ -5043,6 +5107,10 @@ class IMDatabasePointCollecter:
             If given, must match the charge stored in the file (if stored).
         :param expected_multiplicity:
             If given, must match the multiplicity stored in the file (if stored).
+        :param expected_state:
+            The electronic state of the run ('S1', ...; None: the ground
+            state S0). Must match the attribute 'electronic_state' of the file
+            (a file without it holds S0).
 
         :return:
             {root: {'molecules', 'qm_energies', 'qm_gradients' (natoms, 3 arrays),
@@ -5075,6 +5143,14 @@ class IMDatabasePointCollecter:
                     int(h5.attrs['multiplicity']) == int(expected_multiplicity),
                     f'IMDatabasePointCollecter: the reference file {filename} '
                     'was written for a different spin multiplicity.')
+            stored_state = h5.attrs.get('electronic_state', 'S0')
+            stored_state = stored_state.decode('utf-8') if isinstance(stored_state, bytes) else str(stored_state)
+            run_state = 'S0' if expected_state is None else str(expected_state)
+            assert_msg_critical(
+                stored_state == run_state,
+                f'IMDatabasePointCollecter: the reference file {filename} holds QM references of the state '
+                f'{stored_state}, but the run is for {run_state}. Remove it or set reference_struc_energy_file '
+                'to another file.')
 
             if "states" not in h5:
                 return reference_molecules_check

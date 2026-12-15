@@ -47,18 +47,20 @@ from copy import deepcopy
 from .xtbdriver import XtbDriver
 from .xtbgradientdriver import XtbGradientDriver
 from .xtbhessiandriver import XtbHessianDriver
-from .cuspdriver import CuspDriver, CuspGradientDriver, CuspHessianDriver
+from .cuspdriver import CuspDriver, CuspMrsfDriver, CuspGradientDriver, CuspHessianDriver, CuspRunFailure
 from .scfrestdriver import ScfRestrictedDriver
 from .scfunrestdriver import ScfUnrestrictedDriver
 from .scfgradientdriver import ScfGradientDriver
 from .scfhessiandriver import ScfHessianDriver
-from .tdaeigensolver import TdaEigenSolver
-from .lreigensolver import LinearResponseEigenSolver
 from .molecularbasis import MolecularBasis
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .impermutations import mirror_relabelling
 from .imbaseline import NO_BASELINE, check_database_baseline
+from .immanifolddatabase import check_database_manifold
+from .imexcitedstate import EXCITED_STATE_SETTINGS_DEFAULTS, ExcitedStateMonitor
+from .imqmengine import (compute_qm_energy, compute_qm_gradient, compute_qm_hessian,
+                         prepare_qm_data)
 from .imdatabasepointcollecter import IMDatabasePointCollecter
 from .mmforcefieldgenerator import MMForceFieldGenerator
 from .conformergenerator import ConformerGenerator
@@ -80,20 +82,37 @@ class IMForceFieldGenerator:
     database: the seed datapoints from optimised structures, then the
     collector dynamics (IMDatabasePointCollecter) on the interpolated PES,
     which adds datapoints where the interpolation deviates from QM, and a
-    final quality check. Ground state, single MPI rank only.
+    final quality check. One electronic state (the ground state, or with
+    electronic_state one MRSF excited state), single MPI rank only.
 
     :param ground_state_driver:
         The QM energy driver: ScfRestrictedDriver, ScfUnrestrictedDriver,
         XtbDriver or a cusp driver (CuspTddftDriver, CuspMrsfDriver,
         CuspCasscfDriver, CuspCcDriver with model 'cc2'; its target state
         must be the ground state). The gradient and Hessian drivers are
-        created from it.
+        created from it. With electronic_state: a CuspMrsfDriver (spin
+        'singlet') whose target state is that state.
     :param roots_to_follow:
-        The electronic states (only [0] is supported; default [0]).
+        The electronic states (only [0] is supported; default [0]). With
+        electronic_state, [0] is the database of that state.
     :param comm:
         The MPI communicator (a single rank is supported).
     :param ostream:
         The output stream.
+    :param electronic_state:
+        Opt-in, default None (the ground state, unchanged): the MRSF singlet
+        excited state of the construction, 'S1', 'S2', ... (phase 1 of the
+        excited-state MSI, imexcitedstate.py). The database is the
+        single-state database of that adiabatic state, marked with the state
+        and the level (msi_manifold); every run of another state refuses it.
+        Every seed, QM check and datapoint is tracked (overlaps with the
+        nearest datapoint and the previous check), recorded (QualityRecord)
+        and logged (<database stem>_excited_state_log.jsonl, states files in
+        <database stem>_states/). Needs excited_state_settings
+        ['quality_rules']; refuses the sampling pre-screen, the network seed
+        stage, add_conformal_structures (set it to False) and a baseline.
+        Default database name im_database_<state>.h5, default reference file
+        QM_ref_along_traj_<state>.h5.
 
     Usage: set the attributes, call set_up_the_system(molecule) (it freezes
     the interpolation settings), then compute(molecule). Assigning an
@@ -111,7 +130,20 @@ class IMForceFieldGenerator:
           confidence-radius fit if the baseline does not support them.
         - gs_basis_set_label: Basis set of the ground state. Default:
           'def2-svp' (ignored by xTB).
-        - es_basis_set_label: Basis set of excited states (not used).
+        - excited_state_settings: The settings of a construction on an
+          excited state (only read with electronic_state; change single
+          entries, a replaced dict with missing or unknown keys is refused):
+          'quality_rules' (None, refused: give 'record_only', which admits
+          every point and records its quality, or a dict of QualityGate
+          rules with your limits), 'gap_window_ev' (None, or {'below': eV,
+          'above': eV}: a QM check or datapoint whose gap to the state below
+          or above is smaller is not used), 'failure_action' ('reset' or
+          'continue' after a QM check inside the window or refused; needed
+          with a window or rules), 'tracking_reference' ('nearest_datapoint'
+          or 'previous_check': whose assignment fills the record; needed
+          with rules), 'tracker_limits' (None or StateTracker limits),
+          'keep_check_states' (False: keep only the last check's states
+          file). No limit has a default.
         - open_mm_platform: OpenMM platform of the collector dynamics, e.g.
           'CPU' or 'CUDA'. Default: None (OpenMM chooses).
 
@@ -361,12 +393,13 @@ class IMForceFieldGenerator:
         'datafile': 'The database files are given to set_up_the_system (imforcefieldfiles).',
         'density_of_datapoints': 'The number of datapoints per root is states_data_point_density.',
         'delta_baseline': 'Use baseline = DeltaBaseline(XtbDriver) (imdeltabaseline.py).',
+        'es_basis_set_label': 'Only ground-state database construction is supported.',
     }
 
     # keys of sampling_settings read by the xTB pre-screening of the collector
     _sampling_settings_keys = ('enabled', 'e_thrsh_kcal_per_atom')
 
-    def __init__(self, ground_state_driver, roots_to_follow=None, comm=None, ostream=None):
+    def __init__(self, ground_state_driver, roots_to_follow=None, comm=None, ostream=None, electronic_state=None):
 
         if comm is None:
             comm = MPI.COMM_WORLD
@@ -437,7 +470,6 @@ class IMForceFieldGenerator:
 
         # Here us the driver set up
         self.gs_basis_set_label = 'def2-svp'
-        self.es_basis_set_label = '6-31g*'
 
         self.drivers = {'gs': None, 'es': None}
         self.sampling_driver = {'gs': None, 'es': None}
@@ -447,13 +479,24 @@ class IMForceFieldGenerator:
             'IMForceFieldGenerator: the ground-state driver must be a ScfRestrictedDriver, '
             f'ScfUnrestrictedDriver, XtbDriver or cusp driver (got {type(ground_state_driver).__name__}).')
 
+        # opt-in: the construction on one excited state (imexcitedstate.py), e.g. 'S1'; None: the ground state
+        self.electronic_state = electronic_state
+        # its settings (used only with electronic_state; change single entries, as seed_network_settings)
+        self.excited_state_settings = dict(EXCITED_STATE_SETTINGS_DEFAULTS)
+        # the ExcitedStateMonitor of a run on an excited state (made by compute)
+        self._excited_monitor = None
+
+        if electronic_state is not None:
+            self._check_electronic_state_driver(ground_state_driver)
+
         if isinstance(ground_state_driver, CuspDriver):
-            # ground state only: the excited states of the cusp drivers are not
-            # yet supported by the construction
-            assert_msg_critical(
-                ground_state_driver.is_ground_state(),
-                'IMForceFieldGenerator: the cusp driver must target the ground state '
-                f'({ground_state_driver.get_method_label()}).')
+            # the ground state, unless electronic_state names the excited state the driver targets
+            if electronic_state is None:
+                assert_msg_critical(
+                    ground_state_driver.is_ground_state(),
+                    'IMForceFieldGenerator: the cusp driver must target the ground state '
+                    f'({ground_state_driver.get_method_label()}), or give electronic_state for the construction '
+                    'on an excited state.')
             # the datapoints need analytic gradients and Hessians (cusp has
             # energies only for CCSD, CCSD(T) and CC3)
             assert_msg_critical(
@@ -604,6 +647,84 @@ class IMForceFieldGenerator:
         # set_up_the_system) is a setting or internal state of the generator;
         # _check_user_settings reports any other attribute as unused
         self._known_attributes = set(vars(self)) | {'molecule', '_known_attributes'}
+
+    def _check_electronic_state_driver(self, qm_driver):
+        """
+        Checks that the QM driver computes electronic_state (a construction
+        on an excited state needs the CuspMrsfDriver of that state). Before
+        any QM, in the constructor and again in set_up_the_system and
+        compute (for a driver changed after the constructor).
+
+        :param qm_driver:
+            The QM driver of the construction.
+        """
+
+        state = self.electronic_state
+        assert_msg_critical(
+            isinstance(qm_driver, CuspMrsfDriver),
+            f'IMForceFieldGenerator: electronic_state {state!r} needs a CuspMrsfDriver that targets that state '
+            f'(got {type(qm_driver).__name__}).')
+        assert_msg_critical(
+            qm_driver.spin == 'singlet' and qm_driver.state_label() == str(state) and str(state) != 'S0',
+            f'IMForceFieldGenerator: the driver computes {qm_driver.state_label()} ({qm_driver.spin}), but '
+            f"electronic_state is {state!r}; a construction on an excited state needs a singlet state 'S1', 'S2', "
+            '... and the driver set to it.')
+
+    def _check_electronic_state_scope(self):
+        """
+        Checks, before any QM, that the QM driver targets the state of the
+        run: the ground state without electronic_state (a cusp driver changed
+        to an excited state after the constructor is refused), the excited
+        state with it. With electronic_state the parts of the construction
+        that are ground-state only are refused: the xTB pre-screen, the
+        network seed stage, the MM conformer seeds and a Delta baseline.
+        """
+
+        qm_driver = self.drivers['gs'][0] if self.drivers.get('gs') is not None else None
+        if self.electronic_state is None:
+            if isinstance(qm_driver, CuspDriver):
+                assert_msg_critical(
+                    qm_driver.is_ground_state(),
+                    'IMForceFieldGenerator: the cusp driver must target the ground state '
+                    f'({qm_driver.get_method_label()}); it was changed after the constructor. For the '
+                    'construction on an excited state give electronic_state to the constructor.')
+            return
+
+        self._check_electronic_state_driver(qm_driver)
+        state = self.electronic_state
+        assert_msg_critical(
+            all(root == 0 for root in self.roots_to_follow),
+            'IMForceFieldGenerator: with electronic_state the construction builds one surface; roots_to_follow '
+            'must be [0].')
+        assert_msg_critical(
+            not self.sampling_settings.get('enabled', False),
+            f"IMForceFieldGenerator: electronic_state {state}: the xTB pre-screen (sampling_settings['enabled']) "
+            'compares with the xTB ground state and is not available; set it to False.')
+        assert_msg_critical(
+            not self.seed_conformer_network,
+            f'IMForceFieldGenerator: electronic_state {state}: the network seed stage connects ground-state '
+            'conformers and is not available; set seed_conformer_network = False.')
+        assert_msg_critical(
+            not self.add_conformal_structures,
+            f'IMForceFieldGenerator: electronic_state {state}: the MM conformer seeds are ground-state '
+            'structures; set add_conformal_structures = False and start from the input molecule (or give '
+            'reaction_structures).')
+        assert_msg_critical(
+            self.baseline.label is None,
+            f'IMForceFieldGenerator: electronic_state {state}: a Delta baseline ({self.baseline.label}) is not '
+            'available for an excited state.')
+
+    def _database_name_key(self, root):
+        """
+        Returns what the default database name carries after im_database_:
+        the root (im_database_0.h5), or the excited state of the run
+        (im_database_S1.h5).
+
+        :param root:
+            The root.
+        """
+
+        return root if self.electronic_state is None else self.electronic_state
 
     def _warn_identfy_alias(self):
         """
@@ -845,6 +966,9 @@ class IMForceFieldGenerator:
         assert_msg_critical(self.nodes == 1,
                             'IMForceFieldGenerator: the database construction supports a single MPI rank only.')
 
+        # the state of the QM driver (and, with electronic_state, the ground-state-only parts), before any QM
+        self._check_electronic_state_scope()
+
         bond_consistency_checK = True
         if (self.use_eq_bond_length == True and self.use_inverse_bond_length == True):
             bond_consistency_checK = False
@@ -940,34 +1064,41 @@ class IMForceFieldGenerator:
             here are empty, so the result is empty.
 
             :return:
-                The regrouped atoms per state ('gs', 'es', 'non_rotatable')
-                and the rotor groups per state.
+                The regrouped atoms per rotor class ('single', 'conjugated',
+                'non_rotatable') and the rotor groups per rotor class.
             """
 
-            new_groups = {'gs': [], 'es': [], 'non_rotatable': []}
-            rot_groups = {'gs': [], 'es': []}
+            # The classes of a rotatable bond, by its chemistry. They are rotor
+            # classes, not electronic states: 'single' is an ordinary single
+            # bond; 'conjugated' is a bond with partial double-bond character
+            # (O-C(sp2), sp2-sp2), which turns freely only where the conjugation
+            # is lifted. (They were keyed 'gs' and 'es' before, like the
+            # electronic-state keys of symmetry_information; renamed so that the
+            # two cannot be confused.)
+            new_groups = {'single': [], 'conjugated': [], 'non_rotatable': []}
+            rot_groups = {'single': [], 'conjugated': []}
             labels = molecule.get_labels()
 
-            def determine_state(a1, a2):
+            def determine_rotor_class(a1, a2):
                 neighbors_a1 = sum(conn[a1])
                 neighbors_a2 = sum(conn[a2])
                 element_a1 = labels[a1][0]
                 element_a2 = labels[a2][0]
                 # NH2 rule
                 if (element_a1 == 'N' and neighbors_a1 == 2) or (element_a2 == 'N' and neighbors_a2 == 2):
-                    return 'gs'
+                    return 'single'
 
-                # Oxygen + sp2 carbon → es
+                # Oxygen + sp2 carbon → conjugated
                 if (element_a1 == 'O' and element_a2 == 'C' and neighbors_a2 == 3) or \
                         (element_a2 == 'O' and element_a1 == 'C' and neighbors_a1 == 3):
-                    return 'es'
+                    return 'conjugated'
 
-                # sp2-sp2 → es
+                # sp2-sp2 → conjugated
                 if neighbors_a1 == 3 and neighbors_a2 == 3:
-                    return 'es'
+                    return 'conjugated'
 
-                # default → gs
-                return 'gs'
+                # default → single
+                return 'single'
 
             def determine_similar_groups(groups_to_process):
                 separated_groups = []
@@ -992,20 +1123,20 @@ class IMForceFieldGenerator:
                 if len(group) > 3:
                     continue
 
-                connected_subgroups = {}  # key: (state, atom in bond), value: atoms in group connected to it
+                connected_subgroups = {}  # key: (rotor class, atom in bond), value: atoms in group connected to it
                 connected_rotatable_bonds = set()
 
                 for atom in group:
                     for a1, a2 in rotatable_bonds:
-                        state = determine_state(a1, a2)
+                        rotor_class = determine_rotor_class(a1, a2)
 
                         if conn[atom, a1] or conn[atom, a2]:
                             connected_rotatable_bonds.add((a1, a2))
 
                         if conn[atom, a1]:
-                            connected_subgroups.setdefault((state, a1), []).append(atom)
+                            connected_subgroups.setdefault((rotor_class, a1), []).append(atom)
                         if conn[atom, a2]:
-                            connected_subgroups.setdefault((state, a2), []).append(atom)
+                            connected_subgroups.setdefault((rotor_class, a2), []).append(atom)
 
                 if len(connected_rotatable_bonds) > 1:
                     new_groups['non_rotatable'].append(group)
@@ -1014,11 +1145,11 @@ class IMForceFieldGenerator:
                 if not connected_subgroups:
                     new_groups['non_rotatable'].append(group)
                 else:
-                    for (state, _), subgroup in connected_subgroups.items():
+                    for (rotor_class, _), subgroup in connected_subgroups.items():
                         subgroup = list(set(subgroup))
-                        if len(subgroup) > 1 and subgroup not in rot_groups[state]:
-                            rot_groups[state].append(sorted(subgroup))
-                            new_groups[state].append(sorted(subgroup))
+                        if len(subgroup) > 1 and subgroup not in rot_groups[rotor_class]:
+                            rot_groups[rotor_class].append(sorted(subgroup))
+                            new_groups[rotor_class].append(sorted(subgroup))
 
             return new_groups, rot_groups
 
@@ -1107,7 +1238,7 @@ class IMForceFieldGenerator:
             self.imforcefieldfiles = {}
             for root in self.roots_to_follow:
                 if root not in imforcefieldfiles:
-                    self.imforcefieldfiles[root] = f'im_database_{root}.h5'
+                    self.imforcefieldfiles[root] = f'im_database_{self._database_name_key(root)}.h5'
                 else:
                     self.imforcefieldfiles[root] = imforcefieldfiles[root]
                 # the z-matrix is read from the database only if the database exists already
@@ -1117,7 +1248,8 @@ class IMForceFieldGenerator:
         else:
             self.imforcefieldfiles = {}
             self.sampling_imforcefieldfiles = {}
-            standard_files: list[str] = [f'im_database_{root}.h5' for root in self.roots_to_follow]
+            standard_files: list[str] = [f'im_database_{self._database_name_key(root)}.h5'
+                                         for root in self.roots_to_follow]
             standard_sampling_files = [f'im_database_sampling_{root}.h5' for root in self.roots_to_follow]
             root_extract_z_matrix = {}
             for root_idx, standard_file in enumerate(standard_files):
@@ -1213,10 +1345,12 @@ class IMForceFieldGenerator:
             regrouped, rot_groups = regroup_by_rotatable_connection(molecule, symmetry_groups_ref, rotatable_bonds_zero_based, molecule.get_connectivity_matrix())
 
             if root == 0:
-                non_core_atoms = [element for group in regrouped['gs'] for element in group]
+                # the symmetry information of the electronic ground state (key 'gs') holds the
+                # rotor groups of the ordinary single bonds (rotor class 'single')
+                non_core_atoms = [element for group in regrouped['single'] for element in group]
                 core_atoms = [element for element in symmetry_groups[0] if element not in non_core_atoms]
                 # [6] z-matrix indices of symmetry-related dihedrals and [7] their groups: none here
-                self.symmetry_information['gs'] = [symmetry_groups[0], rot_groups['gs'], regrouped['gs'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, [], {}, [], [dihedral_start, dihedral_end]]
+                self.symmetry_information['gs'] = [symmetry_groups[0], rot_groups['single'], regrouped['single'], core_atoms, non_core_atoms, rotatable_bonds_zero_based, [], {}, [], [dihedral_start, dihedral_end]]
 
             imforcefieldfile = self.imforcefieldfiles[self.roots_to_follow[0]]
             self.states_interpolation_settings[self.roots_to_follow[0]] = {
@@ -1537,6 +1671,9 @@ class IMForceFieldGenerator:
             'drop_improper_h_dihedrals': self.drop_improper_h_dihedrals,
             'delta_baseline': self.baseline.label,
         }
+        # the construction on an excited state (only then: a ground-state entry is unchanged)
+        if self._excited_monitor is not None:
+            entry.update(self._excited_monitor.history_entry())
 
         try:
             with h5py.File(datafile, 'a') as h5f:
@@ -1570,8 +1707,9 @@ class IMForceFieldGenerator:
         :param molecule:
             The molecule (the start structure of the dynamics on a restart).
         :param states_basis:
-            Optional dict of basis-set labels {'gs': ..., 'es': ...}; missing
-            keys are taken from gs_basis_set_label and es_basis_set_label.
+            Optional dict with the basis-set label of the ground state,
+            {'gs': ...}; without it gs_basis_set_label is used. Other keys
+            are not read (a warning is printed).
 
         :return:
             The im_results dict; 'n_datapoints' holds the number of
@@ -1580,6 +1718,16 @@ class IMForceFieldGenerator:
 
         assert_msg_critical(self.nodes == 1,
                             'IMForceFieldGenerator: the database construction supports a single MPI rank only.')
+
+        # the guard of the constructor, repeated for a roots_to_follow assigned after it: the
+        # construction below is the one of root 0 (ground-state drivers, basis set and symmetry)
+        assert_msg_critical(
+            all(root == 0 for root in self.roots_to_follow),
+            'Only ground-state potential construction is currently supported.'
+        )
+
+        # the state of the QM driver (and, with electronic_state, the ground-state-only parts), before any QM
+        self._check_electronic_state_scope()
 
         self._check_user_settings()
 
@@ -1591,14 +1739,20 @@ class IMForceFieldGenerator:
             self.ostream.print_warning('IMForceFieldGenerator: ring_pucker_constraints has no effect without '
                                        'identify_relevant_int_coordinates.')
 
-        # the basis-set labels per state: the argument, completed by gs_basis_set_label and es_basis_set_label
-        default_basis = {'gs': self.gs_basis_set_label, 'es': self.es_basis_set_label}
+        # the basis-set label of the ground state: the argument, else gs_basis_set_label
+        default_basis = {'gs': self.gs_basis_set_label}
         if states_basis is None:
             states_basis = default_basis
         else:
             assert_msg_critical(isinstance(states_basis, dict),
                                 "IMForceFieldGenerator.compute: states_basis must be a dict such as "
                                 "{'gs': 'def2-svp'}.")
+            unread = sorted(str(key) for key in states_basis if key != 'gs')
+            if unread:
+                self.ostream.print_warning(
+                    f'IMForceFieldGenerator.compute: states_basis keys {unread} are not used and have no '
+                    "effect; only the ground state ('gs') is constructed.")
+                self.ostream.flush()
             states_basis = {**default_basis, **states_basis}
 
         # First set up the system for which the database needs to be constructed
@@ -1629,13 +1783,34 @@ class IMForceFieldGenerator:
 
             imforcefieldfile = self.imforcefieldfiles[self.roots_to_follow[0]]
 
+            # the construction on an excited state: tracking, quality record, gap window, gate and log
+            # (imexcitedstate.py); checks the state, the driver and excited_state_settings before any QM
+            self._excited_monitor = None
+            if self.electronic_state is not None:
+                self._excited_monitor = ExcitedStateMonitor(self.electronic_state, self.excited_state_settings,
+                                                            self.drivers['gs'][0], imforcefieldfile,
+                                                            ostream=self.ostream)
+                for line in self._excited_monitor.describe():
+                    self.ostream.print_info(line)
+                self.ostream.print_blank()
+                self.ostream.flush()
+            elif self.excited_state_settings != EXCITED_STATE_SETTINGS_DEFAULTS:
+                self.ostream.print_warning('IMForceFieldGenerator: excited_state_settings has no effect without '
+                                           'electronic_state.')
+                self.ostream.flush()
+
+            # an excited-state run writes its QM references to a file of its own state
+            reference_file = self.reference_struc_energy_file
+            if reference_file is None and self._excited_monitor is not None:
+                reference_file = f'QM_ref_along_traj_{self.electronic_state}.h5'
+
             self.dynamics_settings = {
                 'drivers': self.drivers,
                 'basis_set_label': states_basis,
                 'duration': self.duration, 'temperature': self.temperature, 'solvent': self.solvent,
                 'pressure': self.pressure, 'force_constant': self.force_constant, 'ensemble': self.ensemble,
                 'timestep': self.timestep, 'nsteps': self.nsteps, 'friction': self.friction,
-                'snapshots': self.snapshots, 'trajectory_file': self.trajectory_file, 'reference_struc_energy_file': self.reference_struc_energy_file,
+                'snapshots': self.snapshots, 'trajectory_file': self.trajectory_file, 'reference_struc_energy_file': reference_file,
                 'desired_datapoint_density': self.desired_point_density, 'converged_cycle': self.converged_cycle,
                 'energy_threshold': self.energy_threshold, 'grad_rmsd_thrsh': self.gradient_rmsd_thrsh,
                 'load_system': self.load_system, 'start_collect': self.start_collect, 'roots_to_follow': self.roots_to_follow,
@@ -1650,6 +1825,12 @@ class IMForceFieldGenerator:
             # before any QM: the data of an existing database must belong to the
             # baseline, and the baseline must support what this run does
             check_database_baseline(imforcefieldfile, self.baseline, 'IMForceFieldGenerator')
+            # and it must be a single-state database: this class constructs one surface (a database of several
+            # electronic states, immanifolddatabase.py, is refused); with electronic_state the database of that
+            # state and level, without it a ground-state database
+            check_database_manifold(imforcefieldfile,
+                                    None if self._excited_monitor is None else self._excited_monitor.manifold,
+                                    'IMForceFieldGenerator')
             assert_msg_critical(
                 database_exists or self.baseline.supports_seed_stage,
                 f'IMForceFieldGenerator: the baseline {self.baseline.label} has no seed stage; '
@@ -1763,12 +1944,8 @@ class IMForceFieldGenerator:
                                     self.ostream.flush()
 
                             else:
-                                if self.roots_to_follow[0] == 0:
-                                    current_basis = MolecularBasis.read(mol, states_basis['gs'])
-                                    current_molecule_to_add_info.append((mol, current_basis, self.roots_to_follow, []))
-                                else:
-                                    current_basis = MolecularBasis.read(mol, states_basis['es'])
-                                    current_molecule_to_add_info.append((mol, current_basis, self.roots_to_follow, []))
+                                current_basis = MolecularBasis.read(mol, states_basis['gs'])
+                                current_molecule_to_add_info.append((mol, current_basis, self.roots_to_follow, []))
 
                             if mode == "normal" and optimized_molecule_for_scan is not None:
                                 # a conformer that optimised into a minimum found before is not
@@ -1938,12 +2115,8 @@ class IMForceFieldGenerator:
                     self.add_point(molecules_to_add_info, self.states_interpolation_settings)
 
                 else:
-                    if self.roots_to_follow[0] == 0:
-                        current_basis = MolecularBasis.read(molecule, states_basis['gs'])
-                        molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
-                    else:
-                        current_basis = MolecularBasis.read(molecule, states_basis['es'])
-                        molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
+                    current_basis = MolecularBasis.read(molecule, states_basis['gs'])
+                    molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
 
                     self.add_point(molecules_to_add_info, self.states_interpolation_settings)
 
@@ -1960,12 +2133,8 @@ class IMForceFieldGenerator:
                         'the database holds only part of the seeds; remove it to rebuild them.')
                 self.ostream.flush()
 
-                if self.roots_to_follow[0] == 0:
-                    current_basis = MolecularBasis.read(molecule, states_basis['gs'])
-                    molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
-                else:
-                    current_basis = MolecularBasis.read(molecule, states_basis['es'])
-                    molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
+                current_basis = MolecularBasis.read(molecule, states_basis['gs'])
+                molecules_to_add_info.append((molecule, current_basis, self.roots_to_follow, []))
 
             if not database_exists and Path(imforcefieldfile).exists():
                 self._write_database_metadata(imforcefieldfile, 'seed stage finished', states_basis)
@@ -1996,6 +2165,7 @@ class IMForceFieldGenerator:
             im_database_driver.gate_distance_prefilter = self.gate_distance_prefilter
             im_database_driver.gate_distance_thrsh = float(self.gate_distance_thrsh)
             im_database_driver.trust_radius_fit_cache = self.trust_radius_fit_cache
+            im_database_driver.excited_state_monitor = self._excited_monitor
 
             im_database_driver.system_from_molecule(dynamics_molecule, self.roots_z_matrix, forcefield_generator, solvent=self.solvent, qm_atoms='all')
 
@@ -2546,7 +2716,8 @@ class IMForceFieldGenerator:
 
         for root in self.roots_to_follow:
             database_quality = False
-            drivers = self.drivers['gs'] if root == 0 else self.drivers['es']
+            # ground state only (checked at the start of compute): the ground-state drivers and basis set
+            drivers = self.drivers['gs']
             current_datafile = im_settings[root]['imforcefield_file']
             all_structures_root = []
             random_structure_choices_root = []
@@ -2629,10 +2800,7 @@ class IMForceFieldGenerator:
                 database_expanded = False
 
                 for i, mol in enumerate(random_structure_choices_root.get('random_struct_info')[:]):
-                    if root == 0:
-                        current_basis = MolecularBasis.read(mol, basis['gs'])
-                    else:
-                        current_basis = MolecularBasis.read(mol, basis['es'])
+                    current_basis = MolecularBasis.read(mol, basis['gs'])
                     impes_driver.compute(mol)
 
                     reference_energies, _, _ = self._compute_energy(drivers[0], mol, current_basis)
@@ -2780,8 +2948,23 @@ class IMForceFieldGenerator:
 
             for point_molecule, point_basis, point_states, point_constraints in entries:
 
-                energies, gradients, hessians = self._compute_qm_data(drivers, point_molecule, point_basis,
-                                                                      states=point_states)
+                monitor = self._excited_monitor
+                if monitor is None:
+                    energies, gradients, hessians = self._compute_qm_data(drivers, point_molecule, point_basis,
+                                                                          states=point_states)
+                else:
+                    # an excited state: the run writes the states of the datapoint and is assessed (a seed is
+                    # never refused; its record is logged)
+                    seed_label = self._next_point_label(point_states[0], interpolation_settings)
+                    try:
+                        with monitor.tracked_run(point_molecule, monitor.datapoint_states_file(seed_label)):
+                            energies, gradients, hessians = self._compute_qm_data(drivers, point_molecule,
+                                                                                  point_basis, states=point_states)
+                    except CuspRunFailure as failure:
+                        monitor.log_failure('seed', point_molecule, failure, label=seed_label)
+                        assert_msg_critical(False, f'IMForceFieldGenerator: the QM run of the seed {seed_label} '
+                                            f'failed: {failure}')
+                    monitor.assess('seed', point_molecule, seed_label)
 
                 # the mass weighting of the database (frozen in set_up_the_system), not the live attribute
                 inv_sqrt_masses = None
@@ -2811,6 +2994,16 @@ class IMForceFieldGenerator:
 
                     self._write_interpolation_datapoint(impes_coordinate, target_root, interpolation_settings, label)
                     written_datapoints.append(impes_coordinate)
+                    if monitor is not None:
+                        assert_msg_critical(label == seed_label,
+                                            f'IMForceFieldGenerator: the seed was computed as {seed_label} but '
+                                            f'written as {label}.')
+                        # the database and its _org copy carry the state; the point is a reference of later runs
+                        monitor.mark_database(target_file)
+                        org_file = Path(target_file).with_name(Path(target_file).stem + '_org.h5')
+                        if org_file.is_file():
+                            monitor.mark_database(org_file)
+                        monitor.register_datapoint(label, point_molecule)
                     interpolation_driver.imforcefield_file = target_file
 
                     labels, z_matrix = interpolation_driver.read_labels()
@@ -4448,24 +4641,20 @@ class IMForceFieldGenerator:
         :param basis:
             The basis set.
         :param states:
-            The states selected from a response solver (None: all).
+            Not used: the drivers compute one state (the ground state), which
+            fills the leading state axis of the results.
         :param with_hessian:
             False to skip the Hessian (returned as None).
 
         :return:
-            The energies, gradients and Hessians.
+            The energies, gradients and Hessians, each with a leading state
+            axis of length 1 (see imqmengine.py).
         """
 
-        if isinstance(drivers[0], CuspDriver) and with_hessian:
-            # one cusp run gives energy, gradient and Hessian; the three calls below read it
-            drivers[0].ostream.mute()
-            drivers[0].compute(molecule, derivative=2)
-            drivers[0].ostream.unmute()
+        # a combined run where the program has one (cusp: one run with the Hessian, read by the calls below)
+        prepare_qm_data(drivers, molecule, with_hessian)
 
         energies, scf_results, rsp_results = self._compute_energy(drivers[0], molecule, basis)
-
-        if isinstance(drivers[0], LinearResponseEigenSolver) or isinstance(drivers[0], TdaEigenSolver):
-            energies = energies[states]
 
         gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
         hessians = self._compute_hessian(drivers[2], molecule, basis) if with_hessian else None
@@ -4538,6 +4727,28 @@ class IMForceFieldGenerator:
         impes_coordinate.confidence_radius = trust_radius
 
         return impes_coordinate
+
+    def _next_point_label(self, target_root, interpolation_settings):
+        """
+        Returns the label the next datapoint of a root gets (point_{n+1}, as
+        add_point and _write_interpolation_datapoint number them).
+
+        :param target_root:
+            The root.
+        :param interpolation_settings:
+            The interpolation settings dicts per root.
+        """
+
+        target_file = interpolation_settings[target_root]['imforcefield_file']
+        sorted_labels = []
+        if Path(target_file).exists():
+            interpolation_driver = InterpolationDriver(self.roots_z_matrix[target_root])
+            interpolation_driver.update_settings(interpolation_settings[target_root])
+            interpolation_driver.imforcefield_file = target_file
+            org_labels, _ = interpolation_driver.read_labels()
+            sorted_labels = [label for label in org_labels if '_symmetry' not in label]
+
+        return f'point_{len(sorted_labels) + 1}'
 
     def _write_interpolation_datapoint(self, impes_coordinate, target_root, interpolation_settings, label=None):
         """
@@ -4792,7 +5003,8 @@ class IMForceFieldGenerator:
 
     def _compute_energy(self, qm_driver, molecule, basis=None):
         """
-        Computes the QM energy with an xTB or SCF driver (muted).
+        Computes the QM energy with an xTB, cusp or SCF driver (muted); see
+        imqmengine.compute_qm_energy, which the collector uses as well.
 
         :param qm_driver:
             The energy driver.
@@ -4805,51 +5017,13 @@ class IMForceFieldGenerator:
             The energies (array of one value), the SCF results (SCF only,
             else None) and None (no response results).
         """
-        # Determine the type of energy driver, to be able to
-        # call it correctly.
 
-        qm_energy = None
-        scf_results = None
-        rsp_results = None
-
-        # XTB
-        if isinstance(qm_driver, XtbDriver):
-            qm_driver.ostream.mute()
-            qm_driver.compute(molecule)
-            qm_energy = qm_driver.get_energy()
-            qm_driver.ostream.unmute()
-            if qm_energy is None:
-                raise RuntimeError('XTB energy is None on this rank after MPI synchronization.')
-            qm_energy = np.array([qm_energy])
-
-        # cusp: the energy is always followed by the gradient here, so both
-        # come from one cusp run (the gradient call reads it)
-        elif isinstance(qm_driver, CuspDriver):
-            qm_driver.ostream.mute()
-            qm_energy = np.array([qm_driver.compute(molecule, derivative=1)['energy']])
-            qm_driver.ostream.unmute()
-
-        # restricted SCF
-        elif isinstance(qm_driver, ScfRestrictedDriver) or isinstance(qm_driver, ScfUnrestrictedDriver):
-            qm_driver.ostream.mute()
-
-            scf_results = qm_driver.compute(molecule, basis)
-            qm_energy = np.array([qm_driver.scf_energy])
-
-            qm_driver.ostream.unmute()
-            qm_driver.filename = None
-            qm_driver.checkpoint_file = None
-
-        if qm_energy is None:
-            error_txt = "Could not compute the QM energy. "
-            error_txt += "Please define a QM driver."
-            raise ValueError(error_txt)
-
-        return qm_energy, scf_results, rsp_results
+        return compute_qm_energy(qm_driver, molecule, basis)
 
     def _compute_gradient(self, grad_driver, molecule, basis=None, scf_results=None, rsp_results=None):
         """
-        Computes the QM gradient with an xTB or SCF gradient driver (muted).
+        Computes the QM gradient with an xTB, cusp or SCF gradient driver
+        (muted); see imqmengine.compute_qm_gradient.
 
         :param grad_driver:
             The gradient driver.
@@ -4866,44 +5040,14 @@ class IMForceFieldGenerator:
             The gradients, shape (1, natoms, 3).
         """
 
-        qm_gradient = None
+        return compute_qm_gradient(grad_driver, molecule, basis, scf_results, rsp_results)
 
-        if isinstance(grad_driver, XtbGradientDriver):
-
-            grad_driver.ostream.mute()
-            grad_driver.compute(molecule)
-            qm_gradient = grad_driver.gradient
-            qm_gradient = np.array([qm_gradient])
-            grad_driver.ostream.unmute()
-
-        elif isinstance(grad_driver, CuspGradientDriver):
-            grad_driver.ostream.mute()
-            grad_driver.compute(molecule)
-            qm_gradient = np.array([grad_driver.gradient])
-            grad_driver.ostream.unmute()
-
-        elif isinstance(grad_driver, ScfGradientDriver):
-            grad_driver.ostream.mute()
-
-            grad_driver.compute(molecule, basis, scf_results)
-            qm_gradient = grad_driver.gradient
-            qm_gradient = np.array([qm_gradient])
-
-            grad_driver.ostream.unmute()
-
-        if qm_gradient is None:
-            error_txt = "Could not compute the QM gradient. "
-            error_txt += "Please define a QM gradient driver."
-            raise ValueError(error_txt)
-
-        return qm_gradient
-
-    # TODO: mute outside to save time?
     def _compute_hessian(self, hess_driver, molecule, basis=None):
         """
-        Computes the QM Hessian with an xTB or SCF Hessian driver (muted).
-        The SCF Hessian driver reuses the SCF results stored in its SCF
-        driver, so the last SCF must be at this geometry.
+        Computes the QM Hessian with an xTB, cusp or SCF Hessian driver
+        (muted); see imqmengine.compute_qm_hessian. The SCF Hessian driver
+        reuses the SCF results stored in its SCF driver, so the last SCF
+        must be at this geometry.
 
         :param hess_driver:
             The Hessian driver.
@@ -4916,34 +5060,4 @@ class IMForceFieldGenerator:
             The Hessians, shape (1, 3 natoms, 3 natoms).
         """
 
-        qm_hessians = None
-
-        if isinstance(hess_driver, XtbHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule)
-            qm_hessian = hess_driver.hessian
-            hess_driver.ostream.unmute()
-
-            if qm_hessian is None:
-                raise RuntimeError('XTB Hessian is None on this rank after MPI synchronization.')
-            qm_hessians = np.array([qm_hessian])
-
-        elif isinstance(hess_driver, CuspHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule)
-            qm_hessians = np.array([hess_driver.hessian])
-            hess_driver.ostream.unmute()
-
-        elif isinstance(hess_driver, ScfHessianDriver):
-            hess_driver.ostream.mute()
-            hess_driver.compute(molecule, basis)
-            qm_hessian = hess_driver.hessian
-            qm_hessians = np.array([qm_hessian])
-            hess_driver.ostream.unmute()
-
-        if qm_hessians is None:
-            error_txt = "Could not compute the QM Hessian. "
-            error_txt += "Please define a QM Hessian driver."
-            raise ValueError(error_txt)
-
-        return qm_hessians
+        return compute_qm_hessian(hess_driver, molecule, basis)

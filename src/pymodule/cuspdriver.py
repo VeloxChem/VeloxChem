@@ -131,12 +131,57 @@ SCF start, stability and retries (needs a cusp with ``scf_guess_file``,
       Z-vector, an SCF left unstable, or the orbitals not used) is repeated
       once from cusp's own start (attribute retry); only a failure of that
       run stops the calculation.
+
+States of several runs (CuspMrsfDriver only; needs a cusp with
+``tddft_states_out`` and ``tddft_states_reference``; off by default):
+    - Why: every cusp run numbers its MRSF roots by energy and fixes the sign
+      of each state for itself, so neither the number nor the sign says which
+      root of one run is which state of another. The overlaps of the states
+      of two runs do.
+    - states_file: the run writes its MRSF states and the orbitals they are
+      expanded in to this file (``tddft_states_out``; written in the work
+      directory and moved there after the run passed its checks).
+    - states_reference: one or several such files of earlier runs. The run
+      reports for each the overlaps O[i, j] = <state i of the file|root j of
+      this run> (``tddft_states_reference``), exact overlaps of the two
+      determinant expansions at the two geometries. The results get the
+      entry 'state_overlaps'; get_state_overlaps returns them as the
+      StateOverlaps of immanifold, which its StateTracker assigns.
+    - states_alignment: 'fit' (cusp's default: the file's geometry is turned
+      and moved onto the run's by the best rotation, and its orbitals with
+      it) or 'none' (the fixed frame).
+    - Stored results are reused only for the same files: the key of the
+      result store holds the sha256 of every reference file, and results
+      that wrote a states file are reused only while that file is still the
+      one they wrote ('states_file_sha256'; a run of another geometry with
+      the same states_file overwrites it, and the run is then repeated).
+    - The driver assigns no root, flips no sign and applies no limit.
+
+Several gradients and both spins in one run (CuspMrsfDriver only; off by
+default):
+    - gradient_states: the gradients of several states of the driver's spin
+      from one gradient run (``tddft_gradient S0 S1 ...``; needs a cusp with
+      several states there, cusp work package C2). cusp computes the SCF,
+      the roots and the triplet reference's gradient once and the Z-vectors
+      of all states in one multi-system CPHF; each state's gradient is the
+      one a run of that state alone gives (water: to 1e-14 Eh/bohr). Why:
+      the S0, S1 (and S2) gradients at one geometry cost one run instead of
+      one run per state. The results get 'state_gradients' {label: array};
+      stored results serve a later request only if they hold all the
+      gradients it asks for.
+    - both_spins: the triplet roots beside the singlets (``tddft_spin
+      both``), so that the quality record has the gap T2 - T1
+      (triplet_gap_12), which a singlet run leaves empty; a QualityGate
+      acts on it only with a limit for its rule min_triplet_gap_12_ev
+      (none is set here). Cost: the triplet solve, ~0.1 s of a 6.5 s PSB3
+      energy run (8 threads).
 """
 
 from mpi4py import MPI
 from collections import OrderedDict
 from pathlib import Path
 import numpy as np
+import hashlib
 import json
 import os
 import shutil
@@ -150,6 +195,7 @@ from .outputstream import OutputStream
 from .gradientdriver import GradientDriver
 from .hessiandriver import HessianDriver
 from .errorhandler import assert_msg_critical
+from .immanifold import QualityRecord, StateOverlaps
 
 
 class CuspRunFailure(Exception):
@@ -236,6 +282,23 @@ class CuspDriver:
           documentation) or 'always' (every run).
         - retry: Repeat a run from stored orbitals that failed once from
           cusp's own guess. Default True.
+        - failure_mode: What a run that fails for good does (after the
+          retry): 'stop' (default) stops the calculation with an error, as
+          every other failure; 'raise' raises CuspRunFailure with the same
+          message, so that a caller can go on without the results (the
+          construction on an excited state skips a geometry whose run fails
+          near a crossing, imexcitedstate.py). 'raise' needs a single MPI
+          rank.
+        - states_file: CuspMrsfDriver only. Path of the file the run writes
+          its states to (see the module documentation). Default None: no
+          states file.
+        - states_reference: CuspMrsfDriver only. The path, or a list of
+          paths, of states files of other runs; the results then hold the
+          overlaps of their states with this run's ('state_overlaps').
+          Default None: no overlaps.
+        - states_alignment: 'fit' (default) or 'none', as strings: how the
+          geometry of a reference file is brought to the run's (written with
+          states_reference only).
         - n_runs, wall_time: Number and total wall time (s) of the cusp runs.
         - n_retries: Number of runs repeated from cusp's own guess.
         - n_stability: Number of runs with the stability analysis.
@@ -246,6 +309,11 @@ class CuspDriver:
     # checks passed); the stored ones, by entry number
     _orbitals_out_name = 'orbitals_next.cuspor'
     _orbitals_pattern = 'orbitals_{}.cuspor'
+
+    # the states a run writes (moved to states_file after its checks passed), and the copies of the reference
+    # files in the work directory, by position
+    _states_out_name = 'states_next.cuspsta'
+    _states_reference_pattern = 'states_reference_{}.cuspsta'
 
     # the name of the driver in the output
     _driver_name = 'CUSP Driver'
@@ -298,6 +366,13 @@ class CuspDriver:
         self.stability = 'follow'
         self.stability_scope = 'needed'
         self.retry = True
+        # a run that fails for good: 'stop' the calculation (default) or 'raise' CuspRunFailure to the caller
+        self.failure_mode = 'stop'
+
+        # the states of the run in a file, and their overlaps with the states of other runs (MRSF; off)
+        self.states_file = None
+        self.states_reference = None
+        self.states_alignment = 'fit'
 
         # bookkeeping
         self.n_runs = 0
@@ -455,10 +530,13 @@ class CuspDriver:
             f'{type(self).__name__}: cusp has no analytic {("gradient", "Hessian")[derivative - 1]} for '
             f'{self.get_method_label()}.')
 
-        key = self._input_text(molecule, 0, coordinates=False)
+        # without states settings the key is the input text alone, as before
+        key = self._input_text(molecule, 0, coordinates=False) + self._states_key()
         coords = np.array(molecule.get_coordinates_in_bohr(), dtype=float)
         number = self._stored_results(key, coords)
-        if number is not None and self._result_store[number]['order'] >= derivative:
+        if (number is not None and self._result_store[number]['order'] >= derivative and
+                self._states_file_kept(self._result_store[number]['results']) and
+                self._stored_results_complete(self._result_store[number]['results'], derivative)):
             self._result_store.move_to_end(number)
             self.n_reused += 1
             self._results = self._result_store[number]['results']
@@ -481,6 +559,21 @@ class CuspDriver:
 
         self._results = results
         return results
+
+    def _stored_results_complete(self, results, derivative):
+        """
+        Whether stored results hold everything a request of this derivative
+        order asks for beyond the order itself. Always True here; a subclass
+        whose settings ask a run for more (CuspMrsfDriver.gradient_states)
+        overrides it.
+
+        :param results:
+            The stored results.
+        :param derivative:
+            The derivative order of the request.
+        """
+
+        return True
 
     def _stored_results(self, key, coords):
         """
@@ -667,6 +760,211 @@ class CuspDriver:
                  self._method_lines(molecule, derivative) + self._tail_lines(run_lines, scf_extra))
 
         return '\n'.join(lines) + '\n'
+
+    # ------------------------------------------------------------------
+    # states file and overlaps with the states of other runs
+    # ------------------------------------------------------------------
+
+    def _has_states(self):
+        """
+        Returns True if cusp can write the states of this driver to a states
+        file and overlap them with those of other runs (MRSF so far).
+        """
+
+        return False
+
+    def _states_settings(self):
+        """
+        Returns the checked states settings: the path of the states file to
+        write (or None), the list of the reference files (empty: none) and the
+        alignment ('fit' or 'none'). Without states_file and states_reference
+        nothing is checked: (None, [], None).
+        """
+
+        references = self.states_reference
+        if references is None:
+            references = []
+        elif isinstance(references, (str, os.PathLike)):
+            references = [references]
+        references = [Path(reference).expanduser().resolve() for reference in references]
+
+        if self.states_file is None and not references:
+            return None, [], None
+
+        name = type(self).__name__
+        assert_msg_critical(
+            self._has_states(), f'{name}: states_file and states_reference are settings of CuspMrsfDriver only (cusp '
+            'writes and overlaps the states of MRSF-TDDFT so far).')
+        alignment = self.states_alignment
+        assert_msg_critical(
+            isinstance(alignment, str) and alignment.lower() in ('fit', 'none'),
+            f"{name}: states_alignment must be the string 'fit' or 'none' (got {alignment!r}).")
+
+        out = None if self.states_file is None else Path(self.states_file).expanduser().resolve()
+        assert_msg_critical(out is None or out not in references,
+                            f'{name}: states_file {out} is also one of the files of states_reference.')
+        for reference in references:
+            assert_msg_critical(reference.is_file(), f'{name}: the states file {reference} of states_reference does '
+                                'not exist.')
+
+        return out, references, alignment.lower()
+
+    def _states_key(self):
+        """
+        Returns the part of the key of the result store that the states
+        settings add: '' without them (the key is then the input text alone);
+        else the file to write and every reference file with the sha256 of
+        its content, so that stored overlaps are reused only for the same
+        reference states.
+        """
+
+        out, references, alignment = self._states_settings()
+        if out is None and not references:
+            return ''
+
+        lines = [] if out is None else [f'states_file {out}']
+        for reference in references:
+            lines.append(f'states_reference {reference} {self._file_hash(reference)}')
+        if references:
+            lines.append(f'states_alignment {alignment}')
+
+        return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def _file_hash(path):
+        """
+        Returns the sha256 of the content of a file (hexadecimal).
+        """
+
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    def _states_file_kept(self, results):
+        """
+        Returns False if the driver is to write a states file and the file at
+        states_file is not the one these stored results wrote: it is missing,
+        or it was overwritten since (by the run of another geometry with the
+        same states_file, or by another program). The stored results are then
+        not enough, and the run is repeated. True otherwise.
+
+        :param results:
+            The stored results of the geometry.
+        """
+
+        if self.states_file is None:
+            return True
+        path = Path(self.states_file).expanduser()
+
+        return path.is_file() and self._file_hash(path) == results.get('states_file_sha256')
+
+    def _states_run_lines(self, run_dir):
+        """
+        Returns the states keywords of a run and puts copies of the reference
+        files into the work directory (cusp reads them there: its list of
+        files is separated by blanks, and the copies do not change during the
+        run).
+
+        :param run_dir:
+            The work directory.
+        """
+
+        stale = [run_dir / self._states_out_name] + sorted(run_dir.glob(self._states_reference_pattern.format('*')))
+        for path in stale:
+            if path.exists():
+                path.unlink()
+
+        out, references, alignment = self._states_settings()
+        lines = []
+        if out is not None:
+            lines.append(f'tddft_states_out  {self._states_out_name}')
+        if references:
+            names = []
+            for position, reference in enumerate(references):
+                names.append(self._states_reference_pattern.format(position))
+                shutil.copyfile(reference, run_dir / names[-1])
+            lines.append('tddft_states_reference  ' + ' '.join(names))
+            lines.append(f'tddft_states_alignment  {alignment}')
+
+        return lines
+
+    def _collect_states(self, report, results, run_dir):
+        """
+        Reads the overlaps with the reference states from the report of a run
+        into its results ('state_overlaps') and moves the states file the run
+        wrote to states_file ('states_file', with 'states_file_sha256', the
+        sha256 of its content); raises CuspRunFailure if the report or the
+        file is missing. Nothing without states settings.
+
+        'state_overlaps' is a list with one dict per reference file, in the
+        order of states_reference:
+            - 'reference': the path of the file as given, and
+              'reference_sha256': the sha256 of the copy cusp read;
+            - 'used', 'reason': False and why if the file does not fit the
+              run (another basis, molecule or method) or cannot be read; the
+              run itself is good;
+            - 'reference_method', 'reference_energy';
+            - 'alignment': cusp's report of the fit of the two geometries
+              (mode, angle, rotation, the displacements before and after);
+            - 'orbitals': 'open_shell_singular', 'doubly_occupied_min_singular'
+              and 'reference_determinant', the overlap of the two reference
+              determinants;
+            - 'spins': {spin: {'reference_labels', 'labels', 'overlap'
+              (array, rows the file's states, columns this run's roots),
+              'reference_norms', 'norms'}}.
+
+        :param report:
+            The JSON report.
+        :param results:
+            The results of the run.
+        :param run_dir:
+            The work directory.
+        """
+
+        out, references, _ = self._states_settings()
+        name = type(self).__name__
+
+        if references:
+            entries = report.get('state_overlaps')
+            self._require(isinstance(entries, list) and len(entries) == len(references),
+                          f'{name}: the cusp report has no state_overlaps for the {len(references)} file(s) of '
+                          'states_reference (a cusp without tddft_states_reference?).')
+            overlaps = []
+            for position, (reference, entry) in enumerate(zip(references, entries)):
+                # cusp names the copy in its work directory; the user knows the file by its own path
+                reason = entry.get('reason')
+                if isinstance(reason, str):
+                    reason = reason.replace(self._states_reference_pattern.format(position), str(reference))
+                copy = run_dir / self._states_reference_pattern.format(position)
+                item = {'reference': str(reference),
+                        'reference_sha256': self._file_hash(copy) if copy.is_file() else None,
+                        'used': bool(entry.get('used', False)),
+                        'reason': reason, 'reference_method': entry.get('reference_method'),
+                        'reference_energy': entry.get('reference_energy'), 'alignment': entry.get('alignment'),
+                        'orbitals': entry.get('orbitals'), 'spins': {}}
+                for block in entry.get('spins') or []:
+                    rows = list(block['reference_labels'])
+                    columns = list(block['labels'])
+                    item['spins'][block['spin']] = {
+                        'reference_labels': rows,
+                        'labels': columns,
+                        'overlap': np.array(block['overlap'], dtype=float).reshape(len(rows), len(columns)),
+                        'reference_norms': np.array(block['reference_norms'], dtype=float),
+                        'norms': np.array(block['norms'], dtype=float),
+                    }
+                overlaps.append(item)
+            results['state_overlaps'] = overlaps
+            for position in range(len(references)):
+                copy = run_dir / self._states_reference_pattern.format(position)
+                if copy.exists():
+                    copy.unlink()
+
+        if out is not None:
+            written = run_dir / self._states_out_name
+            self._require(report.get('states_file') is not None and written.is_file(),
+                          f'{name}: cusp wrote no states file (a cusp without tddft_states_out?).')
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(written), str(out))
+            results['states_file'] = str(out)
+            results['states_file_sha256'] = self._file_hash(out)
 
     # ------------------------------------------------------------------
     # running cusp
@@ -884,9 +1182,13 @@ class CuspDriver:
             self.ostream.print_info(f'{self._driver_name}: SCF from cusp\'s own guess ({reason}).')
             self.ostream.flush()
 
+        raise_failure = self._raises_run_failure()
+
         try:
             return self._run_once(molecule, derivative, guess)
         except CuspRunFailure as failure:
+            if raise_failure and not (guess is not None and self.retry):
+                raise
             assert_msg_critical(guess is not None and self.retry, str(failure))
             first_failure = str(failure)
 
@@ -896,10 +1198,31 @@ class CuspDriver:
                                    f'{self._stability_note()}.')
         self.ostream.flush()
         try:
-            return self._run_once(molecule, derivative, None)
+            results = self._run_once(molecule, derivative, None)
         except CuspRunFailure as failure:
-            assert_msg_critical(
-                False, f'{failure}\n(the run from stored orbitals before it failed as well: {first_failure})')
+            message = f'{failure}\n(the run from stored orbitals before it failed as well: {first_failure})'
+            if raise_failure:
+                raise CuspRunFailure(message) from failure
+            assert_msg_critical(False, message)
+        # for the quality record of the run (get_quality_record)
+        results['retries'] = 1
+
+        return results
+
+    def _raises_run_failure(self):
+        """
+        Returns True if a run that fails for good raises CuspRunFailure
+        (failure_mode 'raise'), False if it stops the calculation ('stop').
+        """
+
+        mode = self.failure_mode
+        assert_msg_critical(mode in ('stop', 'raise'),
+                            f"{type(self).__name__}: failure_mode must be 'stop' or 'raise' (got {mode!r}).")
+        assert_msg_critical(mode == 'stop' or self.nodes == 1,
+                            f"{type(self).__name__}: failure_mode 'raise' needs a single MPI rank (the results of a "
+                            'run are broadcast from the master rank).')
+
+        return mode == 'raise'
 
     def _stability_note(self):
         """
@@ -974,6 +1297,9 @@ class CuspDriver:
             run_lines.append(f'scf_guess_file    {entry["file"]}')
         if self._stability_wanted(derivative, from_orbitals):
             scf_extra['stability'] = self.stability
+        # no line without states settings (states files that an earlier run left in the work directory are
+        # removed, as its output and report above)
+        run_lines.extend(self._states_run_lines(run_dir))
         inp.write_text(self._input_text(molecule, derivative, run_lines, scf_extra))
 
         cmd = [program, inp.name, '-t', str(self._thread_count()), '-o', out.name, f'--json={jsn.name}']
@@ -1068,10 +1394,18 @@ class CuspDriver:
             results['gradient'] = np.array(results['gradient'], dtype=float).reshape(natoms, 3)
         if results.get('hessian') is not None:
             results['hessian'] = np.array(results['hessian'], dtype=float).reshape(3 * natoms, 3 * natoms)
+        # only with CuspMrsfDriver.gradient_states
+        if results.get('state_gradients') is not None:
+            results['state_gradients'] = {
+                label: np.array(gradient, dtype=float).reshape(natoms, 3)
+                for label, gradient in results['state_gradients'].items()
+            }
         self._require(derivative < 1 or results.get('gradient') is not None,
                       f'{type(self).__name__}: no gradient in the cusp report ({jsn}).')
         self._require(derivative < 2 or results.get('hessian') is not None,
                       f'{type(self).__name__}: no Hessian in the cusp report ({jsn}).')
+        # nothing without states settings
+        self._collect_states(report, results, run_dir)
 
         # the run passed every check: its orbitals are stored as the guess of
         # later runs nearby, unless cusp reported the SCF unstable (a saddle
@@ -1119,6 +1453,18 @@ class CuspDriver:
         self.ostream.print_info(f'{self._driver_name}: {self.get_method_label()}; {kinds[results["derivative"]]}; '
                                 f'E = {results["energy"]:.10f} Eh; SCF {results.get("scf_iterations", 0)} it. from '
                                 f'{start}; {results["wall_time"]:.2f} s')
+        # only runs with gradient_states (CuspMrsfDriver)
+        if results.get('state_gradients'):
+            self.ostream.print_info(f'{self._driver_name}: gradients of {", ".join(results["state_gradients"])} in '
+                                    'this run')
+        # only runs with states_reference
+        for entry in results.get('state_overlaps', []):
+            line = f'{self._driver_name}: states of {Path(entry["reference"]).name}: '
+            if entry['used']:
+                line += f'overlap of the reference determinants {entry["orbitals"]["reference_determinant"]:.6f}'
+            else:
+                line += f'not used ({entry["reason"]})'
+            self.ostream.print_info(line)
         self.ostream.flush()
 
     # ------------------------------------------------------------------
@@ -1312,6 +1658,20 @@ class CuspMrsfDriver(CuspDriver):
         - nstates: Roots of the spin solved (S0 counts among the singlets).
           Default 3.
         - state: The state index (see above). Default 0 (S0).
+        - gradient_states: State indices of the driver's spin (numbered as
+          state) whose gradients a gradient run (derivative 1) computes
+          besides that of state, all in one cusp run (needs a cusp with
+          several states in ``tddft_gradient``; see the module
+          documentation). The results then hold 'state_gradients' {label:
+          (natoms, 3) array}; 'energy' and 'gradient' stay those of state.
+          A Hessian run (derivative 2) computes the gradient of state only
+          (cusp's Hessian is of one state): its 'state_gradients' holds that
+          one. Default None: one gradient, no 'state_gradients'.
+        - both_spins: Solve the singlet and the triplet roots in every run
+          (``tddft_spin both``; nstates roots of each): 'state_energies',
+          'state_spin_squares' and the quality record (triplet_gap_12) then
+          hold both spins. The target state stays of spin. Default False:
+          the roots of spin only.
     """
 
     _driver_name = 'CUSP MRSF Driver'
@@ -1328,26 +1688,211 @@ class CuspMrsfDriver(CuspDriver):
         self.dispersion = None
         self.spin = 'singlet'
         self.nstates = 3
+        # several gradients in one run, and both spins' roots (off)
+        self.gradient_states = None
+        self.both_spins = False
 
     def state_label(self):
         """
         Returns cusp's label of the target state ('S0', 'S1', 'T1', ...).
         """
 
-        state = int(self.state)
+        return self._label_of(self.state)
+
+    def _label_of(self, state):
+        """
+        Returns cusp's label of a state of the driver's spin ('S0', 'S1', 'T1',
+        ...; numbered as the attribute state).
+        """
+
+        state = int(state)
         if self.spin == 'singlet':
             return f'S{state}'
         return f'T{state + 1}'
 
+    def _gradient_state_numbers(self):
+        """
+        Returns the states of gradient_states and the target state, each once,
+        in energy order (state indices), or None without gradient_states.
+        """
+
+        if self.gradient_states is None:
+            return None
+        states = self.gradient_states
+        if isinstance(states, (int, np.integer)):
+            states = [states]
+        states = list(states)
+        assert_msg_critical(
+            all(isinstance(k, (int, np.integer)) and int(k) >= 0 for k in states),
+            f'CuspMrsfDriver: gradient_states must be state indices >= 0 of the spin {self.spin} (got '
+            f'{self.gradient_states}).')
+
+        return sorted({int(self.state)} | {int(k) for k in states})
+
+    def _gradient_labels(self, derivative):
+        """
+        Returns the labels of the states whose gradients a run of this
+        derivative order gives under gradient_states: of a gradient run
+        (derivative 1) the target state and those of gradient_states, in
+        energy order; of a Hessian run the target state only (cusp's Hessian
+        is of one state). None without gradient_states or for an energy.
+
+        :param derivative:
+            The derivative order.
+        """
+
+        numbers = self._gradient_state_numbers()
+        if numbers is None or derivative < 1:
+            return None
+        if derivative >= 2:
+            return [self.state_label()]
+
+        return [self._label_of(k) for k in numbers]
+
+    def _stored_results_complete(self, results, derivative):
+
+        # with gradient_states: stored results of the same input serve a request only if they hold every gradient it
+        # asks for (a Hessian run holds that of the target state only)
+        labels = self._gradient_labels(derivative)
+        if labels is None:
+            return True
+        stored = results.get('state_gradients') or {}
+
+        return all(label in stored for label in labels)
+
     def is_ground_state(self):
 
         return self.spin == 'singlet' and int(self.state) == 0
+
+    def _has_states(self):
+
+        return True
+
+    def get_state_overlaps(self, reference=0):
+        """
+        Returns the overlaps of the roots of the last run with the states of
+        one of its reference files, for the spin of the driver, as the
+        StateOverlaps that immanifold.StateTracker assigns: matrix[i, j] =
+        <state i of the file|root j of this run>, signed, with the overlap of
+        the two reference determinants ('open_shell_singular',
+        'doubly_occupied_min_singular', 'reference_determinant').
+
+        Each run fixes the signs of its states for itself: a diagonal element
+        near -1 for the same state is normal. Nothing is reordered or
+        rephased here.
+
+        :param reference:
+            The position of the file in states_reference.
+
+        :return:
+            The StateOverlaps.
+        """
+
+        results = self._results
+        assert_msg_critical(results is not None and 'state_overlaps' in results,
+                            'CuspMrsfDriver.get_state_overlaps: the last run has no state overlaps (set '
+                            'states_reference before compute).')
+        entries = results['state_overlaps']
+        assert_msg_critical(0 <= int(reference) < len(entries),
+                            f'CuspMrsfDriver.get_state_overlaps: the last run has {len(entries)} reference file(s).')
+        entry = entries[int(reference)]
+        assert_msg_critical(entry['used'], f'CuspMrsfDriver.get_state_overlaps: cusp did not use the states of '
+                            f'{entry["reference"]}: {entry["reason"]}.')
+        assert_msg_critical(self.spin in entry['spins'],
+                            f'CuspMrsfDriver.get_state_overlaps: {entry["reference"]} has no {self.spin} states (it '
+                            f'has: {sorted(entry["spins"])}).')
+        block = entry['spins'][self.spin]
+
+        return StateOverlaps(entry['reference'], block['reference_labels'], block['labels'], block['overlap'],
+                             reference_identity=entry['orbitals'])
+
+    def get_quality_record(self, tracking=None, reference=0):
+        """
+        Returns the quality record of the last run (immanifold.QualityRecord)
+        with what the run reports: the energies of all roots and their gaps,
+        <S^2> of the states, the start of the SCF, the lowest eigenvalue of
+        the stability analysis if it ran, the convergence flags, and with a
+        reference file the overlap of the two reference determinants.
+
+        <S^2> (s_squared): with a tracking, of the root assigned to each
+        state; without one, of every root under its own label (no assignment:
+        each root is the state of its label).
+
+        The convergence flags are True because the driver requires them of
+        the report: a run whose SCF, states or Z-vector did not converge
+        raises and gives no results.
+
+        :param tracking:
+            The TrackingResult of immanifold.StateTracker.assign for the
+            overlaps of the run, or None. With it the record gets the
+            assigned roots, their overlaps, the captured norms and the flags.
+        :param reference:
+            The position in states_reference of the file the tracking
+            belongs to.
+
+        :return:
+            The QualityRecord.
+        """
+
+        results = self._results
+        assert_msg_critical(results is not None, 'CuspMrsfDriver.get_quality_record: no run yet.')
+
+        record = QualityRecord()
+        root_energies = {}
+        root_labels = {}
+        for spin, letter in (('singlet', 'S'), ('triplet', 'T')):
+            numbered = sorted((int(label[1:]), label, energy) for label, energy in results['state_energies'].items()
+                              if label.startswith(letter))
+            if numbered:
+                root_energies[spin] = [energy for _, _, energy in numbered]
+                root_labels[spin] = [label for _, label, _ in numbered]
+        record.set_root_energies(root_energies)
+
+        record.guess_source = results.get('scf_start')
+        record.orbital_displacement = results.get('orbital_displacement')
+        record.retries = int(results.get('retries', 0))
+        eigenvalues = (results.get('scf_stability') or {}).get('eigenvalues')
+        if eigenvalues:
+            record.stability_eigenvalue = float(min(eigenvalues))
+        # required of the report: a run whose SCF, states or Z-vector did not converge gives no results
+        # (_run_once, _extract)
+        record.converged = {'scf': True, 'response': True,
+                            'z_vector': True if results.get('gradient') is not None else None}
+
+        if 'state_overlaps' in results:
+            entry = results['state_overlaps'][int(reference)]
+            record.reference_identity = dict(entry['orbitals'] or {})
+            record.reference_point = entry['reference']
+        spin_squares = results.get('state_spin_squares') or {}
+        if tracking is not None:
+            tracking.fill(record, record.reference_point)
+            # the tracking is of the overlaps of the driver's spin: its root k is the k-th label of that spin
+            labels = root_labels.get(self.spin, [])
+            record.s_squared = {
+                state: spin_squares[labels[root]]
+                for state, root in record.roots.items()
+                if root is not None and root < len(labels) and labels[root] in spin_squares
+            }
+        else:
+            record.s_squared = dict(spin_squares)
+
+        return record
 
     def _is_kohn_sham(self):
 
         return str(self.method).lower() == 'roks'
 
     def get_method_label(self):
+
+        return self.get_level_label() + f', {self.state_label()}'
+
+    def get_level_label(self):
+        """
+        Returns the label of the electronic-structure level without the target
+        state ('cusp mrsf roks/bhhlyp/def2-svp grid 4'): the method label of
+        the manifold of a database (immanifold.ElectronicManifold), whose
+        states are named separately.
+        """
 
         label = f'cusp mrsf {str(self.method).lower()}'
         if self._is_kohn_sham():
@@ -1358,7 +1903,7 @@ class CuspMrsfDriver(CuspDriver):
         if self._is_kohn_sham():
             label += f' grid {self.grid}'
 
-        return label + f', {self.state_label()}'
+        return label
 
     def _z_vector_finds_saddle(self, derivative):
 
@@ -1393,10 +1938,18 @@ class CuspMrsfDriver(CuspDriver):
         if self.dispersion:
             lines.append(f'dispersion    {self.dispersion}')
 
+        numbers = self._gradient_state_numbers()
+        highest = max(numbers) if numbers else state
+        labels = self._gradient_labels(derivative)
+
         lines.append('tddft         mrsf')
-        lines.append(f'tddft_spin    {self.spin}')
-        lines.append(f'tddft_states  {max(int(self.nstates), state + 1)}')
-        if derivative >= 1:
+        # both_spins: the singlets and the triplets (each nstates roots); the target state stays of spin
+        lines.append(f'tddft_spin    {"both" if self.both_spins else self.spin}')
+        lines.append(f'tddft_states  {max(int(self.nstates), state + 1, highest + 1)}')
+        if labels is not None and len(labels) > 1:
+            # gradient_states: several states of the spin in one run (cusp C2: one Z-vector of all)
+            lines.append(f'tddft_gradient  {" ".join(labels)}')
+        elif derivative >= 1:
             lines.append(f'tddft_gradient  {self.state_label()}')
         if derivative >= 2:
             lines.append('tddft_hessian   analytic')
@@ -1409,13 +1962,17 @@ class CuspMrsfDriver(CuspDriver):
         mrsf = self._section(report, 'mrsf', 'mrsf')
 
         results = {'energy': None, 'gradient': None, 'hessian': None, 'dipole_gradient': None,
-                   'reference_energy': float(mrsf['reference_energy']), 'state_energies': {}}
+                   'reference_energy': float(mrsf['reference_energy']), 'state_energies': {},
+                   'state_spin_squares': {}}
 
         for spin in mrsf.get('spins', []):
             self._require(spin.get('converged', True),
                           f'CuspMrsfDriver: the MRSF {spin.get("spin")} states did not converge.')
             for st in spin.get('states', []):
                 results['state_energies'][st['label']] = float(st['total_energy'])
+                # <S^2> of the state (the MRSF singlets are not exact spin eigenfunctions), for the quality record
+                if st.get('spin_square') is not None:
+                    results['state_spin_squares'][st['label']] = float(st['spin_square'])
 
         if derivative == 0:
             self._require(label in results['state_energies'],
@@ -1423,10 +1980,24 @@ class CuspMrsfDriver(CuspDriver):
             results['energy'] = results['state_energies'][label]
             return results
 
-        grad = self._section(report, 'tddft_gradient', 'tddft_gradient')
-        self._require(grad.get('label') == label,
-                      f'CuspMrsfDriver: the cusp gradient is of {grad.get("label")}, not of {label}.')
-        self._require(grad.get('z_vector_converged', True), 'CuspMrsfDriver: the Z-vector did not converge.')
+        labels = self._gradient_labels(derivative)
+        if labels is not None and len(labels) > 1:
+            # gradient_states: cusp's list 'tddft_gradients', one entry per state ('tddft_gradient' is then null)
+            entries = self._section(report, 'tddft_gradients', 'tddft_gradients')
+            by_label = {entry.get('label'): entry for entry in entries}
+            for name in labels:
+                self._require(name in by_label, f'CuspMrsfDriver: no gradient of {name} in the cusp report.')
+                self._require(by_label[name].get('z_vector_converged', True),
+                              f'CuspMrsfDriver: the Z-vector of {name} did not converge.')
+            grad = by_label[label]
+            results['state_gradients'] = {name: by_label[name]['total'] for name in labels}
+        else:
+            grad = self._section(report, 'tddft_gradient', 'tddft_gradient')
+            self._require(grad.get('label') == label,
+                          f'CuspMrsfDriver: the cusp gradient is of {grad.get("label")}, not of {label}.')
+            self._require(grad.get('z_vector_converged', True), 'CuspMrsfDriver: the Z-vector did not converge.')
+            if labels is not None:
+                results['state_gradients'] = {label: grad['total']}
         results['energy'] = float(grad['total_energy'])
         results['gradient'] = grad['total']
         if derivative >= 2:

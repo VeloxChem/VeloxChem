@@ -879,6 +879,19 @@ class InterpolationDatapoint:
             f'InterpolationDatapoint.{caller}: invalid file name {fname!r}.')
         return fname
 
+    @staticmethod
+    def _checked_group_name(group, caller):
+        """
+        Returns the HDF5 group of a datapoint: None (the root of the file)
+        or a non-empty str; raises for anything else.
+        """
+
+        assert_msg_critical(
+            group is None or (isinstance(group, str) and group.strip('/') != ''),
+            f'InterpolationDatapoint.{caller}: group must be None or the name '
+            f'of an HDF5 group (got {group!r}).')
+        return group
+
     def _missing_point_message(self, h5f, fname, full_label):
         """
         Builds the error message for a datapoint that is not in the file,
@@ -904,7 +917,7 @@ class InterpolationDatapoint:
         msg += f'suffix(es): {found_txt}.'
         return msg
 
-    def write_hdf5(self, fname, label):
+    def write_hdf5(self, fname, label, group=None):
         """
         Writes the datapoint to an HDF5 database.
 
@@ -926,10 +939,17 @@ class InterpolationDatapoint:
             The HDF5 file name (str or os.PathLike).
         :param label:
             The datapoint label without suffix, e.g. 'point_12'.
+        :param group:
+            None (default): the datasets are written to the root of the file,
+            the layout of a single-state database. A group name: the same
+            datasets are written into that group (created if needed), e.g.
+            the state of a point of a manifold database
+            (immanifolddatabase.py).
         """
 
         fname = self._checked_file_name(fname, 'write_hdf5')
         label = self._full_point_label(label)
+        group = self._checked_group_name(group, 'write_hdf5')
 
         # Validate every input before the file is opened, so that a failed
         # write can not leave a partial datapoint behind.
@@ -1024,7 +1044,13 @@ class InterpolationDatapoint:
             # fallback to mode 'w': that would truncate an existing database
             # that is locked, corrupted or not writable.
 
-            existing = [name for name in names if name in h5f]
+            # where the datasets go: the root of the file, or the given
+            # group (a group that this call creates is removed again if the
+            # write fails)
+            group_is_new = group is not None and group not in h5f
+            target = h5f if group is None else h5f.require_group(group)
+
+            existing = [name for name in names if name in target]
             assert_msg_critical(
                 not existing,
                 f'InterpolationDatapoint.write_hdf5: datapoint {label} '
@@ -1035,13 +1061,13 @@ class InterpolationDatapoint:
             try:
                 if self.atom_labels is not None:
                     string_type = h5py.string_dtype(encoding='utf-8')
-                    h5f.create_dataset(label + '_atom_labels',
-                                       data=self.atom_labels,
-                                       dtype=string_type)
+                    target.create_dataset(label + '_atom_labels',
+                                          data=self.atom_labels,
+                                          dtype=string_type)
                     written.append(label + '_atom_labels')
 
                 for name, value, attrs in datasets:
-                    dataset = self._write_optional_array(h5f, name, value)
+                    dataset = self._write_optional_array(target, name, value)
                     if dataset is None:
                         continue
                     written.append(name)
@@ -1053,11 +1079,13 @@ class InterpolationDatapoint:
                 # remove what was written of this datapoint, so that the
                 # database stays readable, then re-raise
                 for name in written:
-                    if name in h5f:
-                        del h5f[name]
+                    if name in target:
+                        del target[name]
+                if group_is_new:
+                    del h5f[group]
                 raise
 
-    def read_hdf5(self, fname, label):
+    def read_hdf5(self, fname, label, group=None):
         """
         Reads a datapoint written by write_hdf5.
 
@@ -1072,12 +1100,25 @@ class InterpolationDatapoint:
             The HDF5 file name (str or os.PathLike).
         :param label:
             The datapoint label without suffix, e.g. 'point_12'.
+        :param group:
+            None (default): the datasets are read from the root of the file.
+            A group name: from that group (see write_hdf5).
         """
 
         fname = self._checked_file_name(fname, 'read_hdf5')
         label = self._full_point_label(label)
+        group = self._checked_group_name(group, 'read_hdf5')
 
-        with h5py.File(fname, 'r') as h5f:
+        with h5py.File(fname, 'r') as h5file:
+
+            if group is None:
+                h5f = h5file
+            else:
+                assert_msg_critical(
+                    group in h5file and isinstance(h5file[group], h5py.Group),
+                    f'InterpolationDatapoint.read_hdf5: {fname} has no group '
+                    f'{group}.')
+                h5f = h5file[group]
 
             energy_label = label + "_energy"
             if energy_label not in h5f:

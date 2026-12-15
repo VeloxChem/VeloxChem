@@ -45,6 +45,7 @@ from .imrowdescription import RowDescription, ROTOR_FORMS
 from .impermutations import (PERMUTATION_KINDS, feasible_operations, permutation_of,
                              relabelled, unrelabelled)
 from .imbaseline import NO_BASELINE
+from .immanifolddatabase import refuse_manifold_file
 from .outputstream import OutputStream
 from .veloxchemlib import mpi_master, bohr_in_angstrom
 from .errorhandler import assert_msg_critical
@@ -53,6 +54,89 @@ from .inputparser import parse_input
 
 with redirect_stderr(StringIO()) as fg_err:
     import geometric
+
+
+class ShepardTerms:
+    """
+    The terms of the Shepard sum at one geometry, as
+    InterpolationDriver.compute_terms returns them.
+
+    A term is a datapoint under one operation of the permutation and mirror
+    symmetry (one term per datapoint without them). All per-term entries are
+    in the same order; datapoint_indices and permutations say which datapoint
+    and which operation a term is. The gradients are Cartesian, (natoms, 3),
+    in Hartree/bohr, for the atoms of the evaluated geometry.
+
+    Instance variables
+        - datapoint_indices: the index in qm_data_points of every term.
+        - permutations: the operation of every term (None for the identity,
+          an index array for a permutation, a PermutationInversion for a
+          mirror image).
+        - raw_weights, raw_weight_gradients: the raw weights w_i and their
+          gradients.
+        - fallback_metrics: the distance of every term (inf if not finite),
+          used if no raw weight is finite and positive.
+        - potentials, gradients: per payload k, the Taylor models T_i^k
+          (Hartree) and their gradients of every term (lists of lists,
+          [payload][term]).
+        - weights, weight_gradients: the normalised weights W_i, (n_terms,),
+          and their gradients, (n_terms, natoms, 3); shared by the payloads.
+        - used_weight_fallback, used_weight_rescale: the special branches of
+          the normalisation (see InterpolationDriver).
+        - energies, energy_gradients: per payload, sum_i W_i T_i^k and its
+          gradient sum_i (W_i grad T_i^k + T_i^k grad W_i).
+    """
+
+    def __init__(self):
+
+        self.datapoint_indices = []
+        self.permutations = []
+        self.raw_weights = []
+        self.raw_weight_gradients = []
+        self.fallback_metrics = []
+        self.potentials = []
+        self.gradients = []
+        self.weights = None
+        self.weight_gradients = None
+        self.used_weight_fallback = False
+        self.used_weight_rescale = False
+        self.energies = None
+        self.energy_gradients = None
+
+
+class ShepardWeights:
+    """
+    The normalised weights of the terms of a Shepard sum, as
+    InterpolationDriver._normalised_weights returns them.
+
+    Instance variables
+        - raw_weights: the raw weights w_i as an array.
+        - weights, weight_gradients: W_i = w_i / sum_j w_j, (n_terms,), and
+          grad W_i, (n_terms, natoms, 3).
+        - raw_sum, raw_sum_gradient: sum_i w_i and its gradient.
+        - effective_sum, effective_sum_gradient: the sum actually divided by
+          and its gradient (after the rescale by the largest weight, if it
+          was used; 1 and 0 in the fallback).
+        - rescale_factor: the largest weight if the rescale was used, else 1.
+        - used_weight_rescale: the raw sum was not finite or not above eps.
+        - used_weight_fallback: no finite positive raw weight; the nearest
+          term has W = 1.
+        - eps: the threshold of the raw sum (weight_eps).
+    """
+
+    def __init__(self):
+
+        self.raw_weights = None
+        self.weights = None
+        self.weight_gradients = None
+        self.raw_sum = None
+        self.raw_sum_gradient = None
+        self.effective_sum = None
+        self.effective_sum_gradient = None
+        self.rescale_factor = 1.0
+        self.used_weight_rescale = False
+        self.used_weight_fallback = False
+        self.eps = None
 
 
 class InterpolationDriver:
@@ -190,6 +274,20 @@ class InterpolationDriver:
           dihedral bookkeeping, [-1] (dihedral_start, dihedral_end) of the
           proper dihedrals in the flat z-matrix. The driver reads [3] and
           [4]; IMTrustRadiusOptimizer reads [3], the collector reads [5].
+
+    Several payloads (compute_terms)
+        compute interpolates one surface: the E, g and H of qm_data_points.
+        compute_terms(molecule, payloads) returns the terms of the Shepard
+        sum (ShepardTerms) for one or several payloads: lists of datapoints
+        parallel to qm_data_points, at the same geometries, with the E, g
+        and H of, for example, several electronic states. The weights are
+        computed once, from qm_data_points, and shared; payload k gives
+        its Taylor models T_i^k and its sums E^k = sum_i W_i T_i^k. With the
+        one payload [qm_data_points] the sums are those of compute, bit for
+        bit: both call _shepard_terms, _normalised_weights and _blend. It is
+        the interface of the electronic-manifold code (adiabatic sums, and
+        per-term matrices for a diabatic interpolation); the ground-state
+        MSI does not call it. The baseline must be NoBaseline.
 
     Outputs after compute (read by the radius optimiser, the collector and
     analysis scripts)
@@ -612,6 +710,11 @@ class InterpolationDriver:
 
         with h5py.File(os.fspath(self.imforcefield_file), 'r') as h5f:
 
+            # a database of several electronic states has no datapoints at
+            # the root of the file; it is refused instead of being read as
+            # an empty database
+            refuse_manifold_file(h5f, self.imforcefield_file, 'InterpolationDriver.read_labels')
+
             keys = h5f.keys()
 
             remove_from_label = ""
@@ -735,12 +838,188 @@ class InterpolationDriver:
         finite or not above weight_eps, the weights are first divided by
         their maximum (mathematically identical). If no finite positive
         weight exists, the nearest datapoint gets W = 1 and grad W = 0.
+
+        The work is done in three steps, which compute_terms shares:
+        _shepard_terms (raw weights and Taylor models of every term),
+        _normalised_weights (W_i and grad W_i) and _blend (the sums).
         """
+
+        terms = self._shepard_terms([self.qm_data_points])
 
         natms = self.impes_coordinate.cartesian_coordinates.shape[0]
 
-        potentials = []
-        gradients = []
+        # --- initialise accumulators -------------------------------------------------
+        self.impes_coordinate.energy = 0.0
+        self.impes_coordinate.gradient = np.zeros((natms, 3))
+        self.impes_coordinate.NAC = np.zeros((natms, 3))       # if you need it
+
+        # --- 1. and 2.  raw weights, their gradients and their normalisation ----------
+        normalised = self._normalised_weights(terms.raw_weights, terms.raw_weight_gradients,
+                                              terms.fallback_metrics)
+        self._store_normalised_weights(normalised)
+
+        # --- 3.  accumulate energy and gradient --------------------------------------
+        self.impes_coordinate.energy, self.impes_coordinate.gradient = self._blend(
+            normalised.weights, normalised.weight_gradients, terms.potentials[0], terms.gradients[0])
+
+        # --- 4.  book-keeping (optional) ---------------------------------------------
+        self._store_datapoint_weights(terms.datapoint_indices, normalised.weights)
+
+    def compute_terms(self, molecule, payloads=None):
+        """
+        Computes the terms of the Shepard sum at the geometry of molecule
+        and returns them before and after blending, for one or several
+        payloads.
+
+        A payload is a list of InterpolationDatapoint objects parallel to
+        qm_data_points: entry i has the geometry (and z-matrix) of
+        qm_data_points[i] and its own energy, gradient and Hessian, for
+        example those of another electronic state at the same geometry. The
+        raw weights w_i are computed once, from qm_data_points (geometry,
+        confidence radius, important coordinates), and are shared by all
+        payloads; every payload k contributes its Taylor models T_i^k.
+
+        This is the entry point of interpolations that need the terms
+        themselves: the adiabatic interpolation of several states with one
+        set of weights (energies[k] = sum_i W_i T_i^k) and, later, the
+        diabatic interpolation, which rotates the matrix of every term
+        before the sum. compute is unchanged and is the method of the
+        ground-state MSI.
+
+        The per-term attributes of compute (weights, potentials, gradients,
+        term_datapoint_indices, term_permutations, raw_weights_array,
+        normalized_weights_array, the sums of weights, bond_rmsd, angle_rmsd,
+        dihedral_rmsd) are set as by compute, with potentials and gradients
+        those of the first payload. impes_coordinate.energy and
+        impes_coordinate.gradient are set to None: there is no single
+        energy of several payloads (use the returned energies).
+
+        A baseline other than NoBaseline is refused: the terms would be those
+        of QM - baseline, and a baseline of several states is not defined yet.
+
+        :param molecule:
+            The molecule; its coordinates in bohr are used.
+        :param payloads:
+            The list of payloads (None: [qm_data_points], the one payload of
+            compute).
+
+        :return:
+            The ShepardTerms of the geometry.
+        """
+
+        assert_msg_critical(
+            self.exponent_p is not None and self.exponent_q is not None,
+            'InterpolationDriver: exponent_p is not set; pass it to '
+            'update_settings before compute_terms.')
+        assert_msg_critical(
+            self.baseline is NO_BASELINE,
+            'InterpolationDriver.compute_terms: a baseline other than NoBaseline is not '
+            'supported; the terms of several payloads have no common baseline.')
+        assert_msg_critical(
+            self.interpolation_type == 'shepard',
+            'InterpolationDriver.compute_terms: unrecognized interpolation type ' +
+            str(self.interpolation_type))
+
+        self.bond_rmsd = []
+        self.angle_rmsd = []
+        self.dihedral_rmsd = []
+
+        self.molecule = molecule
+
+        self.define_impes_coordinate(molecule.get_coordinates_in_bohr())
+
+        if self.qm_data_points is None:
+            self.qm_data_points = self.read_qm_data_points()
+
+        if payloads is None:
+            payloads = [self.qm_data_points]
+        payloads = [list(payload) for payload in payloads]
+        self._check_payloads(payloads)
+
+        terms = self._shepard_terms(payloads)
+
+        # no single energy of several payloads: do not leave those of an earlier compute
+        self.impes_coordinate.energy = None
+        self.impes_coordinate.gradient = None
+
+        normalised = self._normalised_weights(terms.raw_weights, terms.raw_weight_gradients,
+                                              terms.fallback_metrics)
+        self._store_normalised_weights(normalised)
+        self._store_datapoint_weights(terms.datapoint_indices, normalised.weights)
+
+        terms.weights = normalised.weights
+        terms.weight_gradients = normalised.weight_gradients
+        terms.used_weight_fallback = bool(normalised.used_weight_fallback)
+        terms.used_weight_rescale = bool(normalised.used_weight_rescale)
+
+        terms.energies = []
+        terms.energy_gradients = []
+        for potentials, gradients in zip(terms.potentials, terms.gradients):
+            energy, gradient = self._blend(normalised.weights, normalised.weight_gradients, potentials, gradients)
+            terms.energies.append(energy)
+            terms.energy_gradients.append(gradient)
+
+        return terms
+
+    def _check_payloads(self, payloads):
+        """
+        Raises unless every payload is a list of datapoints parallel to
+        qm_data_points with the same geometries (bitwise) and z-matrices:
+        the weights, the internal-coordinate displacements and the
+        permutations of a term are those of qm_data_points, so a payload
+        datapoint at another geometry would be evaluated silently at the
+        wrong place.
+
+        :param payloads:
+            The list of payloads (lists of InterpolationDatapoint).
+        """
+
+        assert_msg_critical(len(payloads) > 0, 'InterpolationDriver.compute_terms: no payload given.')
+
+        for k, payload in enumerate(payloads):
+            assert_msg_critical(
+                len(payload) == len(self.qm_data_points),
+                f'InterpolationDriver.compute_terms: payload {k} has {len(payload)} datapoints, '
+                f'qm_data_points has {len(self.qm_data_points)}.')
+            for i, (data_point, carrier) in enumerate(zip(payload, self.qm_data_points)):
+                if data_point is carrier:
+                    continue
+                self._check_datapoint_z_matrix(data_point)
+                same = (np.shape(data_point.cartesian_coordinates) == np.shape(carrier.cartesian_coordinates) and
+                        np.array_equal(data_point.cartesian_coordinates, carrier.cartesian_coordinates))
+                assert_msg_critical(
+                    same,
+                    f'InterpolationDriver.compute_terms: datapoint {i} of payload {k} is not at the '
+                    f'geometry of qm_data_points[{i}].')
+
+    def _shepard_terms(self, payloads):
+        """
+        The terms of the Shepard sum at the current impes_coordinate: for
+        every operation of _get_permutations and every datapoint, the raw
+        weight w_i with its gradient and, for every payload, the Taylor
+        model T_i with its Cartesian gradient (back in plain Cartesian
+        coordinates and in the atom order of the current geometry).
+
+        The raw weights are those of qm_data_points; payloads[k][i] replaces
+        qm_data_points[i] only in the Taylor model (see compute_terms). With
+        payloads = [qm_data_points] this is the loop of the ground-state MSI,
+        operation by operation.
+
+        Sets weights (emptied), potentials and gradients (first payload),
+        dw_dalpha_list, dw_dX_dalpha_list, term_datapoint_indices and
+        term_permutations. bond_rmsd, angle_rmsd and dihedral_rmsd get the
+        diagnostics of the identity pass, once per datapoint.
+
+        :param payloads:
+            The list of payloads (lists of InterpolationDatapoint parallel
+            to qm_data_points).
+
+        :return:
+            The ShepardTerms without the normalised weights and the sums.
+        """
+
+        potentials = [[] for _ in payloads]
+        gradients = [[] for _ in payloads]
         self.weights = {}
         weights_cart = []
         weight_gradients_cart = []
@@ -833,29 +1112,45 @@ class InterpolationDriver:
 
                 weight_cart = 1.0 / (denominator_cart)
 
-                potential, gradient_mw, _ = self.compute_potential(
-                    qm_data_point,
-                    self.impes_coordinate.internal_coordinates_values,
-                )
+                for payload_index, payload in enumerate(payloads):
 
-                gradient = gradient_mw
-                if mass_weighted_b_matrix:
-                    gradient = sqrt_masses * gradient_mw.reshape(-1)
-                    gradient = gradient.reshape(gradient_mw.shape)
+                    if payload_index == 1:
+                        # the diagnostics of a term are those of its geometry: the first
+                        # payload appended them, the further payloads would repeat them
+                        n_term_diagnostics = len(self.bond_rmsd)
+
+                    potential, gradient_mw, _ = self.compute_potential(
+                        payload[label_idx],
+                        self.impes_coordinate.internal_coordinates_values,
+                    )
+
+                    gradient = gradient_mw
+                    if mass_weighted_b_matrix:
+                        gradient = sqrt_masses * gradient_mw.reshape(-1)
+                        gradient = gradient.reshape(gradient_mw.shape)
+                    if perm is not None:
+                        # gradients at O x belong to the relabelled atoms; map them
+                        # back: d/dx f(x[perm]) has the entries of (grad f)(x[perm])
+                        # at the rows perm (negated for -x[perm])
+                        gradient = self._unpermuted(gradient, perm)
+                    gradients[payload_index].append(gradient)
+                    potentials[payload_index].append(potential)
+
+                    if payload_index == 0:
+                        self.potentials.append(potential)
+                        self.gradients.append(gradient)
+
+                if len(payloads) > 1:
+                    del self.bond_rmsd[n_term_diagnostics:]
+                    del self.angle_rmsd[n_term_diagnostics:]
+                    del self.dihedral_rmsd[n_term_diagnostics:]
+
                 if perm is not None:
-                    # gradients at O x belong to the relabelled atoms; map them
-                    # back: d/dx f(x[perm]) has the entries of (grad f)(x[perm])
-                    # at the rows perm (negated for -x[perm])
-                    gradient = self._unpermuted(gradient, perm)
                     weight_grad_cart = self._unpermuted(weight_grad_cart, perm)
-                gradients.append(gradient)
 
-                potentials.append(potential)
                 used_labels.append(label_idx)
                 used_permutations.append(perm)
                 weights_cart.append(weight_cart)
-                self.potentials.append(potential)
-                self.gradients.append(gradient)
                 weight_gradients_cart.append(weight_grad_cart)
                 weight_fallback_metrics.append(float(abs(distance)) if np.isfinite(distance) else np.inf)
 
@@ -874,14 +1169,66 @@ class InterpolationDriver:
         self.term_datapoint_indices = list(used_labels)
         self.term_permutations = used_permutations
 
-        # --- initialise accumulators -------------------------------------------------
-        self.impes_coordinate.energy = 0.0
-        self.impes_coordinate.gradient = np.zeros((natms, 3))
-        self.impes_coordinate.NAC = np.zeros((natms, 3))       # if you need it
+        terms = ShepardTerms()
+        terms.datapoint_indices = used_labels
+        terms.permutations = used_permutations
+        terms.raw_weights = weights_cart
+        terms.raw_weight_gradients = weight_gradients_cart
+        terms.fallback_metrics = weight_fallback_metrics
+        terms.potentials = potentials
+        terms.gradients = gradients
+        return terms
+
+    def _normalised_weights(self, raw_weights, raw_weight_gradients, fallback_metrics, mask=None):
+        """
+        The normalised Shepard weights W_i = w_i / sum_j w_j of the terms and
+        their gradients.
+
+        If the sum of the raw weights is not finite or not above weight_eps,
+        the weights are first divided by their maximum (mathematically
+        identical). If no finite positive weight exists, the term with the
+        smallest fallback metric (the nearest datapoint) gets W = 1 and
+        grad W = 0.
+
+        :param raw_weights:
+            The raw weights w_i of the terms.
+        :param raw_weight_gradients:
+            Their Cartesian gradients, (natoms, 3) each.
+        :param fallback_metrics:
+            The distance of every term (inf if not finite), for the fallback.
+        :param mask:
+            None (all terms, the ground-state MSI), or one boolean per term:
+            the sum then runs over the terms with True only (the datapoints
+            that carry the wanted quantity), and the other terms get W = 0
+            and grad W = 0. The sums of the returned object are those of the
+            selected terms.
+
+        :return:
+            The ShepardWeights.
+        """
 
         # --- 1.  raw (unnormalised) weights and their gradients ----------------------
-        w_i = np.array(weights_cart, dtype=np.float64)
-        grad_w_i = np.array(weight_gradients_cart, dtype=np.float64)   # shape (n_pts, natms, 3)
+        w_i = np.array(raw_weights, dtype=np.float64)
+        grad_w_i = np.array(raw_weight_gradients, dtype=np.float64)   # shape (n_pts, natms, 3)
+
+        if mask is not None:
+            mask = np.asarray(mask, dtype=bool).reshape(-1)
+            assert_msg_critical(
+                mask.shape[0] == w_i.shape[0],
+                'InterpolationDriver._normalised_weights: the mask needs one entry per term.')
+            assert_msg_critical(
+                bool(np.any(mask)),
+                'InterpolationDriver._normalised_weights: the mask selects no term.')
+            selected = self._normalised_weights(
+                w_i[mask], grad_w_i[mask], np.asarray(fallback_metrics, dtype=np.float64)[mask])
+            full_weights = np.zeros_like(w_i)
+            full_weights[mask] = selected.weights
+            full_weight_gradients = np.zeros_like(grad_w_i)
+            full_weight_gradients[mask] = selected.weight_gradients
+            selected.weights = full_weights
+            selected.weight_gradients = full_weight_gradients
+            selected.raw_weights = w_i
+            return selected
 
         # --- 2. Normalize raw weights -----------------------------------------------
         S_raw = float(np.sum(w_i))
@@ -931,7 +1278,7 @@ class InterpolationDriver:
             # database.
             used_weight_fallback = True
 
-            metric = np.asarray(weight_fallback_metrics, dtype=np.float64)
+            metric = np.asarray(fallback_metrics, dtype=np.float64)
             finite_metric = np.isfinite(metric)
 
             if not np.any(finite_metric):
@@ -950,30 +1297,76 @@ class InterpolationDriver:
             S_norm = 1.0
             sum_grad_w_norm = np.zeros_like(sum_grad_w_raw)
 
-        self.raw_sum_of_weights = S_raw
-        self.sum_of_weights = S_raw
-        self.sum_of_weights_grad = sum_grad_w_raw
-        self.effective_sum_of_weights = S_norm
-        self.effective_sum_of_weights_grad = sum_grad_w_norm
-        self.weight_rescale_factor = weight_rescale_factor
-        self.used_weight_rescale = bool(used_weight_rescale)
-        self.raw_weights_array = w_i.copy()
-        self.normalized_weights_array = W_i.copy()
-        self.used_weight_fallback = bool(used_weight_fallback)
-        self.weight_eps = eps
+        normalised = ShepardWeights()
+        normalised.raw_weights = w_i
+        normalised.weights = W_i
+        normalised.weight_gradients = grad_W_i
+        normalised.raw_sum = S_raw
+        normalised.raw_sum_gradient = sum_grad_w_raw
+        normalised.effective_sum = S_norm
+        normalised.effective_sum_gradient = sum_grad_w_norm
+        normalised.rescale_factor = weight_rescale_factor
+        normalised.used_weight_rescale = used_weight_rescale
+        normalised.used_weight_fallback = used_weight_fallback
+        normalised.eps = eps
+        return normalised
 
-        # --- 3.  accumulate energy and gradient --------------------------------------
+    def _store_normalised_weights(self, normalised):
+        """
+        Sets the weight outputs of the class docstring (the sums of weights,
+        raw_weights_array, normalized_weights_array, the rescale and
+        fallback flags) from the ShepardWeights of _normalised_weights.
+        """
+
+        self.raw_sum_of_weights = normalised.raw_sum
+        self.sum_of_weights = normalised.raw_sum
+        self.sum_of_weights_grad = normalised.raw_sum_gradient
+        self.effective_sum_of_weights = normalised.effective_sum
+        self.effective_sum_of_weights_grad = normalised.effective_sum_gradient
+        self.weight_rescale_factor = normalised.rescale_factor
+        self.used_weight_rescale = bool(normalised.used_weight_rescale)
+        self.raw_weights_array = normalised.raw_weights.copy()
+        self.normalized_weights_array = normalised.weights.copy()
+        self.used_weight_fallback = bool(normalised.used_weight_fallback)
+        self.weight_eps = normalised.eps
+
+    def _store_datapoint_weights(self, datapoint_indices, weights):
+        """
+        Adds the normalised weight of every term to weights[datapoint index]
+        (summed over the permutations of a datapoint).
+        """
+
+        for lbl, Wi in zip(datapoint_indices, weights):
+            # summed over the permutations of a datapoint
+            self.weights[lbl] = self.weights.get(lbl, 0.0) + Wi
+
+    @staticmethod
+    def _blend(weights, weight_gradients, potentials, gradients):
+        """
+        The Shepard sums E = sum_i W_i T_i and
+        grad E = sum_i (W_i grad T_i + T_i grad W_i) of one payload.
+
+        :param weights:
+            The normalised weights W_i, (n_terms,).
+        :param weight_gradients:
+            Their gradients, (n_terms, natoms, 3).
+        :param potentials:
+            The Taylor models T_i of the terms.
+        :param gradients:
+            Their Cartesian gradients, (natoms, 3) each.
+
+        :return:
+            E and grad E, (natoms, 3).
+        """
+
         potentials = np.array(potentials, dtype=np.float64)        # Uᵢ
         gradients = np.array(gradients, dtype=np.float64)        # ∇Uᵢ  shape (n_pts, natms, 3)
 
-        self.impes_coordinate.energy = np.dot(W_i, potentials)     # Σ Wᵢ Uᵢ
+        energy = np.dot(weights, potentials)     # Σ Wᵢ Uᵢ
 
-        self.impes_coordinate.gradient = (np.tensordot(W_i, gradients, axes=1) + np.tensordot(potentials, grad_W_i, axes=1))
+        gradient = (np.tensordot(weights, gradients, axes=1) + np.tensordot(potentials, weight_gradients, axes=1))
 
-        # --- 4.  book-keeping (optional) ---------------------------------------------
-        for lbl, Wi in zip(used_labels, W_i):
-            # summed over the permutations of a datapoint
-            self.weights[lbl] = self.weights.get(lbl, 0.0) + Wi
+        return energy, gradient
 
     @staticmethod
     def _unpermuted(array, perm):

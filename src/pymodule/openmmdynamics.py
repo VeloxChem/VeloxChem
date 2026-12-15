@@ -53,6 +53,7 @@ from .scfrestopendriver import ScfRestrictedOpenDriver
 from .scfunrestdriver import ScfUnrestrictedDriver
 from .optimizationdriver import OptimizationDriver
 from .interpolationdriver import InterpolationDriver
+from .cuspdriver import CuspDriver
 from .errorhandler import assert_msg_critical
 from .superimpose import svd_superimpose
 
@@ -99,9 +100,10 @@ class OpenMMDynamics:
         - molecule: The VeloxChem molecule object.
         - unique_residues: The list of unique residues in the system.
         - unique_molecules: The list of unique molecules in the system.
-        - qm_driver: The VeloxChem driver object. Options are XtbDriver or an ScfDriver.
+        - qm_driver: The VeloxChem driver object. Options are XtbDriver, an ScfDriver, an
+          InterpolationDriver or a CUSP driver (CuspTddftDriver, CuspMrsfDriver, CuspCasscfDriver).
         - basis: The basis set for the QM region if an SCF driver is used.
-        - grad_driver: The VeloxChem gradient driver object.
+        - grad_driver: The VeloxChem gradient driver object (not used with a CUSP driver).
         - qm_atoms: The list of atom indices for the QM region.
         - mm_subregion: The list of atom indices for the MM subregion (part of a molecule).
         - linking_atoms: The list of atom indices for the linking atoms.
@@ -109,6 +111,10 @@ class OpenMMDynamics:
         - driver_flag: The flag to determine the driver to be used.
         - scaling_factor: The scaling factor for the QM stabilizer.
         - linking_atom_distance: The distance between the QM and MM regions in angstroms.
+        - snapshot_steps, snapshot_qm_coordinates, snapshot_qm_energies,
+          snapshot_qm_gradients: The steps of the snapshots of the last
+          run_qmmm and the QM region's coordinates (bohr, as given to the QM
+          driver), energy (Hartree) and gradient (Hartree/bohr) at them.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -183,6 +189,13 @@ class OpenMMDynamics:
         self.linking_atoms = None
         self.qm_force_index = None
         self.driver_flag = None
+
+        # QM data at the snapshots of run_qmmm
+        self._last_qm = None
+        self.snapshot_steps = []
+        self.snapshot_qm_coordinates = []
+        self.snapshot_qm_energies = []
+        self.snapshot_qm_gradients = []
 
         # QM stabilizer parameters
         self.scaling_factor = 0.01
@@ -1448,11 +1461,12 @@ class OpenMMDynamics:
         Runs a QM/MM simulation using OpenMM, storing the trajectory and simulation data.
 
         :param qm_driver:
-            QM driver object from VeloxChem.
+            QM driver object from VeloxChem, or a CUSP driver (one cusp run per
+            step gives the energy and the gradient; the basis is the driver's).
         :param grad_driver:
-            Gradient driver object from VeloxChem.
+            Gradient driver object from VeloxChem (None for a CUSP driver).
         :param basis:
-            Molecular basis string.
+            Molecular basis string (not with a CUSP driver).
         :param restart_file:
             Last state of the simulation to restart from. Default is None.
         :param ensemble:
@@ -1502,6 +1516,11 @@ class OpenMMDynamics:
         elif isinstance(self.qm_driver, InterpolationDriver):
             self.driver_flag = 'IM Driver'
             _ = self.qm_driver.read_qm_data_points()
+        elif isinstance(self.qm_driver, CuspDriver):
+            assert_msg_critical(
+                self.basis is None,
+                'OpenMMDynamics.run_qmmm: a CUSP driver uses its own basis attribute; do not pass basis.')
+            self.driver_flag = 'CUSP Driver'
 
         else:
             raise ValueError('Invalid QM driver. Please use a valid VeloxChem driver.')
@@ -1514,6 +1533,11 @@ class OpenMMDynamics:
         self.temperatures = []
         self.total_energies = []
         self.dynamic_molecules = []
+        self._last_qm = None
+        self.snapshot_steps = []
+        self.snapshot_qm_coordinates = []
+        self.snapshot_qm_energies = []
+        self.snapshot_qm_gradients = []
 
         save_freq = nsteps // snapshots if snapshots else nsteps
 
@@ -1606,6 +1630,13 @@ class OpenMMDynamics:
 
             # Information output
             if step % save_freq == 0:
+
+                # QM region data of this step (as given to and returned by the QM driver)
+                qm_coords, qm_energy, qm_gradient = self._last_qm
+                self.snapshot_steps.append(step)
+                self.snapshot_qm_coordinates.append(qm_coords)
+                self.snapshot_qm_energies.append(qm_energy)
+                self.snapshot_qm_gradients.append(qm_gradient)
 
                 print(f"Step: {step} / {nsteps} Time: {round((step * timestep) / 1000, 2)} ps")
                 print('Potential Energy QM region:', qm, 'kJ/mol')
@@ -2495,7 +2526,16 @@ class OpenMMDynamics:
             new_molecule = Molecule(qm_atom_labels, positions_ang, units="angstrom")
             self.dynamic_molecules.append(new_molecule)
 
-        if self.basis is not None:
+        if self.driver_flag == 'CUSP Driver':
+            # the charge and multiplicity of the system's molecule (cusp writes them to its input; a
+            # partitioned molecule keeps the default of the new QM region)
+            if self.mm_subregion is None and self.molecule is not None:
+                new_molecule.set_charge(self.molecule.get_charge())
+                new_molecule.set_multiplicity(self.molecule.get_multiplicity())
+            self.qm_driver.compute(new_molecule, 1)
+            potential_kjmol = self.qm_driver.get_energy() * hartree_in_kjpermol()
+            gradient = self.qm_driver.get_gradient()
+        elif self.basis is not None:
             basis = MolecularBasis.read(new_molecule, self.basis)
             scf_results = self.qm_driver.compute(new_molecule, basis)
             gradient = self.grad_driver.compute(new_molecule, basis, scf_results)
@@ -2507,6 +2547,9 @@ class OpenMMDynamics:
                 self.grad_driver.compute(new_molecule)
             potential_kjmol = self.qm_driver.get_energy() * hartree_in_kjpermol()
             gradient = self.grad_driver.get_gradient()
+
+        self._last_qm = (new_molecule.get_coordinates_in_bohr(), potential_kjmol / hartree_in_kjpermol(),
+                         np.array(gradient, dtype=float))
 
         return gradient, potential_kjmol
 

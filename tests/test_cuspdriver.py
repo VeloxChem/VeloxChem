@@ -679,3 +679,57 @@ class TestCuspRuns:
         n_runs = drv.n_runs
         assert drv.compute(mol, derivative=1)['energy'] == drv.compute(mol, derivative=0)['energy']
         assert drv.n_runs == n_runs and drv.n_reused == 2
+
+    def test_openmm_dynamics(self, tmp_path, monkeypatch):
+
+        # OpenMMDynamics.run_qmmm with a cusp driver: one cusp run per step (energy and gradient), the QM data
+        # of the snapshots are the driver's results at the exact coordinates, and a restart continues the run
+        pytest.importorskip('openmm')
+        from veloxchem.openmmdynamics import OpenMMDynamics
+        from veloxchem.mmforcefieldgenerator import MMForceFieldGenerator
+
+        monkeypatch.chdir(tmp_path)              # create_system_from_molecule writes its files here
+        # methanol: MMForceFieldGenerator wants an explicit water model for water
+        mol = Molecule.read_str("""C -0.9220 0.4150 1.1590
+O -1.2580 1.7830 1.2460
+H -1.1130 -0.1240 2.1080
+H -1.6010 0.0190 0.4100
+H 0.1320 0.2130 0.8750
+H -0.7840 2.2030 1.9570""")
+        ff_gen = MMForceFieldGenerator()
+        ff_gen.ostream.mute()
+        ff_gen.partial_charges = mol.get_partial_charges(mol.get_charge())
+        ff_gen.create_topology(mol)
+        dyn = OpenMMDynamics()
+        dyn.ostream.mute()
+        dyn.openmm_platform = 'CPU'
+        dyn.create_system_from_molecule(mol, ff_gen, solvent='gas', qm_atoms='all')
+
+        drv = self._driver(tmp_path=tmp_path / 'cusp')
+        drv.orbital_guess = False                # each step from cusp's own guess: comparable to a fresh run
+        dyn.run_qmmm(drv, None, ensemble='NVT', temperature=300.0, nsteps=6, snapshots=2,
+                     traj_file='traj.pdb', state_file='state.xml', output_file='md')
+        assert dyn.driver_flag == 'CUSP Driver'
+        assert drv.n_runs == 6
+        assert dyn.snapshot_steps == [0, 3]
+        assert len(dyn.qm_potentials) == 6
+
+        fresh = self._driver(tmp_path=tmp_path / 'fresh')
+        fresh.orbital_guess = False
+        for coords, energy, gradient in zip(dyn.snapshot_qm_coordinates, dyn.snapshot_qm_energies,
+                                            dyn.snapshot_qm_gradients):
+            ref = fresh.compute(Molecule(mol.get_labels(), coords, 'au'), derivative=1)
+            assert abs(energy - ref['energy']) < 1e-9
+            assert np.max(np.abs(gradient - ref['gradient'])) < 1e-6
+
+        # the continuation starts where the first run stopped (one step after its last QM evaluation)
+        last = dyn.dynamic_molecules[-1].get_coordinates_in_bohr()
+        dyn.run_qmmm(drv, None, ensemble='NVT', temperature=300.0, nsteps=2, snapshots=1, restart_file='state.xml',
+                     traj_file='traj2.pdb', state_file='state2.xml', output_file='md2')
+        first = dyn.snapshot_qm_coordinates[0]
+        assert 0.0 < np.max(np.abs(first - last)) < 0.1
+
+        # a cusp driver has its own basis
+        with pytest.raises(VeloxChemError):
+            dyn.run_qmmm(drv, None, basis='def2-svp', ensemble='NVT', nsteps=2, snapshots=1,
+                         traj_file='traj3.pdb', state_file='state3.xml', output_file='md3')
