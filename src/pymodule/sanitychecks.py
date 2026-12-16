@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -31,6 +31,7 @@
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from pathlib import Path
+from copy import deepcopy
 import numpy as np
 
 from .veloxchemlib import parse_xc_func
@@ -119,6 +120,16 @@ def _warn_if_environment_absent_from_scf(obj, scf_results):
         if (getattr(obj, key, None) is not None and
                 scf_results.get(key, None) is None):
             environments_absent_from_scf.append(key)
+
+    # A potfile given to update_settings is already an embedding here, as is
+    # a fika embedding set directly; an SCF with the fika embedding has
+    # embedding_method 'fika' in its results.
+    from .fikaembedding import is_fika_embedding
+
+    if (is_fika_embedding(getattr(obj, 'embedding', None)) and
+            scf_results.get('embedding_method', None) is None and
+            'potfile' not in environments_absent_from_scf):
+        environments_absent_from_scf.append('embedding')
 
     if (getattr(obj, 'pressure', 0.0) not in (None, 0.0) and
             scf_results.get('pressure', 0.0) in (None, 0.0)):
@@ -668,8 +679,10 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
     """
     Checks PE settings and updates relevant attributes.
 
-    A ``potfile`` is a fika potential file and takes priority over an
-    assigned embedding.
+    A ``potfile`` is a fika potential file. It replaces the inputs of an
+    assigned fika embedding and keeps its settings, and it replaces any other
+    embedding. The options of the @pe input group (``pe_options``) set the
+    settings of the embedding formed from a potfile.
 
     :param method_dict:
         The dictionary of method settings.
@@ -683,7 +696,13 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
         else:
             obj.pe_options = {}
 
-    from .fikaembedding import is_fika_embedding, fika_embedding_sanity_check
+        # the @pe options apply to the embedding formed from the potfile
+        assert_msg_critical(
+            not obj.pe_options or obj.potfile,
+            f'{type(obj).__name__}: the @pe options need a potfile')
+
+    from .fikaembedding import (is_fika_embedding, fika_embedding_sanity_check,
+                                fika_settings_from_input)
 
     if obj.potfile:
         potfile = None
@@ -696,10 +715,29 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
                 'PE sanity check: potfile does not exist')
 
         potfile = obj.comm.bcast(potfile, root=mpi_master())
+
+        # The settings of a fika embedding (damping, switching, ...) are
+        # kept; only its inputs are replaced by the potfile.
+        if is_fika_embedding(obj.embedding):
+            settings = deepcopy(obj.embedding.get('settings', {}))
+            replaced = sorted(
+                key for key in obj.embedding.get('inputs', {})
+                if key != 'potfile')
+            if replaced:
+                obj.ostream.print_warning(
+                    f'{type(obj).__name__}: potfile replaces the inputs ' +
+                    f'{", ".join(replaced)} of the embedding; its settings ' +
+                    'are kept.')
+                obj.ostream.print_blank()
+                obj.ostream.flush()
+        else:
+            settings = {'embedding_method': 'fika'}
+
+        if obj.pe_options:
+            settings.update(fika_settings_from_input(obj.pe_options))
+
         obj.embedding = {
-            'settings': {
-                'embedding_method': 'fika'
-            },
+            'settings': settings,
             'inputs': {
                 'potfile': potfile
             },
@@ -720,6 +758,7 @@ def pe_sanity_check(obj, method_dict=None, molecule=None):
 
     if is_fika_embedding(obj.embedding):
         fika_embedding_sanity_check(obj.embedding)
+        # the @pe options are in the settings of the embedding now
         obj.pe_options = {}
         obj._pe = True
         return
@@ -895,5 +934,3 @@ def environment_compatibility_sanity_check(obj):
     err_msg += "'point_charges' and 'electric_field' with 'pressure' "
     err_msg += "(GOSTSHYP)."
     assert_msg_critical(False, err_msg)
-
-

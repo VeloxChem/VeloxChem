@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -174,12 +174,6 @@ getExchangeCorrelationFunctional(const std::string &xcLabel)
     errors::assertMsgCritical(false, errmsg);
 
     return CXCFunctional("Undefined", {}, {});
-}
-
-std::vector<std::string>
-getAvailablePairDensityFunctionals()
-{
-    return std::vector<std::string>({"tSlater", "tSlater_erf", "tVWN_RPA", "tVWN5", "tPMGB06", "tP86", "tPBE_X", "tPBEX_erf", "tPBE_C", "tPBEC_erf", "tB88", "tB88_erf", "tLYP", "tLYP_erf", "HPG20"});
 }
 
 }

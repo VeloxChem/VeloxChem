@@ -257,7 +257,7 @@ class TestComplexResponseTdaSolverMisc:
         driver._write_checkpoint(None, None, {}, {},
                                  ['CLR_bger', 'CLR_e2bger', 'CLR_Fock_ger'])
 
-        expected_checkpoint = f'{driver.filename}.rsp.h5'
+        expected_checkpoint = f'{driver.filename}_rsp.h5'
         assert driver.checkpoint_file == expected_checkpoint
         assert written_settings == [expected_checkpoint]
         assert driver._dist_bger.calls == [(expected_checkpoint, 'CLR_bger')]

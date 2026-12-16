@@ -110,12 +110,12 @@ class TestRiJkAtomLimit:
         scf_drv.force_ri = force_ri
         scf_drv.ostream.mute()
 
-        warnings = []
-        scf_drv.ostream.print_warning = warnings.append
+        info_lines = []
+        scf_drv.ostream.print_info = info_lines.append
 
         scf_drv.compute(molecule, basis)
 
-        return scf_drv, molecule, basis, warnings
+        return scf_drv, molecule, basis, info_lines
 
     @pytest.mark.parametrize('basis_label, limit_name', [
         ('def2-svp', '_RI_JK_FALLBACK_ATOMS_DOUBLE_ZETA'),
@@ -128,13 +128,14 @@ class TestRiJkAtomLimit:
         # NOTE: the limit lowered to the 3 atoms of water.
         monkeypatch.setattr(scfdriver, limit_name, 3)
 
-        scf_drv, molecule, basis, warnings = self.run_scf(basis_label, 'b3lyp')
+        scf_drv, molecule, basis, info_lines = self.run_scf(
+            basis_label, 'b3lyp')
 
         assert scf_drv.ri_jk
         assert scf_drv._ri_fallback
         assert not scf_drv._uses_ri_jk()
         assert scf_drv._ri_drv is None
-        assert any('The molecule has 3 atoms' in w for w in warnings)
+        assert any('RI-JK not used from 3 atoms on' in w for w in info_lines)
 
         if scf_drv.rank == mpi_master():
             assert scf_drv.scf_results['ri_fallback']
@@ -162,11 +163,11 @@ class TestRiJkAtomLimit:
 
         monkeypatch.setattr(scfdriver, '_RI_JK_FALLBACK_ATOMS_DOUBLE_ZETA', 3)
 
-        scf_drv, molecule, basis, warnings = self.run_scf(
+        scf_drv, molecule, basis, info_lines = self.run_scf(
             'def2-svp', 'b3lyp', True)
 
         assert scf_drv._uses_ri_jk()
-        assert any('force_ri is set' in w for w in warnings)
+        assert 'Using RI-JK since force_ri is set.' in info_lines
 
         rsp_drv = TdaEigenSolver()
         rsp_drv.nstates = 3
@@ -182,11 +183,11 @@ class TestRiJkAtomLimit:
         ]:
             monkeypatch.setattr(scfdriver, name, 3)
 
-        scf_drv, _, _, warnings = self.run_scf('def2-svp', 'blyp')
+        scf_drv, _, _, info_lines = self.run_scf('def2-svp', 'blyp')
 
         assert scf_drv._uses_ri_coulomb()
         assert not scf_drv._ri_fallback
-        assert not any('The molecule has' in w for w in warnings)
+        assert not any('RI-JK not used' in w for w in info_lines)
 
     @staticmethod
     def record_scf_steps(monkeypatch):
@@ -212,15 +213,16 @@ class TestRiJkAtomLimit:
 
         steps = self.record_scf_steps(monkeypatch)
 
-        scf_drv, _, _, warnings = self.run_scf('def2-svp', 'b3lyp')
+        scf_drv, _, _, info_lines = self.run_scf('def2-svp', 'b3lyp')
 
         assert scf_drv._ri_fallback
         assert scf_drv.acc_type == 'L2_DIIS'
         assert scf_drv._acc_type_used == 'L2_DIIS'
         # NOTE: each step and whether it held an RI driver after it.
         assert steps == [('DEF2-SVP(VALENCE)', False), ('DEF2-SVP', False)]
-        assert len([w for w in warnings if 'The molecule has 3 atoms' in w
-                   ]) == 1
+        assert len([
+            w for w in info_lines if 'RI-JK not used from 3 atoms on' in w
+        ]) == 1
 
         # NOTE: the energy and the iterations are those of the four-center
         # integrals, which take the two-level DIIS by default.

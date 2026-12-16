@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -28,6 +28,7 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
 //  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 //  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+//  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef fika_point_sources_hpp
 #define fika_point_sources_hpp
@@ -43,11 +44,13 @@ namespace fika {
 
 /// Point charges and their positions (bohr). From a classical system, the charges of its k-th
 /// residue (polarizable region first, then the nonpolarizable one) are
-/// [residue_offsets[k], residue_offsets[k + 1]).
+/// [residue_offsets[k], residue_offsets[k + 1]), and atomic_numbers holds the element of each
+/// charge's atom (used by element-pair switching radii).
 struct PointCharges {
   std::vector<double> charges;
   std::vector<Point3D<double>> coordinates;
   std::vector<std::size_t> residue_offsets;
+  std::vector<int> atomic_numbers;
 };
 
 /// Permanent charges of every atom of a classical system, from the force field of each residue

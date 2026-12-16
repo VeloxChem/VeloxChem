@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -93,7 +93,6 @@ from .veloxchemlib import chemical_element_identifier
 from .veloxchemlib import chemical_element_mass
 from .veloxchemlib import chemical_element_max_angular_momentum
 from .veloxchemlib import available_functionals
-from .veloxchemlib import available_pdft_functionals
 from .veloxchemlib import mpi_master
 from .veloxchemlib import bohr_in_angstrom
 from .veloxchemlib import hartree_in_ev
@@ -164,6 +163,8 @@ from .threepatransitiondriver import ThreePATransitionDriver
 from .tpafulldriver import TpaFullDriver
 from .tpareddriver import TpaReducedDriver
 from .tpareddriver import TpaReducedDriver as TpaDriver
+from .thgdriver import ThgDriver
+from .thgreddriver import ThgReducedDriver
 from .espchargesdriver import EspChargesDriver
 from .respchargesdriver import RespChargesDriver
 from .rspproperty import ResponseProperty

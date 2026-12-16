@@ -8,7 +8,9 @@ from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.fikaembedding import (FikaEmbedding,
-                                     fika_embedding_sanity_check)
+                                     fika_embedding_sanity_check,
+                                     fika_embedding_text,
+                                     fika_settings_from_input)
 from veloxchem.oneeints import compute_electric_field_integrals
 from veloxchem.oneeints import compute_nuclear_potential_integrals
 from veloxchem.veloxchemlib import mpi_master, bohr_in_angstroms
@@ -385,6 +387,18 @@ class TestFikaSwitching:
         assert multipole.converged
         assert np.array_equal(multipole.dipoles, np.zeros((1, 3)))
 
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_non_finite_field_rejected(self):
+
+        # without the switch, a charge of another residue at a site position
+        # gives a NaN direct field; the solver stops instead of taking the
+        # NaN residual as converged
+        drv = FikaInducedDipolesDriver()
+        drv.options.summation = FikaChargeSummation.direct
+        with pytest.raises(Exception, match='non-finite residual'):
+            drv.compute(self._charge_system(0.0), None)
+
     def test_multipole_near_field_switch(self):
 
         # A spread system whose FMM near radius covers r_off: the switch is
@@ -490,6 +504,167 @@ class TestFikaSwitching:
         assert direct.converged and multipole.converged
         assert np.max(np.abs(direct.dipoles - multipole.dipoles)) < 1.0e-7
 
+    @staticmethod
+    def _element_pair_system(r_cn, compact=False):
+        """
+        Single-atom residues of different elements: polarizable N at the
+        origin, C at r_cn (bohr) on x, two more polarizable O and C, a
+        charge on N 3.2 bohr from the C site (a C-N field pair) and two O
+        charges. By default the O and C sites lie at x = +-10 bohr and the
+        O charges at z = +-8 bohr: the sites span 20 bohr, so the root cube
+        edge exceeds twice the largest r_off used here (2.2 A, 4.16 bohr)
+        and the FMM switches the pairs in its near field (see
+        FmmDipoleInteraction). With `compact` the atoms span at most 6 bohr
+        in each direction, below twice that r_off (8.3 bohr): the FMM field
+        falls back to the direct switched sum and the FMM coupling to the
+        S - 1 corrections.
+        """
+
+        far = 3.0 if compact else 10.0
+        zq = 3.0 if compact else 8.0
+        sites = [(7, 2.0, [0.0, 0.0, 0.0]), (6, 3.0, [r_cn, 0.0, 0.0]),
+                 (8, 1.0, [0.0, far, 0.0] if compact else [far, 0.0, 0.0]),
+                 (6, 1.0, [0.0, -far, 0.0] if compact else [-far, 0.0, 0.0])]
+        charges = [(7, 0.4, [r_cn, 3.2 if not compact else 2.5, 0.0]),
+                   (8, -0.5, [0.0, 0.0, zq]), (8, 0.5, [0.0, 0.0, -zq])]
+        system = FikaClassicalSystem()
+        for k, (z, alpha, pos) in enumerate(sites):
+            system.add_force_field(
+                FikaForceField(f'p{k}', f'p{k}', [0.0], {0: alpha}))
+            system.add_residue(
+                FikaResidue(f'p{k}', 0, f'p{k}', [z], np.array([pos]), True))
+        for k, (z, q, pos) in enumerate(charges):
+            system.add_force_field(FikaForceField(f'c{k}', f'c{k}', [q]))
+            system.add_residue(
+                FikaResidue(f'c{k}', 0, f'c{k}', [z], np.array([pos]),
+                            False))
+        return system, sites, charges
+
+    @staticmethod
+    def _element_pair_reference(sites, charges, radii):
+        """
+        Dipoles of (alpha^-1 - S T) mu = S F with S from the radii of the
+        element pair (radii: {frozenset of atomic numbers: (r_on, r_off)}
+        and 'default'), every pair of a different residue.
+        """
+
+        def s_of(z1, z2, r):
+            r_on, r_off = radii.get(frozenset((z1, z2)), radii['default'])
+            if r <= r_on:
+                return 0.0
+            if r >= r_off:
+                return 1.0
+            x = (r - r_on) / (r_off - r_on)
+            return x**3 * (10.0 + x * (-15.0 + 6.0 * x))
+
+        n = len(sites)
+        pos = np.array([p for _, _, p in sites])
+        field = np.zeros((n, 3))
+        for i, (zi, _, _) in enumerate(sites):
+            for zc, q, pc in charges:
+                d = pos[i] - np.array(pc)
+                r = np.linalg.norm(d)
+                field[i] += s_of(zi, zc, r) * q * d / r**3
+        b = np.zeros((3 * n, 3 * n))
+        for i in range(n):
+            b[3 * i:3 * i + 3, 3 * i:3 * i + 3] = np.eye(3) / sites[i][1]
+            for j in range(i + 1, n):
+                d = pos[i] - pos[j]
+                r = np.linalg.norm(d)
+                t = s_of(sites[i][0], sites[j][0], r) * (
+                    3.0 * np.outer(d, d) - r * r * np.eye(3)) / r**5
+                b[3 * i:3 * i + 3, 3 * j:3 * j + 3] = -t
+                b[3 * j:3 * j + 3, 3 * i:3 * i + 3] = -t
+        return np.linalg.solve(b, field.reshape(-1)).reshape(-1, 3)
+
+    @pytest.mark.parametrize('summation', ['direct', 'multipole'])
+    def test_element_pair_radii(self, summation):
+
+        # The C-N pairs (the polarizable C-N pair at 1.6 A and the C site
+        # with the N charge at 3.2 bohr) use the pair radii 1.3/2.2 A, every
+        # other pair the default 1.0/1.9 A; direct and multipole summation
+        # against a dense solve. In the multipole case the pair radii act in
+        # the weighted near field (see _element_pair_system).
+        a = 1.0 / bohr_in_angstroms()
+        r_cn = 1.6 * a
+        system, sites, charges = self._element_pair_system(r_cn)
+        switch = FikaInnerSwitch(1.0 * a, 1.9 * a,
+                                 {(6, 7): (1.3 * a, 2.2 * a)})
+        assert switch.pairs == {(6, 7): pytest.approx((1.3 * a, 2.2 * a))}
+        ref = self._element_pair_reference(
+            sites, charges, {
+                'default': (1.0 * a, 1.9 * a),
+                frozenset((6, 7)): (1.3 * a, 2.2 * a)
+            })
+
+        drv = FikaInducedDipolesDriver()
+        drv.options.tolerance = 1.0e-12
+        drv.options.summation = getattr(FikaChargeSummation, summation)
+        result = drv.compute(system, None, switch)
+        assert result.converged
+        assert np.max(np.abs(result.dipoles - ref)) < 1.0e-8
+
+        # the pair radii change the result: the default switch differs
+        default = drv.compute(system, None, self._switch())
+        assert np.max(np.abs(default.dipoles - ref)) > 1.0e-3
+
+        # with Thole damping as well, direct and multipole agree
+        direct_drv = FikaInducedDipolesDriver()
+        direct_drv.options.summation = FikaChargeSummation.direct
+        direct = direct_drv.compute(system, FikaTholeDamping(), switch)
+        damped = drv.compute(system, FikaTholeDamping(), switch)
+        assert np.max(np.abs(direct.dipoles - damped.dipoles)) < 1.0e-7
+
+    def test_element_pair_radii_multipole_fallback(self):
+
+        # A compact system (see _element_pair_system): the multipole solve
+        # cannot keep the switched pairs in its near field and falls back to
+        # the direct switched field and the S - 1 coupling corrections, with
+        # the pair radii; against the dense solve.
+        a = 1.0 / bohr_in_angstroms()
+        r_cn = 1.6 * a
+        system, sites, charges = self._element_pair_system(r_cn, compact=True)
+        switch = FikaInnerSwitch(1.0 * a, 1.9 * a,
+                                 {(6, 7): (1.3 * a, 2.2 * a)})
+        ref = self._element_pair_reference(
+            sites, charges, {
+                'default': (1.0 * a, 1.9 * a),
+                frozenset((6, 7)): (1.3 * a, 2.2 * a)
+            })
+        drv = FikaInducedDipolesDriver()
+        drv.options.tolerance = 1.0e-12
+        drv.options.summation = FikaChargeSummation.multipole
+        result = drv.compute(system, None, switch)
+        assert result.converged
+        assert np.max(np.abs(result.dipoles - ref)) < 1.0e-8
+
+    def test_element_pair_radii_no_effect(self):
+
+        # A pair entry with the default radii, or for elements absent from
+        # the system, gives the result of the default switch exactly.
+        a = 1.0 / bohr_in_angstroms()
+        system, _, _ = self._element_pair_system(1.6 * a)
+        drv = FikaInducedDipolesDriver()
+        default = drv.compute(system, None, self._switch())
+        for pairs in ({(6, 7): (1.0 * a, 1.9 * a)},
+                      {(16, 16): (2.05 * a, 2.95 * a)}):
+            result = drv.compute(system, None,
+                                 FikaInnerSwitch(1.0 * a, 1.9 * a, pairs))
+            assert np.array_equal(result.dipoles, default.dipoles)
+
+    def test_invalid_element_pairs(self):
+
+        a = 1.0 / bohr_in_angstroms()
+        system, _, _ = self._element_pair_system(1.6 * a)
+        for pairs in ({(6, 7): (2.2 * a, 1.3 * a)},
+                      {(0, 7): (1.3 * a, 2.2 * a)},
+                      {(6, 119): (1.3 * a, 2.2 * a)},
+                      {(6, 7): (1.3 * a, 2.2 * a),
+                       (7, 6): (1.3 * a, 2.2 * a)}):
+            with pytest.raises(ValueError):
+                FikaInducedDipolesDriver().compute(
+                    system, None, FikaInnerSwitch(1.0 * a, 1.9 * a, pairs))
+
     def test_dipole_dipole_switch(self):
 
         # two polarizable sites 1.4 A apart (their T coupling is switched)
@@ -585,15 +760,22 @@ class TestFikaSwitching:
         molecule = get_acrolein()
         basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
 
-        # The inner switching function defaults to 1.0/1.9 angstrom and
-        # damping defaults to None.
+        # The inner switching function defaults to 1.0/1.9 angstrom with the
+        # pairs P-O 1.2/2.1, S-S 1.65/2.55 and H-O, H-N, H-H 0.6/1.5
+        # angstrom, and damping defaults to None.
         fika_embedding_sanity_check(options)
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.damping is None
-        assert embedding.switching.r_on == pytest.approx(
-            1.0 / bohr_in_angstroms())
-        assert embedding.switching.r_off == pytest.approx(
-            1.9 / bohr_in_angstroms())
+        a = 1.0 / bohr_in_angstroms()
+        assert embedding.switching.r_on == pytest.approx(1.0 * a)
+        assert embedding.switching.r_off == pytest.approx(1.9 * a)
+        assert embedding.switching.pairs == {
+            (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
+            (16, 16): pytest.approx((1.65 * a, 2.55 * a)),
+            (1, 8): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 7): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 1): pytest.approx((0.6 * a, 1.5 * a)),
+        }
 
         # An explicit None disables the switching function.
         options['settings']['switching'] = None
@@ -623,10 +805,17 @@ class TestFikaSwitching:
         assert embedding.switching.r_on == pytest.approx(2.5)
         assert embedding.switching.r_off == pytest.approx(3.2)
 
+        # an entry not given keeps its default (here r_off and the pairs)
+        options['settings']['switching'] = {'r_on': 1.2}
+        fika_embedding_sanity_check(options)
+        embedding = FikaEmbedding(molecule, basis, options)
+        assert embedding.switching.r_on == pytest.approx(1.2 * a)
+        assert embedding.switching.r_off == pytest.approx(1.9 * a)
+        assert len(embedding.switching.pairs) == 5
+
         for switching in [
                 {'r_on': 1.8, 'r_off': 1.0},
-                {'r_on': 1.0},
-                {'r_off': 1.8},
+                {'r_off': 0.9},
                 {'r_on': 1.0, 'r_off': 1.8, 'unit': 'nm'},
                 {'r_on': 1.0, 'r_off': 1.8, 'unknown': 1},
         ]:
@@ -649,6 +838,256 @@ class TestFikaSwitching:
         embedding = FikaEmbedding(molecule, basis, options)
         assert embedding.damping is not None
         assert embedding.switching is None
+
+    def test_embedding_switching_pairs(self):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': {
+                'embedding_method': 'fika',
+                'switching': {
+                    'pairs': {
+                        'C-N': [1.3, 2.2],
+                        's-s': [1.7, 2.6],
+                    },
+                },
+            },
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        # element symbols in either case; a given pair (S-S) replaces its
+        # default, a new one (C-N) is added, P-O and the H pairs keep their
+        # defaults
+        fika_embedding_sanity_check(options)
+        embedding = FikaEmbedding(molecule, basis, options)
+        a = 1.0 / bohr_in_angstroms()
+        assert embedding.switching.pairs == {
+            (6, 7): pytest.approx((1.3 * a, 2.2 * a)),
+            (8, 15): pytest.approx((1.2 * a, 2.1 * a)),
+            (16, 16): pytest.approx((1.7 * a, 2.6 * a)),
+            (1, 8): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 7): pytest.approx((0.6 * a, 1.5 * a)),
+            (1, 1): pytest.approx((0.6 * a, 1.5 * a)),
+        }
+
+        # the unit applies to the given entries; defaults stay in angstrom
+        options['settings']['switching']['unit'] = 'bohr'
+        embedding = FikaEmbedding(molecule, basis, options)
+        assert embedding.switching.pairs[(6, 7)] == pytest.approx((1.3, 2.2))
+        assert embedding.switching.pairs[(8, 15)] == pytest.approx(
+            (1.2 * a, 2.1 * a))
+        assert embedding.switching.r_on == pytest.approx(1.0 * a)
+
+        # pairs other than the defaults make the switching non-default; each
+        # pair gets a header line
+        lines = embedding.get_info()
+        assert any(line.startswith('- switching') and 'non-default' in line
+                   for line in lines)
+        assert any(line.startswith('  C-N') for line in lines)
+        assert any(line.startswith('  O-P') for line in lines)
+        assert any(line.startswith('  S-S') for line in lines)
+
+        # the default pairs given explicitly are the default switching
+        options['settings']['switching'] = {
+            'pairs': {
+                'P-O': [1.2, 2.1],
+                'S-S': [1.65, 2.55],
+                'H-O': [0.6, 1.5],
+                'H-N': [0.6, 1.5],
+                'H-H': [0.6, 1.5],
+            }
+        }
+        lines = FikaEmbedding(molecule, basis, options).get_info()
+        assert not any(line.startswith('- switching') for line in lines)
+
+        for pairs, message in [
+            ('C-N', 'pairs must be a dictionary'),
+            ({'CN': [1.3, 2.2]}, "form 'A-B'"),
+            ({'Xx-N': [1.3, 2.2]}, 'unknown element'),
+            ({'C-N': [1.3]}, r'needs \[r_on, r_off\]'),
+            ({'C-N': [2.2, 1.3]}, 'needs 0 <= r_on < r_off'),
+            ({'C-N': [1.3, 2.2], 'N-C': [1.3, 2.2]}, 'given twice'),
+        ]:
+            options['settings']['switching']['pairs'] = pairs
+            with pytest.raises(Exception, match=message):
+                fika_embedding_sanity_check(options)
+
+    @pytest.mark.parametrize('settings, damping_line, switching_line', [
+        ({}, None, None),
+        ({'switching': {'r_on': 1.0, 'r_off': 1.9}}, None, None),
+        ({'switching': {'r_on': 1.0 / bohr_in_angstroms(),
+                        'r_off': 1.9 / bohr_in_angstroms(),
+                        'unit': 'bohr'}}, None, None),
+        ({'damping': 'thole'}, 'Thole (a = 2.1304), non-default', None),
+        ({'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}, None,
+         'S(r), r_on = 2.5000, r_off = 3.2000 bohr, non-default'),
+        ({'switching': None}, None, 'none, non-default'),
+    ])
+    def test_embedding_info_non_default_only(self, settings, damping_line,
+                                             switching_line):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': dict({'embedding_method': 'fika'}, **settings),
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        fika_embedding_sanity_check(options)
+        lines = FikaEmbedding(molecule, basis, options).get_info()
+
+        # damping and switching are printed only where they are not default
+        damping = [line for line in lines if line.startswith('- damping')]
+        switching = [line for line in lines if line.startswith('- switching')]
+        if damping_line is None:
+            assert damping == []
+        else:
+            assert damping == [f'- damping         : {damping_line}']
+        if switching_line is None:
+            assert switching == []
+        else:
+            assert switching == [f'- switching       : {switching_line}']
+        assert any(line.startswith('- tolerance') for line in lines)
+
+    @pytest.mark.parametrize('settings, expected', [
+        ({}, None),
+        ({'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}, None),
+        ({'switching': None}, 'no switching function'),
+        ({'damping': 'thole'}, 'no switching function'),
+    ])
+    def test_embedding_warns_without_switching(self, settings, expected):
+
+        system = FikaClassicalSystem()
+        system.add_force_field(FikaForceField('p', 'p', [0.0], {0: 1.0}))
+        system.add_residue(
+            FikaResidue('p', 0, 'p', [6], np.array([[0.0, 0.0, 0.0]]), True))
+        options = {
+            'settings': dict({'embedding_method': 'fika'}, **settings),
+            'inputs': {
+                'objects': {
+                    'classical_system': system,
+                },
+            },
+        }
+        molecule = get_acrolein()
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        # without the switching function the header warns about
+        # overpolarization
+        warnings = FikaEmbedding(molecule, basis, options).get_warnings()
+        if expected is None:
+            assert warnings == []
+        else:
+            assert len(warnings) == 1
+            assert expected in warnings[0]
+            assert 'overpolariz' in warnings[0]
+
+    @pytest.mark.parametrize('pe_options, expected', [
+        ({}, {}),
+        ({'damping': 'Thole', 'thole_a': '2.0'},
+         {'damping': 'thole', 'thole_a': 2.0}),
+        ({'damping': 'none'}, {'damping': None}),
+        ({'switching': 'None'}, {'switching': None}),
+        ({'switching_parameters': 'Default 2.5 3.2',
+          'switching_unit': 'Bohr'},
+         {'switching': {'r_on': 2.5, 'r_off': 3.2, 'unit': 'bohr'}}),
+        ({'switching_parameters': 'P-O 1.3 2.2, S-S 1.7 2.6'},
+         {'switching': {'pairs': {'P-O': [1.3, 2.2], 'S-S': [1.7, 2.6]}}}),
+        ({'switching_parameters': 'default 1.0 1.9 C-N 1.3 2.2'},
+         {'switching': {'r_on': 1.0, 'r_off': 1.9,
+                        'pairs': {'C-N': [1.3, 2.2]}}}),
+        ({'induced_tolerance': '1.0e-9', 'induced_field_accuracy': '1.0e-10',
+          'induced_max_iterations': '50', 'induced_summation': 'Direct'},
+         {'induced_dipoles': {'tolerance': 1.0e-9, 'field_accuracy': 1.0e-10,
+                              'max_iterations': 50, 'summation': 'direct'}}),
+        ({'fock_threshold': '1.0e-13', 'fock_summation': 'multipole'},
+         {'fock_threshold': 1.0e-13, 'fock_summation': 'multipole'}),
+    ])
+    def test_settings_from_pe_input(self, pe_options, expected):
+
+        # the @pe group gives strings; the settings have types and the
+        # nested switching and induced_dipoles dictionaries
+        settings = fika_settings_from_input(pe_options)
+        assert settings == dict({'embedding_method': 'fika'}, **expected)
+
+        fika_embedding_sanity_check({
+            'settings': settings,
+            'inputs': {
+                'potfile': 'pe.pot'
+            },
+        })
+
+    def test_embedding_text_hashes_potfile(self, tmp_path):
+
+        potfile = tmp_path / 'pe.pot'
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        # the text of a file potfile changes with the content of the file,
+        # not only with its path
+        potfile.write_text('@charges\nO -0.669 HOH\n@end\n')
+        text_a = fika_embedding_text(embedding)
+        assert fika_embedding_text(embedding) == text_a
+        potfile.write_text('@charges\nO -1.338 HOH\n@end\n')
+        assert fika_embedding_text(embedding) != text_a
+
+        # an inline potfile carries its text already and gets no hash
+        inline = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': {
+                    'type': 'string',
+                    'text': '@charges\nO -0.669 HOH\n@end\n'
+                }
+            },
+        }
+        assert 'potfile_sha256' not in fika_embedding_text(inline)
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    @pytest.mark.parametrize('pe_options, message', [
+        ({'induced_dipoles': '1.0e-9'}, 'unknown @pe options'),
+        ({'thole_a': 'large'}, 'needs a value of type float'),
+        ({'induced_max_iterations': '1.5'}, 'needs a value of type int'),
+        ({'switching': 'yes'}, 'switching takes only none'),
+        ({'switching': 'none', 'switching_parameters': 'default 1.0 1.9'},
+         'excludes'),
+        ({'switching_r_on': '1.0'}, 'unknown @pe options'),
+        ({'switching_parameters': 'default 1.0'}, 'needs triples'),
+        ({'switching_parameters': 'P-O 1.2 x'}, 'needs two numbers'),
+        ({'switching_parameters': 'default 1.0 1.9 default 1.1 2.0'},
+         'default given twice'),
+        ({'switching_parameters': 'P-O 1.2 2.1 P-O 1.3 2.2'}, 'given twice'),
+    ])
+    def test_settings_from_pe_input_errors(self, pe_options, message):
+
+        with pytest.raises(Exception, match=message):
+            fika_settings_from_input(pe_options)
 
 
 class TestFikaEmbedding:

@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 import pytest
 
-from veloxchem.veloxchemlib import mpi_master
+from veloxchem.veloxchemlib import mpi_master, bohr_in_angstrom
 from veloxchem.errorhandler import VeloxChemError
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
@@ -393,6 +393,430 @@ class TestFikaScf:
             True) == 1
         if MPI.COMM_WORLD.Get_rank() == mpi_master():
             assert abs(results['E_emb']) > 0.0
+
+    @pytest.mark.parametrize('old_inputs, warns', [
+        ({'potfile': 'old.pot'}, False),
+        ({'pdb_file': 'old.pdb', 'solvent': {'HOH': 'ahlstrom'}}, True),
+    ])
+    def test_potfile_keeps_fika_settings(self, tmp_path, capsys, old_inputs,
+                                         warns):
+
+        from veloxchem.sanitychecks import pe_sanity_check
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+
+        settings = {
+            'embedding_method': 'fika',
+            'damping': 'thole',
+            'thole_a': 2.0,
+        }
+
+        # a potfile replaces the inputs of a fika embedding, and its
+        # settings are kept
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.embedding = {'settings': settings, 'inputs': old_inputs}
+        scf_drv.potfile = str(potfile)
+        pe_sanity_check(scf_drv)
+
+        assert scf_drv._pe
+        assert scf_drv.potfile is None
+        assert scf_drv.embedding['settings'] == settings
+        # the potfile path is resolved on the master rank and broadcast
+        assert list(scf_drv.embedding['inputs']) == ['potfile']
+        assert (Path(scf_drv.embedding['inputs']['potfile']).name ==
+                potfile.name)
+        # the assigned dictionary is not changed
+        assert settings['damping'] == 'thole'
+
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert scf_drv.embedding['inputs']['potfile'] == str(potfile)
+            printed = capsys.readouterr().out
+            assert ('potfile replaces the inputs' in printed) == warns
+
+    @pytest.mark.parametrize('scf_embedding, route', [
+        (False, 'update_settings'),
+        (False, 'embedding'),
+        (True, 'embedding'),
+    ])
+    def test_response_embedding_absent_from_scf(self, tmp_path, capsys,
+                                                scf_embedding, route):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.ostream.mute()
+        if scf_embedding:
+            scf_drv.embedding = embedding
+        scf_results = scf_drv.compute(molecule, basis)
+
+        lrs_drv = LinearResponseSolver()
+        lrs_drv.frequencies = [0.0]
+        if route == 'update_settings':
+            # as main.py passes the potfile of an input file
+            lrs_drv.update_settings({}, {'potfile': str(potfile)})
+        else:
+            lrs_drv.embedding = embedding
+        capsys.readouterr()
+        lrs_drv.compute(molecule, basis, scf_results)
+
+        # a response embedding on a gas-phase SCF is allowed, with a warning
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            warned = ('absent from the SCF reference: embedding' in printed)
+            assert warned == (not scf_embedding)
+
+    def test_pe_input_options(self, tmp_path, capsys):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        potfile = tmp_path / 'fika.pot'
+        potfile.write_text("""
+            @environment
+            units: angstrom
+            xyz:
+            O  3.000000  0.000000  0.000000  HOH_pe  1  O
+            H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+            H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+            @end
+            @charges
+            O  -0.66900000  HOH_pe
+            H   0.33450000  HOH_pe
+            H   0.33450000  HOH_pe
+            @end
+            @polarizabilities
+            O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+            @end
+        """)
+
+        # as main.py passes an input file with a @pe group
+        method_dict = {
+            'potfile': str(potfile),
+            'pe_options': {
+                'damping': 'thole',
+                'induced_tolerance': '1.0e-9',
+            },
+        }
+        expected = {
+            'embedding_method': 'fika',
+            'damping': 'thole',
+            'induced_dipoles': {
+                'tolerance': 1.0e-9
+            },
+        }
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.update_settings({}, method_dict)
+        assert scf_drv.embedding['settings'] == expected
+        assert scf_drv.pe_options == {}
+
+        capsys.readouterr()
+        scf_results = scf_drv.compute(molecule, basis)
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            assert 'damping         : Thole (a = 2.1304), non-default' in printed
+            assert 'tolerance       : 1.0e-09' in printed
+
+        # the response inherits the embedding of the SCF, which is the one
+        # it forms from the same method settings
+        lrs_drv = LinearResponseSolver()
+        lrs_drv.frequencies = [0.0]
+        lrs_drv.update_settings({}, method_dict)
+        capsys.readouterr()
+        lrs_drv.compute(molecule, basis, scf_results)
+        assert lrs_drv.embedding['settings'] == expected
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            printed = capsys.readouterr().out
+            assert 'damping         : Thole (a = 2.1304), non-default' in printed
+            assert 'will be overwritten' not in printed
+
+    @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
+                        reason='skip pytest.raises for multiple MPI processes')
+    def test_pe_input_options_need_potfile(self):
+
+        scf_drv = ScfRestrictedDriver()
+        with pytest.raises(VeloxChemError, match='@pe options need a potfile'):
+            scf_drv.update_settings({}, {'pe_options': {'damping': 'thole'}})
+
+    def test_response_restart_needs_same_potfile_content(self, tmp_path,
+                                                         capsys):
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        def potfile_text(scale):
+            return f"""
+                @environment
+                units: angstrom
+                xyz:
+                O  3.000000  0.000000  0.000000  HOH_pe  1  O
+                H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+                H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+                @end
+                @charges
+                O  {-0.669 * scale:.6f}  HOH_pe
+                H  {0.3345 * scale:.6f}  HOH_pe
+                H  {0.3345 * scale:.6f}  HOH_pe
+                @end
+                @polarizabilities
+                O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                @end
+            """
+
+        # one directory for all ranks: the response checkpoint is written
+        # collectively with parallel HDF5, so all ranks need the same path
+        shared_dir = Path(MPI.COMM_WORLD.bcast(str(tmp_path),
+                                               root=mpi_master()))
+        potfile = shared_dir / 'fika.pot'
+        embedding = {
+            'settings': {
+                'embedding_method': 'fika'
+            },
+            'inputs': {
+                'potfile': str(potfile)
+            },
+        }
+
+        def write_potfile(scale):
+            if MPI.COMM_WORLD.Get_rank() == mpi_master():
+                potfile.write_text(potfile_text(scale))
+            MPI.COMM_WORLD.barrier()
+
+        def run(prefix):
+            # the response restarts only when the SCF restarted
+            scf_drv = ScfRestrictedDriver()
+            scf_drv.ostream.mute()
+            scf_drv.embedding = embedding
+            scf_drv.checkpoint_file = str(shared_dir / f'{prefix}_scf.h5')
+            scf_results = scf_drv.compute(molecule, basis)
+
+            lrs_drv = LinearResponseSolver()
+            lrs_drv.frequencies = [0.0]
+            lrs_drv.embedding = embedding
+            lrs_drv.checkpoint_file = str(shared_dir / f'{prefix}_rsp.h5')
+            capsys.readouterr()
+            results = lrs_drv.compute(molecule, basis, scf_results)
+            restarted = ('Restarting from checkpoint file' in
+                         capsys.readouterr().out)
+            if MPI.COMM_WORLD.Get_rank() != mpi_master():
+                return None, None
+            return results['response_functions'][('x', 'x', 0.0)], restarted
+
+        write_potfile(1.0)
+        run('a')
+        alpha_same, restarted = run('a')
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert restarted
+
+        # other content at the same path: the checkpoint does not match
+        write_potfile(2.0)
+        alpha_changed, restarted = run('a')
+        alpha_fresh, _ = run('b')
+        if MPI.COMM_WORLD.Get_rank() == mpi_master():
+            assert not restarted
+            assert abs(alpha_changed - alpha_fresh) < 1.0e-6
+            assert abs(alpha_changed - alpha_same) > 1.0e-4
+
+    @pytest.mark.parametrize('potfile_storage', ['file', 'string'])
+    def test_potfile_anisotropic_polarizabilities(self, tmp_path,
+                                                  potfile_storage):
+
+        from veloxchem.fikapotfilereader import FikaPotfileReader
+
+        def potfile_text(oxygen):
+            return f"""
+                @environment
+                units: angstrom
+                xyz:
+                O  3.000000  0.000000  0.000000  HOH_pe  1  O
+                H  3.757000  0.000000  0.586000  HOH_pe  1  H1
+                H  2.243000  0.000000  0.586000  HOH_pe  1  H2
+                @end
+                @charges
+                O  -0.66900000  HOH_pe
+                H   0.33450000  HOH_pe
+                H   0.33450000  HOH_pe
+                @end
+                @polarizabilities
+                O  {oxygen}  HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                H  0.0    0.0  0.0  0.0    0.0  0.0    HOH_pe
+                @end
+            """
+
+        def source(text):
+            if potfile_storage == 'file':
+                path = tmp_path / 'fika_anisotropic.pot'
+                if MPI.COMM_WORLD.Get_rank() == mpi_master():
+                    path.write_text(text)
+                MPI.COMM_WORLD.barrier()
+                return str(path)
+            return {'type': 'string', 'text': text}
+
+        # Components rounded separately are accepted as isotropic.
+        system = FikaPotfileReader().read(
+            source(potfile_text('9.7180000  0.0  0.0  9.7180001  0.0  9.718')))
+        assert system.number_of_residues(True) == 1
+
+        molecule = Molecule.read_xyz_string("""3
+            water
+            O  0.000000  0.000000  0.000000
+            H  0.000000  0.757000  0.586000
+            H  0.000000 -0.757000  0.586000
+        """)
+        basis = MolecularBasis.read(molecule, 'sto-3g', ostream=None)
+
+        for oxygen in ('9.0  0.0  0.0  9.718  0.0  10.436',
+                       '9.718  0.1  0.0  9.718  0.0  9.718'):
+            scf_drv = ScfRestrictedDriver()
+            scf_drv.ostream.mute()
+            scf_drv.embedding = {
+                'settings': {
+                    'embedding_method': 'fika'
+                },
+                'inputs': {
+                    'potfile': source(potfile_text(oxygen))
+                },
+            }
+            with pytest.raises(ValueError,
+                               match='line 1: anisotropic polarizability of '
+                               'O in residue HOH_pe'):
+                scf_drv.compute(molecule, basis)
+
+    def test_potfile_polarizabilities_with_atom_index(self):
+
+        from veloxchem.fikapotfilereader import FikaPotfileReader
+
+        def read(polarizabilities):
+            text = '\n'.join([
+                '@environment',
+                'units: angstrom',
+                'xyz:',
+                'O  3.000000  0.000000  0.000000  HOH_pe  1  O',
+                'H  3.757000  0.000000  0.586000  HOH_pe  1  H1',
+                'H  2.243000  0.000000  0.586000  HOH_pe  1  H2',
+                'O  6.000000  0.000000  0.000000  HOH_pe  2  O',
+                'H  6.757000  0.000000  0.586000  HOH_pe  2  H1',
+                'H  5.243000  0.000000  0.586000  HOH_pe  2  H2',
+                '@end',
+                '@charges',
+                'O  -0.66900000  HOH_pe',
+                'H   0.33450000  HOH_pe',
+                'H   0.33450000  HOH_pe',
+                '@end',
+                '@polarizabilities',
+            ] + polarizabilities + ['@end']) + '\n'
+            return FikaPotfileReader().read({'type': 'string', 'text': text})
+
+        oxygen = 'O  9.718  0.0  0.0  9.718  0.0  9.718  HOH_pe'
+        hydrogen = 'H  0.5  0.0  0.0  0.5  0.0  0.5  HOH_pe'
+        no_hydrogen = 'H  0.0  0.0  0.0  0.0  0.0  0.0  HOH_pe'
+
+        # One indexed line for the oxygen gives the sites of a full list
+        # with zero hydrogen polarizabilities.
+        full = read([oxygen, no_hydrogen, no_hydrogen])
+        indexed = read([oxygen + '  1'])
+        positions, alphas, owners = fika_polarizable_sites(indexed)
+        full_positions, full_alphas, full_owners = fika_polarizable_sites(full)
+        assert np.array_equal(positions, full_positions)
+        assert alphas == full_alphas == pytest.approx([9.718, 9.718])
+        assert owners == full_owners == [0, 1]
+
+        # Indices 1 and 3 give sites on the oxygen and the second hydrogen
+        # of each water.
+        positions, alphas, owners = fika_polarizable_sites(
+            read([oxygen + '  1', hydrogen + '  3']))
+        expected = np.array([[3.0, 0.0, 0.0], [2.243, 0.0, 0.586],
+                             [6.0, 0.0, 0.0], [5.243, 0.0, 0.586]])
+        assert np.allclose(positions, expected / bohr_in_angstrom())
+        assert alphas == pytest.approx([9.718, 0.5, 9.718, 0.5])
+        assert owners == [0, 0, 1, 1]
+
+        errors = [
+            ([oxygen], 'residue HOH_pe has 3 atoms, but 1 polarizabilities'),
+            ([oxygen, no_hydrogen, no_hydrogen, no_hydrogen],
+             'residue HOH_pe has 3 atoms, but 4 polarizabilities'),
+            ([oxygen + '  1', hydrogen],
+             'residue HOH_pe: either all or none of its polarizability '
+             'lines give an atom index'),
+            ([hydrogen + '  1'], 'line 1: atom 1 of residue HOH_pe is not H'),
+            ([oxygen + '  4'], 'line 1: atom index 4 outside 1..3'),
+            ([oxygen + '  0'], 'line 1: atom index 0 outside 1..3'),
+            ([hydrogen + '  3', oxygen + '  1'],
+             'line 2: atom indices of residue HOH_pe must increase'),
+            ([oxygen + '  one'], "line 1: invalid atom index 'one'"),
+        ]
+        for polarizabilities, message in errors:
+            with pytest.raises(ValueError, match=message):
+                read(polarizabilities)
 
     @pytest.mark.parametrize('ri', [False, True])
     @pytest.mark.parametrize('potfile_storage', ['file', 'string'])

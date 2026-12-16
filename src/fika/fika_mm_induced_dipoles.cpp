@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -28,6 +28,7 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
 //  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 //  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+//  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "fika_mm_induced_dipoles.hpp"
 
@@ -47,6 +48,14 @@ namespace {
 
 [[noreturn]] void fail(const std::string& reason) {
   throw std::invalid_argument("fika::solve_induced_dipoles: " + reason);
+}
+
+/// A NaN residual would otherwise pass the convergence test (std::max drops NaN) and a NaN
+/// curvature would be reported as a polarization catastrophe.
+[[noreturn]] void non_finite() {
+  throw std::runtime_error(
+      "fika::solve_induced_dipoles: non-finite residual or p . B p (a non-finite field or dipole "
+      "coupling)");
 }
 
 using Vector = std::vector<Point3D<double>>;
@@ -93,6 +102,9 @@ auto norms(const Vector& r) -> ResidualNorms {
   double largest = 0.0;
   for (const auto& v : r) {
     const double s = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (!std::isfinite(s)) {
+      non_finite();
+    }
     squares.add(s);
     largest = std::max(largest, s);
   }
@@ -185,6 +197,9 @@ auto solve_induced_dipoles(const PolarizableSites& sites, std::span<const Point3
     Vector bg(n);
     apply_b(g, bg);
     const double gbg = dot(g, bg);
+    if (!std::isfinite(gbg)) {
+      non_finite();
+    }
     if (!(gbg > 0.0)) {
       not_positive_definite();
     }
@@ -227,6 +242,9 @@ auto solve_induced_dipoles(const PolarizableSites& sites, std::span<const Point3
       apply_b(p, q);
       ++result.iterations;
       const double curvature = dot(p, q);
+      if (!std::isfinite(curvature)) {
+        non_finite();
+      }
       if (!(curvature > 0.0)) {
         not_positive_definite();
       }

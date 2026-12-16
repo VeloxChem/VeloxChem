@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -1046,25 +1046,6 @@ class MMForceFieldGenerator:
         self.scan_geometries[i] = new_scan_geometries
 
     @staticmethod
-    def get_gaff_data_lines():
-        """
-        Reads GAFF data lines into a list.
-        """
-
-        from urllib.request import urlopen
-
-        openmmff_commit = 'b3e92a373c80bfb8fd791e4a72beafc035fcc722'
-        gaff_url = (
-            'https://raw.githubusercontent.com/openmm/openmmforcefields/' +
-            openmmff_commit + '/openmmforcefields/ffxml/amber/gaff/dat/' +
-            'gaff-2.11.dat')
-
-        with urlopen(gaff_url) as f_gaff:
-            content = f_gaff.read().decode('utf-8')
-
-        return content.splitlines()
-
-    @staticmethod
     def get_gaff_data_dict():
         """
         Gets GAFF data into a dictionary.
@@ -1175,9 +1156,12 @@ class MMForceFieldGenerator:
 
         if use_xml:
             ff_data_dict = self.get_gaff_data_dict()
-        elif self.force_field_data is None:
-            ff_data_lines = self.get_gaff_data_lines()
         else:
+            assert_msg_critical(
+                self.force_field_data is not None,
+                'MMForceFieldGenerator.create_topology: force_field_data ' +
+                'not set. Please set use_xml to True or provide ' +
+                'force_field_data.')
             with open(self.force_field_data, 'r') as ff_data:
                 ff_data_lines = ff_data.readlines()
 

@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -104,6 +104,20 @@ double getAtomicMassUnitInKg();
  @return the speed of light in vacuum.
  */
 double getSpeedOfLightInVacuumInSI();
+
+/**
+ Gets vacuum electric permittivity in SI.
+
+ @return the vacuum electric permittivity.
+ */
+double getVacuumElectricPermittivityInSI();
+
+/**
+ Gets the atomic unit of the electric polarizability in SI.
+
+ @return the atomic unit of the electric polarizability.
+ */
+double getAtomicUnitOfElectricPolarizabilityInSI();
 
 /**
  Gets Avogadro constant.

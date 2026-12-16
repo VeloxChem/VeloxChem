@@ -129,11 +129,11 @@ first. `compare.py` exits with 1 when a result fails or a row has a problem.
 - the exit code, the wall time of each repetition, and the peak resident set
   size (the largest process on this host: with `mpirun`, the largest rank);
 - the results, from the final h5 file where it holds them (SCF energy,
-  excitation energies, oscillator and TPA strengths, TPA cross sections,
+  excitation energies, oscillator, TPA and 3PA strengths, TPA cross sections,
   linear response functions, C6, harmonic frequencies and IR intensities,
   optimization energies and steps) and from the output where it does not (the
-  last molecular gradient, the 3PA strengths, the SHG beta, the THG gamma, the
-  polarizability gradient). Transition moments are not recorded: their sign
+  last molecular gradient, the SHG beta, the THG gamma, the polarizability
+  gradient). Transition moments are not recorded: their sign
   follows the phase of the response vectors;
 - the solver stages, iterations and times the output prints, and its warnings;
 - the RI flags of the SCF (`ri`, `ri_jk`, `ri_coulomb`, `ri_fallback`).
@@ -176,14 +176,3 @@ when its molecule can be published; others are run from a directory elsewhere
 | `noradrenaline.xyz` | noradrenaline, C8H11NO3 | 23 |
 | `guanine-2.xyz` | a guanine dimer, C12H14N10O2 | 38 |
 | `tagrisso.xyz` | osimertinib | 70 |
-
-Their sources are not recorded.
-
-## History
-
-The scripts, data and notes that measured the SIMD integral and RI drivers
-during their development (`BENCHMARKS.md`, `benchmarks/scripts/`,
-`benchmarks/data/`) were removed after commit `150f4f5a26`. They describe the
-code as it was in September 2026, compare paths that no longer exist
-(conventional and direct RI-JK), and set driver attributes that were renamed
-or removed. Read them with `git show 150f4f5a26:BENCHMARKS.md`.

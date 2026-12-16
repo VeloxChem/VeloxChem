@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -42,9 +42,10 @@ from .riresponse import lend_ri
 from .rijkresponse import initialize_ri_jk
 from .rijkresponse import ri_jk_general_factors
 from .veloxchemlib import (mpi_master, bohr_in_angstrom, hartree_in_ev,
+                           hartree_in_inverse_nm, hartree_in_wavenumber,
                            fine_structure_constant, speed_of_light_in_vacuum_in_SI)
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
@@ -56,6 +57,9 @@ from .checkpoint import (check_distributed_focks, read_distributed_focks,
                          write_distributed_focks)
 from .lreigensolver import LinearResponseEigenSolver
 from .firstorderprop import FirstOrderProperties
+from .resultsio import write_results_to_hdf5
+from .errorhandler import assert_msg_critical
+from .spectrumplot import plot_threepa_transition_spectrum
 
 
 class ThreePATransitionDriver(NonlinearSolver):
@@ -105,6 +109,31 @@ class ThreePATransitionDriver(NonlinearSolver):
             'nstates': ('int', 'number of excited states'),
         })
 
+    def _write_final_hdf5(self, fname, results):
+        """
+        Writes 3PA transition results to the specified HDF5 file.
+
+        :param fname:
+            Name of the HDF5 file.
+        :param results:
+            The results dictionary returned by compute().
+        """
+
+        if not fname:
+            return
+
+        fpath = Path(fname)
+        if fpath.suffix != '.h5':
+            fpath = fpath.with_suffix('.h5')
+
+        if not fpath.is_file():
+            return
+
+        write_results_to_hdf5(str(fpath),
+                              'rsp',
+                              results,
+                              value_label='response result')
+
     def update_settings(self, rsp_dict, method_dict=None):
         """
         Updates response and method settings
@@ -132,23 +161,29 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def compute(self, molecule, ao_basis, scf_results):
         """
-        Computes a quadratic response function.
+        Computes the 3PA transition moments and strengths.
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary containing the 3PA transition results on the master
+            rank, and None on the other ranks.
         """
 
         if self.norm_thresh is None:
             self.norm_thresh = self.conv_thresh * 1.0e-6
         if self.lindep_thresh is None:
             self.lindep_thresh = self.conv_thresh * 1.0e-6
+
+        # The transition moments are residues of the undamped response.
+        assert_msg_critical(
+            self.damping == 0.0,
+            f'{type(self).__name__}: damping should be zero')
 
         # check molecule
         molecule_sanity_check(molecule, 'restricted', type(self).__name__)
@@ -174,7 +209,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         })
 
         if self.rank == mpi_master():
-            self.print_header()
+            self._print_header('3PA Transition Driver Setup')
 
         start_time = time.time()
 
@@ -194,7 +229,7 @@ class ThreePATransitionDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
@@ -215,27 +250,29 @@ class ThreePATransitionDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
+                # Nonlinear response uses r instead of mu as the dipole operator
                 if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
-        # NOTE: the B vectors are formed before the solvers this driver drives
-        # are made and lent to each of them (riresponse.lend_ri), rather than
-        # formed by each. The integral setup in compute_cubic_components
-        # uses them again. Not gated on _uses_ri_jk(), for the reason given
-        # in _init_eri.
-        # NOTE: before the RI-JK B vectors or the RI-J integrals are set up,
-        # which keep back from what they may hold the smallest batch of the
-        # nonlinear Fock builds.
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
         self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
 
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_cubic_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
         if self.ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, ao_basis)
 
@@ -247,8 +284,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb', 'ri_jk',
-            'ri_auxiliary_basis'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         ]
 
         for key in rpa_keywords:
@@ -277,8 +313,6 @@ class ThreePATransitionDriver(NonlinearSolver):
         freqs = [-1/3 * a for a in rpa_results['eigenvalues']]
         freqs_for_response_vectors = freqs + [0.0]
 
-        # print("freqs_for_response_vectors", freqs_for_response_vectors)
-
         # Storing the dipole integral matrices used for the X[2] and
         # A[2] contractions in MO basis
 
@@ -306,8 +340,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb', 'ri_jk',
-            'ri_auxiliary_basis'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
@@ -333,6 +366,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                                                  scf_results, molecule, ao_basis,
                                                  profiler, Xf)
 
+        self.ostream.print_blank()
         valstr = '*** Time spent in 3PA response calculation: '
         valstr += '{:.2f} sec ***'.format(time.time() - start_time)
         self.ostream.print_header(valstr)
@@ -341,45 +375,65 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
-        # NOTE: the RI memory check of this driver's own Fock builds; the
-        # solvers it drives print their own.
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
         self._print_ri_memory_check()
 
         self._release_freed_memory()
 
         if self.rank == mpi_master():
+            # add OPA results
             ret_dict.update({
                 'oscillator_strengths': oscillator_strengths,
                 'elec_trans_dipoles': elec_trans_dipoles,
                 'excitation_details': excitation_details,
             })
 
+            # add rsp type
+            ret_dict.update({'rsp_type': '3pa_transition'})
+
+            self.print_results(ret_dict)
+
+            if self.filename is not None:
+                self._write_final_hdf5(self.filename, ret_dict)
+
         return ret_dict
 
     def compute_cubic_components(self, Focks, freqs, X, d_a_mo, Nx, scf_results,
                                  molecule, ao_basis, profiler, Xf):
         """
-        Computes all the relevent terms to compute a general quadratic response function
+        Computes the 3PA transition moments and strengths from the residue
+        of the cubic response function.
 
-        :param freqparis:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            first complex response solver.
+        :param freqs:
+            The frequencies of the first-order response vectors, -w_f/3 for
+            each excited state f.
         :param X:
-            A dictonary of matricies containing all the property integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
-        :param kX:
-            A dictonary containing all the response matricies
+        :param Nx:
+            A dictionary containing all the first-order response vectors in
+            distributed form
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictionary containing all the relevent terms for quadratic response
+            A dictionary of the photon energies, transition moments, 3PA
+            strengths and ground-state dipole moment on the master rank; None
+            on the other ranks.
         """
 
         if self.rank == mpi_master():
@@ -401,7 +455,8 @@ class ThreePATransitionDriver(NonlinearSolver):
         dft_dict = self._init_dft(molecule, scf_results)
 
         # computing all compounded first-order densities
-        first_order_dens, second_order_dens, third_order_dens = self.get_densities(freqs, Nx, mo, nocc, norb, Xf)
+        (first_order_dens, second_order_dens, third_order_dens,
+         ri_jk_factors) = self.get_densities(freqs, Nx, mo, nocc, norb, Xf)
 
         profiler.check_memory_usage('Densities')
 
@@ -414,8 +469,13 @@ class ThreePATransitionDriver(NonlinearSolver):
         })
 
         fock_dict = self.get_fock_dict(freqs, first_order_dens,
-                                       second_order_dens, third_order_dens, F0, mo, molecule,
-                                       ao_basis, eri_dict, dft_dict, fock_profiler)
+                                       second_order_dens, third_order_dens, F0,
+                                       mo, molecule, ao_basis, eri_dict,
+                                       dft_dict, ri_jk_factors, fock_profiler)
+
+        # The first-pass factors are not used again; let go of them before
+        # the second complex response solve (get_nxy).
+        del ri_jk_factors
 
         fock_profiler.end(self.ostream)
 
@@ -425,8 +485,10 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         Nxy, f_xy = self.get_nxy(freqs, Nx, fock_dict, Focks, nocc, norb, d_a_mo, X, molecule, ao_basis, scf_results,Xf)
 
-        # Needs tgo be fixed
-        density_list1_two, density_list2_two = self.get_densities_II(freqs, Nx, Nxy, mo, nocc, norb,Xf)
+        # Needs to be fixed
+        (density_list1_two, density_list2_two,
+         ri_jk_factors_two) = self.get_densities_II(freqs, Nx, Nxy, mo, nocc,
+                                                    norb, Xf)
 
         fock_profiler_two = Profiler({
             'timing': self.timing,
@@ -435,8 +497,12 @@ class ThreePATransitionDriver(NonlinearSolver):
             'memory_tracing': self.memory_tracing,
         })
 
-        # Needs tgo be fixed
-        fock_dict_two = self.get_fock_dict_II(freqs, density_list1_two,density_list2_two, F0, mo,molecule, ao_basis, eri_dict,dft_dict, fock_profiler_two)
+        # Needs to be fixed
+        fock_dict_two = self.get_fock_dict_II(freqs, density_list1_two,
+                                              density_list2_two, F0, mo,
+                                              molecule, ao_basis, eri_dict,
+                                              dft_dict, ri_jk_factors_two,
+                                              fock_profiler_two)
 
         fock_profiler_two.end(self.ostream)
 
@@ -534,84 +600,65 @@ class ThreePATransitionDriver(NonlinearSolver):
                             # State indices remain unique for nearly degenerate roots.
                             T_tensors[(f"{a_comp}{b_comp}{c_comp}", w_ind)] = T_abc
 
-        # diagonalized_tensors = {}
-
-        # if self.rank == mpi_master():
-        #     for key, tensor in M_tensors.items():
-        #         eigvals, eigvecs = np.linalg.eigh(tensor)
-        #         diagonalized_tensors[key] = np.diag(eigvals)
-
-        self.ostream.print_blank()
-        w_str = 'Summary of Three-photon Absorption'
-        self.ostream.print_header(w_str)
-        self.ostream.print_header('=' * (len(w_str) + 2))
-        self.ostream.print_blank()
-
-        # EXPERIMENTAL/UNVALIDATED 3PA conversion: do not report cross sections.
-        # Standard GM units apply to 2PA, not 3PA.
-        # a0 in cm, c in cm/s, gamma (0.1 eV) in au
-        alpha = fine_structure_constant()
-        a0 = bohr_in_angstrom() * 1.0e-8
-        c = speed_of_light_in_vacuum_in_SI() * 100.0
-        gamma = 0.1 / hartree_in_ev()
-        # TODO: double check au2gm for 3PA
-        au2gm = (4.0 * np.pi**3 * alpha * a0**8) / (3.0 * c**2 * gamma) * 1.0e+50
-
         if self.rank == mpi_master():
-            tpa_strengths = {'linear': {}, 'circular': {}}
-            tpa_cross_sections = {'linear': {}, 'circular': {}}
+            T_tensors_np = np.zeros((len(freqs), 3, 3, 3), dtype='complex128')
+            for (abc, w_ind), T_abc in T_tensors.items():
+                i, j, k = ('xyz'.index(comp) for comp in abc)
+                T_tensors_np[w_ind, i, j, k] = T_abc
 
-            for w_ind, w in enumerate(freqs):
+            abs_tol = 1.0e-10
+            rel_tol = 1.0e-8
+            for w_ind in range(len(freqs)):
+                real_norm = np.linalg.norm(T_tensors_np[w_ind].real)
+                imag_norm = np.linalg.norm(T_tensors_np[w_ind].imag)
+                assert_msg_critical(
+                    imag_norm <= abs_tol + rel_tol * real_norm,
+                    f'{type(self).__name__}: unexpected imaginary part in '
+                    f'3PA transition tensor for excited state {w_ind} '
+                    f'(||Im||_F = {imag_norm:.3e}, '
+                    f'||Re||_F = {real_norm:.3e}, '
+                    f'abs_tol = {abs_tol:.1e}, rel_tol = {rel_tol:.1e})')
+
+            T_tensors_np = T_tensors_np.real.copy()
+
+            tpa_strengths_np = {'linear': [], 'circular': []}
+
+            for w_ind in range(len(freqs)):
                 Df = 0.0
                 Dg = 0.0
-                for i in 'xyz':
-                    for j in 'xyz':
-                        for k in 'xyz':
-                            Tiij = T_tensors[(f"{i}{i}{j}", w_ind)]
-                            Tkkj = T_tensors[(f"{k}{k}{j}", w_ind)]
-                            Tijk = T_tensors[(f"{i}{j}{k}", w_ind)]
+                for i in range(3):
+                    for j in range(3):
+                        for k in range(3):
+                            Tiij = T_tensors_np[w_ind, i, i, j]
+                            Tkkj = T_tensors_np[w_ind, k, k, j]
+                            Tijk = T_tensors_np[w_ind, i, j, k]
 
-                            Df += (Tiij * Tkkj).real
-                            Dg += (Tijk * Tijk).real
+                            Df += Tiij * Tkkj
+                            Dg += Tijk * Tijk
                 Df /= 35.0
                 Dg /= 35.0
 
                 D_linear = 2.0 * Dg + 3.0 * Df
                 D_circular = 5.0 * Dg - 3.0 * Df
 
-                tpa_strengths['linear'][w_ind] = D_linear
-                tpa_strengths['circular'][w_ind] = D_circular
+                tpa_strengths_np['linear'].append(D_linear)
+                tpa_strengths_np['circular'].append(D_circular)
 
-                # TODO: double check 3PA cross-sections
-
-                # Cross-section conversion is not validated or reported yet.
-                # w is negative here; use positive photon energy in the cube.
-                tpa_cross_sections['linear'][w_ind] = au2gm * (-w)**3 * D_linear
-                tpa_cross_sections['circular'][w_ind] = au2gm * (-w)**3 * D_circular
+            tpa_strengths_np['linear'] = np.array(tpa_strengths_np['linear'])
+            tpa_strengths_np['circular'] = np.array(tpa_strengths_np['circular'])
 
             profiler.check_memory_usage('End of 3PA')
 
-            # a_target, b_target, c_target = 'z', 'z', 'y'
-
-            # for key, value in debugg_dict.items():
-            #    if isinstance(key, tuple) and len(key) == 3:
-            #        abc, w, T = key
-            #        if abc == f"{a_target}{b_target}{c_target}":
-            #            print(f"{key}: {value}")
-
             ret_dict = {
-                'photon_energies': [float(-w) for w in freqs],
-                'transition_moments': T_tensors,
-                # 'cross_sections': tpa_cross_sections,
-                '3pa_strengths': tpa_strengths,
+                'photon_energies': np.array([float(-w) for w in freqs]),
+                'transition_moments': T_tensors_np,
+                '3pa_strengths': tpa_strengths_np,
                 'ground_state_dipole_moments':scf_prop.get_property('dipole moment')
             }
 
-            self._print_results(ret_dict)
-
             return ret_dict
         else:
-            return None, None, None, None
+            return None
 
     def get_es4(self, wi, N, fo, fo2, nocc, norb, D0,Xf):
         """
@@ -619,21 +666,26 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
-        :param kXY:
-            A dict of the two index response matrices
+        :param N:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param D0:
+            The SCF density in MO basis
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            The dictionaries of the E[4] and the S[4] contractions, on the
+            master rank.
         """
 
         e4_vec = {}
@@ -810,23 +862,39 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def get_nxy(self, freqs, Nx, fo, fo2, nocc, norb, d_a_mo, X, molecule,ao_basis, scf_results,Xf):
         """
-        Computed NXY
+        Computes the two index response vectors (Nxy) with a second complex
+        response solver.
 
-        :param wi:
+        :param freqs:
             A list of freqs
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param d_a_mo:
+            The SCF density in MO basis
+        :param X:
+            A dictionary of matrices containing all the property integrals
+        :param molecule:
+            The molecule.
+        :param ao_basis:
+            The AO basis.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of E[4], S[4], R[4] tensor contractions.
+            The two index response vectors and their Fock matrices, from the
+            second complex response solver.
         """
         # We need N_xf, N_yf, N_zf
 
@@ -962,8 +1030,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb', 'ri_jk',
-            'ri_auxiliary_basis'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
@@ -986,14 +1053,14 @@ class ThreePATransitionDriver(NonlinearSolver):
 
     def get_densities_II(self, freq, N, N2, mo, nocc, norb,Xf):
         """
-        Computes the  densities needed for the Fock matrices.
+        Computes the densities needed for the second nonlinear Fock matrices.
 
-        :param freqtriples:
-            A list of the frequency triples
-        :param Nx:
-            A dictonary with all the first-order response vectors in
+        :param freq:
+            A list of the frequencies
+        :param N:
+            A dictionary with all the first-order response vectors in
             distributed form
-        :param Nxy:
+        :param N2:
             A dict of the two index response vectors in distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -1001,21 +1068,26 @@ class ThreePATransitionDriver(NonlinearSolver):
             Number of occupied orbitals
         :param norb:
             Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A list of tranformed compounded densities
+            The one-time and two-time transformed compounded densities as
+            distributed arrays, and the RI-JK factors of the two-time ones
+            (None where they are not used, or away from the master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
 
-        # NOTE: the factors of the densities which reach the Fock build. Only the
+        # The factors of the densities which reach the Fock build. Only the
         # two-time perturbed ones are built from here, so this is the one set of
         # the general shape and not the two of the pass before.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w_ind, w in enumerate(freq):
 
@@ -1053,14 +1125,14 @@ class ThreePATransitionDriver(NonlinearSolver):
                 kxz = self.complex_lrvec2mat(Nxz, nocc, norb)
                 kyz = self.complex_lrvec2mat(Nyz, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
                 Dz = self.commut_mo_density(kz, nocc)
                 Df = self.commut_mo_density(kf, nocc)
 
-                # create the second-order two indexed densities #
+                # create the second-order two-indexed densities
 
                 Dfx = self.commut_mo_density(kfx, nocc)
                 Dfy = self.commut_mo_density(kfy, nocc)
@@ -1073,7 +1145,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dxz = self.commut_mo_density(kxz, nocc)
                 Dyz = self.commut_mo_density(kyz, nocc)
 
-                # create the second-order three indexed densities #
+                # create the second-order three-indexed densities
 
                 Dx_fx = self.commut(kx, Dfx)
                 Dfx_x = self.commut(kfx, Dx)
@@ -1124,9 +1196,9 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Df_yz = self.commut(kf, Dyz)
                 Dyz_f = self.commut(kyz, Df)
 
-                # NOTE: named in the molecular orbitals rather than transformed
-                # where they are formed, so that the factors below and the
-                # matrices are the one expression and cannot drift apart.
+                # Named in the molecular orbitals rather than transformed where
+                # they are formed, so that the factors below and the matrices
+                # come from the one expression.
 
                 # xx
                 # 0.5 * fxfx.T + 0.5 * fxfx.T + 0.5 * ffxx.T
@@ -1152,16 +1224,16 @@ class ThreePATransitionDriver(NonlinearSolver):
                 # 0.5 * fyfz.T + 0.5 * fzyf.T + 0.5 * ffyz.T
                 mo_Dfyz = (Dy_fz + Dfz_y) + (Dz_fy + Dfy_z) + (Df_yz + Dyz_f)
 
-                # NOTE: the factors, in the order the columns are laid out below.
+                # The factors, in the order the columns are laid out below.
                 # The first-order densities beside them are there for the
                 # quadrature alone and no Fock matrix is asked of them.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for mat in (mo_Dfxx, mo_Dfyy, mo_Dfzz, mo_Dfxy, mo_Dfxz,
                                 mo_Dfyz):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[1].append(ra)
-                        self._ri_jk_factors[3].append(rb)
+                        ri_jk_factors[1].append(ra)
+                        ri_jk_factors[3].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -1235,7 +1307,7 @@ class ThreePATransitionDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_densities(self, freqs, Nx, mo, nocc, norb, Xf):
         """
@@ -1243,32 +1315,38 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param freqs:
             A list of the frequencies
-        :param kX:
-            A dictonary with all the first-order response matrices
+        :param Nx:
+            A dictionary with all the first-order response vectors in
+            distributed form
         :param mo:
             A matrix containing the MO coefficients
         :param nocc:
             Number of occupied orbitals
+        :param norb:
+            Number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            first_order_dens:
-             A list of first-order one-time tranformed compounded densities
-            second_order_dens:
-             A list of first-order two-time tranformed compounded densities
+            The first-order one-, two- and three-time transformed compounded
+            densities as distributed arrays, and the RI-JK factors of the two-
+            and three-time ones (None where they are not used, or away from
+            the master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
         distributed_density_3 = None
 
-        # NOTE: the factors of the two orders which reach the Fock build, kept
+        # The factors of the two orders which reach the Fock build, kept
         # apart as lists of the occupied and the virtual right factor. The
         # densities of this driver are real, so each of them is one factor and
         # not the two a complex one is carried by.
-        self._ri_jk_factors = None
+        ri_jk_factors = None
 
         if self.rank == mpi_master() and self._uses_ri_jk():
-            self._ri_jk_factors = {
+            ri_jk_factors = {
                 'left_occ': mo[:, :nocc],
                 'left_vir': mo[:, nocc:],
                 'second': ([], []),
@@ -1291,14 +1369,14 @@ class ThreePATransitionDriver(NonlinearSolver):
 
                 kf = LinearSolver.lrvec2mat(Nf, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
                 Dz = self.commut_mo_density(kz, nocc)
                 Df = self.commut_mo_density(kf, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 Dbfx = self.commut(kx, Df) + self.commut(kf, Dx)
                 Dbfy = self.commut(ky, Df) + self.commut(kf, Dy)
@@ -1310,7 +1388,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dbc_xz = self.commut(kx, Dz) + self.commut(kz, Dx)
                 Dbc_yz = self.commut(ky, Dz) + self.commut(kz, Dy)
 
-                # create the first order three indexed densities #
+                # create the first-order three-indexed densities
 
                 # xx
                 Dbcf_xx = self.commut(kx, Dbfx)  # bcd + bdc
@@ -1327,28 +1405,28 @@ class ThreePATransitionDriver(NonlinearSolver):
                 Dbcf_zz += self.commut(kz, Dbfz)  # cbd + cdb
                 Dbcf_zz += self.commut(kf, Dbc_zz)  # dbc + dcb
 
-                #  xy
+                # xy
                 Dbcf_xy = self.commut(kx, Dbfy)  # bcd + bdc
                 Dbcf_xy += self.commut(ky, Dbfx)  # cbd + cdb
                 Dbcf_xy += self.commut(kf, Dbc_xy)  # dbc + dcb
 
-                #  xz
+                # xz
                 Dbcf_xz = self.commut(kx, Dbfz)  # bcd + bdc
                 Dbcf_xz += self.commut(kz, Dbfx)  # cbd + cdb
                 Dbcf_xz += self.commut(kf, Dbc_xz)  # dbc + dcb
 
-                #  yz
+                # yz
                 Dbcf_yz = self.commut(ky, Dbfz)  # bcd + bdc
                 Dbcf_yz += self.commut(kz, Dbfy)  # cbd + cdb
                 Dbcf_yz += self.commut(kf, Dbc_yz)  # dbc + dcb
 
-                # NOTE: the factors, taken before the transformation to the
+                # The factors, taken before the transformation to the
                 # atomic orbitals and in the order the columns are laid out
                 # below. The two orders are collected apart because the array of
                 # each is cut with a stride of its own where there is a
                 # functional, and laid end to end where there is not, which is
                 # the order they are joined in at the call.
-                if self._ri_jk_factors is not None:
+                if ri_jk_factors is not None:
                     for name, mat in (('second', Dbfx), ('second', Dbfy),
                                       ('second', Dbfz), ('second', Dbc_xx),
                                       ('second', Dbc_yy), ('second', Dbc_zz),
@@ -1359,8 +1437,8 @@ class ThreePATransitionDriver(NonlinearSolver):
                                       ('third', Dbcf_yz)):
                         ra, rb = ri_jk_general_factors(
                             mo, nocc, np.real(mat))
-                        self._ri_jk_factors[name][0].append(ra)
-                        self._ri_jk_factors[name][1].append(rb)
+                        ri_jk_factors[name][0].append(ra)
+                        ri_jk_factors[name][1].append(rb)
 
                 # Density transformation from MO to AO basis
 
@@ -1447,16 +1525,22 @@ class ThreePATransitionDriver(NonlinearSolver):
             else:
                 distributed_density_3.append(dist_den_3_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2, distributed_density_3
+        return (distributed_density_1, distributed_density_2,
+                distributed_density_3, ri_jk_factors)
 
-    def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,molecule, ao_basis, eri_dict, dft_dict, profiler=None):
+    def get_fock_dict_II(self, wi, density_list1, density_list2, F0, mo,
+                         molecule, ao_basis, eri_dict, dft_dict,
+                         ri_jk_factors=None, profiler=None):
         """
-        Computes the Fock matrices for a cubic response function
+        Computes the second nonlinear Fock matrices for the 3PA transition
+        moments.
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1469,11 +1553,13 @@ class ThreePATransitionDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
         :param profiler:
             The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1502,7 +1588,7 @@ class ThreePATransitionDriver(NonlinearSolver):
                                                        key_freq_pairs)
             self.restart = self.comm.bcast(self.restart, mpi_master())
 
-        # examine checkpoint file for distributed Focks
+        # read or compute distributed Focks
 
         if self.restart:
             dist_focks = read_distributed_focks(fock_file, self.comm,
@@ -1514,12 +1600,12 @@ class ThreePATransitionDriver(NonlinearSolver):
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, dft_dict,
                     density_list1, density_list2, None, '3pa_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
             else:
                 dist_focks = self._comp_nlr_fock(
                     mo, molecule, ao_basis, 'real', eri_dict, None, None,
                     density_list2, None, '3pa_ii', profiler,
-                    dens_factors=self._ri_jk_factors)
+                    dens_factors=ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -1548,14 +1634,20 @@ class ThreePATransitionDriver(NonlinearSolver):
                       ao_basis,
                       eri_dict,
                       dft_dict=None,
+                      ri_jk_factors=None,
                       profiler=None):
         """
-        Computes the Fock matrices for a quadratic response function
+        Computes the first nonlinear Fock matrices for the 3PA transition
+        moments.
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
+        :param third_order_dens:
+            The first-order three-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -1568,9 +1660,13 @@ class ThreePATransitionDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -1628,19 +1724,21 @@ class ThreePATransitionDriver(NonlinearSolver):
         else:
             time_start_fock = time.time()
 
-            factors = self._ri_jk_factors
-
             if self._dft:
-                # NOTE: two arrays, each cut with a stride of its own, so the
+                # Two arrays, each cut with a stride of its own, so the
                 # factors go as the two sets they were collected as.
                 split = None
 
-                if factors is not None:
+                if ri_jk_factors is not None:
                     split = {
-                        'second': (factors['left_occ'], factors['second'][0],
-                                   factors['left_vir'], factors['second'][1]),
-                        'third': (factors['left_occ'], factors['third'][0],
-                                  factors['left_vir'], factors['third'][1]),
+                        'second': (ri_jk_factors['left_occ'],
+                                   ri_jk_factors['second'][0],
+                                   ri_jk_factors['left_vir'],
+                                   ri_jk_factors['second'][1]),
+                        'third': (ri_jk_factors['left_occ'],
+                                  ri_jk_factors['third'][0],
+                                  ri_jk_factors['left_vir'],
+                                  ri_jk_factors['third'][1]),
                     }
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
@@ -1656,15 +1754,17 @@ class ThreePATransitionDriver(NonlinearSolver):
 
                 density_list_23.append(third_order_dens, axis=1)
 
-                # NOTE: one array of the two orders laid end to end, cut with one
+                # One array of the two orders laid end to end, cut with one
                 # stride, so the factors are one set joined in the same order.
                 joined = None
 
-                if factors is not None:
-                    joined = (factors['left_occ'],
-                              factors['second'][0] + factors['third'][0],
-                              factors['left_vir'],
-                              factors['second'][1] + factors['third'][1])
+                if ri_jk_factors is not None:
+                    joined = (ri_jk_factors['left_occ'],
+                              ri_jk_factors['second'][0] +
+                              ri_jk_factors['third'][0],
+                              ri_jk_factors['left_vir'],
+                              ri_jk_factors['second'][1] +
+                              ri_jk_factors['third'][1])
 
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real', eri_dict,
@@ -1694,20 +1794,30 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         :param wi:
             A list of freqs
-        :param kX:
-            A dict of the single index response matricies
+        :param Nx:
+            A dict of the single index response vectors in distributed form
+        :param N_xy:
+            A dict of the two index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the first complex response solver
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of response solver
+            A dictionary of transformed Fock matrices from get_fock_dict_II
+        :param fo3:
+            A dictionary of transformed Fock matrices of the two index
+            response vectors, from the second complex response solver
+            (get_nxy)
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
+        :param Xf:
+            The excitation vectors of the states from the linear response
+            eigensolver, scaled by -1/sqrt(2), keyed by state index.
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for QRF
+            A dictionary of the E[3] contractions for the 3PA transition
+            moments, on the master rank
         """
 
         e3vec = {}
@@ -1850,146 +1960,292 @@ class ThreePATransitionDriver(NonlinearSolver):
 
         return e3vec
 
-    def print_header(self):
+    def _print_summary(self, rsp_results, max_states=None):
         """
-        Prints QRF setup header to output stream.
+        Prints a compact summary of 3PA transition results.
+
+        :param rsp_results:
+            A dictionary containing the results of response calculation.
+        :param max_states:
+            Optional maximum number of states to print.
         """
+
+        width = 92
+        freqs = rsp_results['photon_energies']
+        linear_strengths = rsp_results['3pa_strengths']['linear']
+        circular_strengths = rsp_results['3pa_strengths']['circular']
+        oscillator_strengths = rsp_results['oscillator_strengths']
+
+        num_states = len(freqs)
+        if max_states is None:
+            states_to_print = num_states
+        else:
+            assert_msg_critical(
+                isinstance(max_states, int) and max_states > 0,
+                f'{type(self).__name__}.print_results: max_states should be a positive integer.'
+            )
+            states_to_print = min(num_states, max_states)
 
         self.ostream.print_blank()
-
-        title = 'Quadratic Response Driver Setup'
+        title = '3PA Transition Summary'
         self.ostream.print_header(title)
-        self.ostream.print_header('=' * (len(title) + 2))
-        self.ostream.print_blank()
+        self.ostream.print_header('-' * width)
 
-        width = 50
+        header = '{:>7s} {:>16s} {:>22} {:>22} {:>18}'.format(
+            'State', 'Photon Energy', '3PA Str. (Linear)', '3PA Str. (Circular)', 'OPA Osc. Str.')
+        self.ostream.print_header(header.ljust(width))
+        self.ostream.print_header('-' * width)
 
-        cur_str = 'ERI Screening Threshold         : {:.1e}'.format(
-            self.eri_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Convergance Threshold           : {:.1e}'.format(
-            self.conv_thresh)
-        self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Max. Number of Iterations       : {:d}'.format(self.max_iter)
-        self.ostream.print_header(cur_str.ljust(width))
-        self.ostream.print_header(cur_str.ljust(width))
+        for state_ind in range(states_to_print):
+            line = '{:>7d} {:>13.6f} eV'.format(
+                state_ind + 1, freqs[state_ind] * hartree_in_ev())
+            line += format_float(linear_strengths[state_ind], 23, 6)
+            line += format_float(circular_strengths[state_ind], 23, 6)
+            line += ' {:>18.4f}'.format(oscillator_strengths[state_ind])
+            self.ostream.print_header(line.ljust(width))
+
+        if states_to_print < num_states:
+            self.ostream.print_blank()
+            line = f'... {num_states - states_to_print} additional state(s) omitted.'
+            self.ostream.print_header(line.ljust(width))
 
         self.ostream.print_blank()
         self.ostream.flush()
 
-    def _print_component(self, value, width):
+    def _print_moments(self, rsp_results):
         """
-        Prints QRF component.
-
-        :param value:
-            The complex value
-        :param width:
-            The width for the output
-        """
-
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'x', value[0][0].real, value[0][1].real, value[0][2].real)
-        self.ostream.print_header(w_str.ljust(width))
-
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'y', value[1][0].real, value[1][1].real, value[1][2].real)
-        self.ostream.print_header(w_str.ljust(width))
-
-        w_str = '{:>12s}{:20.9f} {:20.9f} {:20.9f}'.format(
-            'z', value[2][0].real, value[2][1].real, value[2][2].real)
-        self.ostream.print_header(w_str.ljust(width))
-
-    def _print_results(self, rsp_results):
-        """
-        Prints the results of 3PA calculation for a rank-3 tensor in three separate tables.
+        Prints Cartesian 3PA transition moments.
 
         :param rsp_results:
-            A dictionary containing the results of the response calculation.
+            A dictionary containing the results of response calculation.
         """
 
-        width = 82
+        width = 92
+
         freqs = rsp_results['photon_energies']
         T_tensors = rsp_results['transition_moments']
 
-        self.ostream.print_header('Three-Photon Absorption (3PA) Transition Moments (a.u.)')
+        self.ostream.print_blank()
+        title = 'Components of 3PA Transition Moments (a.u.)'
+        self.ostream.print_header(title)
 
-        # State indices (rather than rounded frequencies) define tensor rows.
+        # The components with indices i <= j <= k, in two tables of five.
+        labels = [a + b + c for a in 'xyz' for b in 'xyz' for c in 'xyz'
+                  if a <= b <= c]
 
-        xyz_triples = [f'{x}{y}{z}'
-                       for i, x in enumerate('xyz')
-                       for j, y in enumerate('xyz')
-                       for k, z in enumerate('xyz')
-                       if (i <= j and j <= k)]
+        for group in [labels[:5], labels[5:]]:
+            self.ostream.print_header('-' * width)
 
-        tensor_labels_groups = [xyz_triples[:5], xyz_triples[5:]]
-
-        for tensor_labels in tensor_labels_groups:
-            self.ostream.print_blank()
-
-            # Create header with proper spacing
-            header_format = '{:<7s} {:>11s}    ' + ' '.join(
-                ['{:>11s}' for x in range(len(tensor_labels))])
-            header_str = header_format.format('State', 'Ex.Energy', *tensor_labels)
-            self.ostream.print_header(header_str)
-
-            # Print a separator line with correct spacing
-            self.ostream.print_header('-' * len(header_str))
+            title = '  {:<9s}{:>13s}'.format('State', 'Photon Energy')
+            for label in group:
+                title += ' {:>11s}'.format(f'T{label}  ')
+            self.ostream.print_header(title.ljust(width))
+            self.ostream.print_header('-' * width)
 
             for w_ind, w in enumerate(freqs):
-                row_values = [f'  {w_ind + 1:<5d}', f'{3 * w * hartree_in_ev():>11.5f} eV']
-
-                for label in tensor_labels:
-                    tensor_key = (label, w_ind)
-
-                    if tensor_key in T_tensors:
-                        row_values.append(f'{T_tensors[tensor_key].real:11.4f}')
-                    else:
-                        row_values.append(f'{"N/A":>11s}')
-
-                self.ostream.print_header(' '.join(row_values))  # Print row data
-
-        tpa_strengths = rsp_results['3pa_strengths']
-        # tpa_cross_sections = rsp_results['cross_sections']
+                exec_str = '{:7d}   '.format(w_ind + 1)
+                exec_str += '{:11.6f} eV'.format(w * hartree_in_ev())
+                for label in group:
+                    i, j, k = ('xyz'.index(comp) for comp in label)
+                    exec_str += format_float(T_tensors[w_ind][i, j, k], 12, 4)
+                self.ostream.print_header(exec_str.ljust(width))
+            self.ostream.print_blank()
 
         self.ostream.print_blank()
-        self.ostream.print_blank()
+        self.ostream.flush()
 
-        # title = '3PA Strength and Cross-Section (Linear Polarization)'
-        title = '3PA Strength (Linear Polarization)'
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
+    def print_results(self, rsp_results, section='all', max_states=None):
+        """
+        Prints the results of 3PA transition calculation.
 
-        title = '{:<12s}{:>11s}{:>27s}'.format(
-            'State', 'Ex.Energy', '3PA strength    ')
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
+        :param rsp_results:
+            A dictionary containing the results of response calculation.
+        :param section:
+            Section label.
+        :param max_states:
+            Optional maximum number of states to print in summary mode.
+        """
 
-        for w_ind, w in enumerate(freqs):
-            exec_str = '  {:<4d}'.format(w_ind + 1)
-            exec_str += '{:15.6f} eV'.format(3 * w * hartree_in_ev())
-            exec_str += '{:20.6f} a.u.'.format(tpa_strengths['linear'][w_ind])
-            # Cross-section conversion requires independent validation.
-            self.ostream.print_header(exec_str)
+        section = section.lower()
+        assert_msg_critical(
+            section in ['summary', 'moments', 'all'],
+            f'{type(self).__name__}.print_results: Invalid section label.')
 
-        self.ostream.print_blank()
-        self.ostream.print_blank()
+        if section == 'all':
+            self.ostream.print_blank()
+            title = 'Summary of Three-photon Absorption'
+            self.ostream.print_header(title)
+            self.ostream.print_header('=' * (len(title) + 2))
+            self.ostream.print_blank()
 
-        # title = '3PA Strength and Cross-Section (Circular Polarization)'
-        title = '3PA Strength (Circular Polarization)'
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        title = '{:<12s}{:>11s}{:>27s}'.format(
-            'State', 'Ex.Energy', '3PA strength    ')
-        self.ostream.print_header(title)
-        self.ostream.print_header('-' * width)
-
-        for w_ind, w in enumerate(freqs):
-            exec_str = '  {:<4d}'.format(w_ind + 1)
-            exec_str += '{:15.6f} eV'.format(3 * w * hartree_in_ev())
-            exec_str += '{:20.6f} a.u.'.format(tpa_strengths['circular'][w_ind])
-            # Cross-section conversion requires independent validation.
-            self.ostream.print_header(exec_str)
-        self.ostream.print_blank()
+        if section in ['summary', 'all']:
+            self._print_summary(rsp_results, max_states=max_states)
+        if section in ['moments', 'all']:
+            self._print_moments(rsp_results)
 
         self.ostream.flush()
+
+    def plot_spectrum(self,
+                      rsp_results,
+                      x_data=None,
+                      x_unit='ev',
+                      broadening_value=(1000.0 / hartree_in_wavenumber() *
+                                        hartree_in_ev()),
+                      broadening_unit='ev',
+                      polarization='linear',
+                      ax=None,
+                      show_sticks=True):
+        """
+        Plot the 3PA transition spectrum.
+
+        Cross sections are reported in units of
+        10^-80 cm^6 s^2 photon^-2. Stick strengths are in atomic units.
+
+        :param rsp_results:
+            A dictionary containing the results of the 3PA transition calculation.
+        :param x_data:
+            Optional incident photon-energy or wavelength grid. If None,
+            a default grid is constructed.
+        :param x_unit:
+           The unit of the x-axis data. Either 'au', 'ev' or 'nm'.
+        :param broadening_value:
+            The half-width at half-maximum in total excitation energy.
+        :param broadening_unit:
+            The unit of the broadening parameter. Either 'au' or 'ev'.
+        :param polarization:
+            Polarization channel for the cross sections and stick strengths.
+            Either 'linear' or 'circular'.
+        :param ax:
+            The matplotlib axis to plot on. If None, a new figure is created.
+        :param show_sticks:
+            If True, overlay 3PA strengths in atomic units on a secondary axis.
+
+        :return:
+            The matplotlib axis object when ``ax`` is provided, otherwise
+            ``None``.
+        """
+
+        assert_msg_critical(
+            x_unit.lower() in ['au', 'ev', 'nm'],
+            f'{type(self).__name__}.plot_spectrum: x_unit should be au, ev, or nm')
+        assert_msg_critical(
+            broadening_unit.lower() in ['au', 'ev'],
+            f'{type(self).__name__}.plot_spectrum: broadening_unit should be au or ev')
+
+        if x_data is None:
+            energies = np.asarray(rsp_results['photon_energies'], dtype=float)
+
+            gamma = (broadening_value if broadening_unit.lower() == 'au'
+                     else broadening_value / hartree_in_ev())
+            # get_spectrum takes the broadening as the HWHM in 3w, so the HWHM
+            # in photon energy is gamma / 3. At 10 HWHM from its center, a
+            # Lorentzian is 1/101 of its peak.
+            margin = 10.0 * gamma / 3.0
+            # A positive lower limit keeps the wavelengths finite.
+            xmin = max(0.01 * float(np.min(energies)),
+                       float(np.min(energies)) - margin)
+            xmax = float(np.max(energies)) + margin
+            x_data = np.linspace(xmin, xmax, 1000)
+
+            if x_unit.lower() == 'ev':
+                x_data = x_data * hartree_in_ev()
+            elif x_unit.lower() == 'nm':
+                x_data = 1.0 / (hartree_in_inverse_nm() * x_data[::-1])
+
+        spectrum = self.get_spectrum(rsp_results, x_data, x_unit,
+                                     broadening_value, broadening_unit,
+                                     polarization)
+        plotted_ax = plot_threepa_transition_spectrum(
+            rsp_results, spectrum, x_unit=x_unit, polarization=polarization,
+            ax=ax, show_sticks=show_sticks)
+
+        return plotted_ax if ax is not None else None
+
+    @staticmethod
+    def get_spectrum(rsp_results,
+                     x_data,
+                     x_unit,
+                     b_value,
+                     b_unit,
+                     polarization='linear'):
+        """
+        Gets the Lorentzian-broadened three-photon absorption spectrum.
+
+        The spectrum uses the single beam convention and a
+        Lorentzian line shape normalized in total excitation energy.
+
+        :param rsp_results:
+            A dictionary containing the results of the 3PA transition
+            calculation.
+        :param x_data:
+            The list or array of incident photon energies or wavelengths.
+        :param x_unit:
+            The unit of x values. Either 'au', 'ev', or 'nm'.
+        :param b_value:
+            The half-width at half-maximum in total excitation energy.
+        :param b_unit:
+            The unit of the broadening parameter. Either 'au' or 'ev'.
+        :param polarization:
+            Polarization channel for the 3PA strengths. Either 'linear' or
+            'circular'.
+
+        :return:
+            A dictionary containing ``x_data``, ``y_data``, ``x_label``, and
+            ``y_label``. The x and y values are returned as lists. Each y value
+            is the numerical cross section in units of
+            10^-80 cm^6 s^2 photon^-2; multiplying it by 10^-80 gives the
+            physical cross section in cm^6 s^2 photon^-2.
+        """
+
+        x_unit = x_unit.lower()
+        b_unit = b_unit.lower()
+        polarization = polarization.lower()
+        assert_msg_critical(
+            x_unit in ['au', 'ev', 'nm'],
+            'ThreePATransitionDriver.get_spectrum: x_unit should be au, ev or nm')
+        assert_msg_critical(
+            b_unit in ['au', 'ev'],
+            'ThreePATransitionDriver.get_spectrum: broadening unit should be au or ev')
+        assert_msg_critical(
+            polarization in ['linear', 'circular'],
+            'ThreePATransitionDriver.get_spectrum: polarization should be linear or circular')
+
+        x_data = np.asarray(x_data, dtype=float)
+        energies = np.asarray(rsp_results['photon_energies'], dtype=float)
+        strengths = np.asarray(rsp_results['3pa_strengths'][polarization],
+                               dtype=float)
+
+        if x_unit == 'au':
+            x_au = x_data
+            x_label = 'Photon energy [a.u.]'
+        elif x_unit == 'ev':
+            x_au = x_data / hartree_in_ev()
+            x_label = 'Photon energy [eV]'
+        else:
+            x_au = 1.0 / (hartree_in_inverse_nm() * x_data)
+            x_label = 'Wavelength [nm]'
+
+        gamma = b_value if b_unit == 'au' else b_value / hartree_in_ev()
+        alpha = fine_structure_constant()
+        a0_in_cm = bohr_in_angstrom() * 1.0e-8
+        c_in_cm_per_s = speed_of_light_in_vacuum_in_SI() * 100.0
+        # The molecular inputs are numerical atomic-unit values.
+        # Unit conversion: alpha**3 * a0**6 * t0**2 = alpha * a0**8 / c**2.
+        # Reporting unit: 10^-80 cm^6 s^2 photon^-2.
+        prefactor = (4.0 * np.pi**4 * alpha * a0_in_cm**8
+                     / (3.0 * c_in_cm_per_s**2) * 1.0e80)
+
+        y_data = np.zeros_like(x_au)
+        for energy, strength in zip(energies, strengths):
+            # Normalized in total excitation energy, with HWHM gamma.
+            line_shape = gamma / (
+                np.pi * ((3.0 * energy - 3.0 * x_au)**2 + gamma**2))
+            y_data += prefactor * x_au**3 * strength * line_shape
+
+        return {
+            'x_data': x_data.tolist(),
+            'y_data': y_data.tolist(),
+            'x_label': x_label,
+            'y_label': (r'3PA cross-section [$10^{-80}$ cm$^6$ s$^2$ '
+                        r'photon$^{-2}$]'),
+        }

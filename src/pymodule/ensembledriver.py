@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -31,6 +31,7 @@
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from pathlib import Path
+from copy import deepcopy
 from mpi4py import MPI
 import numpy as np
 import sys
@@ -48,6 +49,7 @@ from .cppsolver import ComplexResponseSolver
 from .spectrumaverager import SpectrumAverager
 from .ensembleparser import EnsembleParser
 from .embeddingpotfilewriter import EmbeddingPotfileWriter
+from .fikaembedding import fika_settings_from_input
 from .errorhandler import assert_msg_critical
 from .inputparser import parse_bool, parse_input, parse_seq_range
 
@@ -57,7 +59,7 @@ class EnsembleDriver:
     Implements ensemble calculations over a list of snapshots produced by
     :class EnsembleParser.
 
-    Each snapshot contains teh QM subsysem and (optionally) environment atoms.
+    Each snapshot contains the QM subsystem and (optionally) environment atoms.
     The driver can run, for each snapshot:
 
     - A SCF calculation (restricted or unrestricted)
@@ -72,9 +74,9 @@ class EnsembleDriver:
         The output stream.
 
     Instance variables:
-        - pe_models: Dictionary of available PE models (e.g., SEP, CP3).
+        - pe_models: Dictionary of available PE models (e.g., SEP, PSPC, CP3).
         - npe_models: Dictionary of available NPE models (e.g., tip3p, ff19sb).
-        - pe_model: Selected PE model dictctionary.
+        - pe_model: Selected PE model dictionary.
         - npe_model: Selected NPE model dictionary.
         - grid_level: The accuracy level of DFT grid.
         - xcfun: The XC functional.
@@ -91,12 +93,15 @@ class EnsembleDriver:
         """
         Initializes the ensemble driver.
 
-        PE (SEP/CP3) and NPE (TIP3P/ff19sb) parameter tables are read from the
-        ``database/environment_parameters`` directory.
+        PE (SEP/PSPC/CP3) and NPE (TIP3P/ff19sb) parameter tables are read
+        from the ``database/environment_parameters`` directory.
 
         See this reference, Figure 4, for a summary of
         an overview of SEP/CP3 parametrizations:
         https://doi.org/10.1021/acs.jctc.5c01719
+
+        PSPC is the polarizable SPC water model of Ahlstrom et al.:
+        https://doi.org/10.1080/00268978900102361
         """
         if comm is None:
             comm = MPI.COMM_WORLD
@@ -295,6 +300,7 @@ class EnsembleDriver:
         """
         basis_set = self.method_dict.get('basis')
         basis_path = self.method_dict.get('basis_path', '.')
+        use_ecp = self.method_dict.get('use_ecp', 'auto')
         if basis_set is None:
             raise ValueError(
                 "EnsembleDriver: missing 'basis' in @method settings.")
@@ -302,8 +308,11 @@ class EnsembleDriver:
         method_options = {
             key: val
             for key, val in self.method_dict.items()
-            if key not in {'basis', 'basis_path', 'pe_options'}
+            if key not in {'basis', 'basis_path', 'use_ecp', 'pe_options'}
         }
+
+        # the @pe group sets the fika embedding of every snapshot
+        pe_options = self.method_dict.get('pe_options') or None
 
         # Common method settings take precedence over explicit @scf/@response
         # settings.
@@ -333,6 +342,8 @@ class EnsembleDriver:
             property_options=property_options,
             potdir=self.output_dir,
             basis_path=basis_path,
+            use_ecp=use_ecp,
+            pe_options=pe_options,
         )
 
         if (self.spectrum_dict and results.get("rsp_all") and
@@ -567,6 +578,23 @@ class EnsembleDriver:
                 )
             setattr(driver, key, val)
 
+    @staticmethod
+    def _get_fika_settings(pe_options=None):
+        """
+        Gets the settings of the fika embedding of the snapshots.
+
+        :param pe_options:
+            The options of the @pe input group (fika_pe_input_keys), or None.
+            Options not given keep the defaults of the fika embedding.
+
+        :return:
+            The settings dictionary.
+        """
+
+        if not pe_options:
+            return {'embedding_method': 'fika'}
+        return fika_settings_from_input(pe_options)
+
     def _build_scf_driver(self, scf_options: dict):
         """
         Build SCF driver from scf_options['scf_type'].
@@ -656,9 +684,9 @@ class EnsembleDriver:
         qm_charge: int | None = None,
         qm_multiplicity: int | None = None,
         embedding_method: str = "fika",
-        fika_r_on: float = 1.0,
-        fika_r_off: float = 1.9,
         basis_path: str | Path = ".",
+        use_ecp: str | bool = "auto",
+        pe_options: dict | None = None,
     ):
         """
         Drives the computation over the ensemble of snapshots.
@@ -694,18 +722,22 @@ class EnsembleDriver:
             Must be 'fika' (the default). The environment is read from the
             per-snapshot potfile, generated from the snapshots or supplied in
             potdir. The fika embedding uses the inner switching function
-            (default r_on/r_off of 1.0/1.9 angstrom, see fika_r_on/fika_r_off)
+            (by default the radii of default_fika_switching in fikaembedding)
             on the permanent-charge and induced-dipole interactions of pairs of
-            different residues, and reduces anisotropic PE polarizabilities to
-            their isotropic part (trace/3).
-        :param fika_r_on: (float)
-            Inner switching radius (angstrom) of the fika embedding: S(r) = 0
-            below it.
-        :param fika_r_off: (float)
-            Outer switching radius (angstrom) of the fika embedding: S(r) = 1
-            above it.
+            different residues, and needs isotropic PE polarizabilities (those
+            of the SEP, PSPC and CP3 models are); an anisotropic
+            polarizability in a potfile is an error.
         :param basis_path: (str or Path)
             Directory containing custom basis-set files.
+        :param use_ecp: (str or bool)
+            Whether atoms from Rb on are given DEF2-ECP, as in
+            MolecularBasis.read ('auto', 'yes', 'no', True or False).
+        :param pe_options: (dict)
+            Options of the fika embedding as in the @pe input group (the keys
+            of fika_pe_input_keys, values as in an input file, e.g.
+            {'switching_parameters': 'default 1.0 1.9, P-O 1.2 2.1',
+            'induced_tolerance': '1.0e-9'}), or None. Options not given keep
+            the defaults of the fika embedding.
 
         :return:
             Dictionary with keys:
@@ -746,6 +778,8 @@ class EnsembleDriver:
         embedding_method = str(embedding_method).lower()
         if embedding_method != "fika":
             raise ValueError("embedding_method must be 'fika'.")
+
+        embedding_settings = self._get_fika_settings(pe_options)
 
         # Detect whether PE / NPE models are needed
         has_any_pe = any(np.asarray(s.get("pe_coords", [])).size > 0 for s in snapshots)
@@ -811,7 +845,10 @@ class EnsembleDriver:
                     f"Incompatible QM charge ({snap_qm_charge}) and multiplicity"
                     f"({snap_qm_multiplicity}) for frame {frame}."
                 )
-            basis = MolecularBasis.read(molecule, basis_set, str(basis_path))
+            basis = MolecularBasis.read(molecule,
+                                        basis_set,
+                                        str(basis_path),
+                                        use_ecp=use_ecp)
 
             pe_coords = np.asarray(snap.get("pe_coords", []), dtype=float)
             npe_coords = np.asarray(snap.get("npe_coords", []), dtype=float)
@@ -832,14 +869,7 @@ class EnsembleDriver:
                         f"Missing potfile for frame {frame}: {potfile}. " +
                         "Set write_pe_potfiles=True or provide the file.")
                 fika_embedding = {
-                    "settings": {
-                        "embedding_method": "fika",
-                        "damping": None,
-                        "switching": {
-                            "r_on": float(fika_r_on),
-                            "r_off": float(fika_r_off),
-                        },
-                    },
+                    "settings": deepcopy(embedding_settings),
                     "inputs": {
                         "potfile": str(potfile),
                     },
@@ -848,6 +878,12 @@ class EnsembleDriver:
 
             scf_results = scf_driver.compute(molecule, basis)
             scf_all.append((frame, scf_results))
+
+            # Nothing below reads the RI driver the SCF formed (no gradient
+            # runs here); it is released so that the response, which forms
+            # its own, decides RI or four-center with that memory free, as
+            # the input-file run does in main.py.
+            scf_driver.release_ri()
 
             if do_rsp:
                 rsp_driver = self._build_property_driver(property_options)
@@ -860,6 +896,10 @@ class EnsembleDriver:
                 rsp_driver.embedding = fika_embedding
                 rsp_results = rsp_driver.compute(molecule, basis, scf_results)
                 rsp_all.append((frame, rsp_results))
+
+                # Only rsp_results is kept; the response's RI set is released
+                # before the SCF of the next snapshot.
+                rsp_driver.release_ri()
 
         results = {"scf_all": scf_all}
         if do_rsp:

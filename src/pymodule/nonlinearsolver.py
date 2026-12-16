@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -65,7 +65,7 @@ from .batchsize import get_ri_density_memory
 from .batchsize import get_number_of_batches
 
 
-# NOTE: the matrices of n_ao by n_ao which _comp_two_el_int holds on the master
+# The matrices of n_ao by n_ao which _comp_two_el_int holds on the master
 # for each density it builds the Fock matrix of: the density (in dts2 or dts3),
 # the Fock matrix the build returns, and its column of fock_mo. A cubic mode
 # with a functional also copies fock_mo into fock_mo_2 and fock_mo_3. The
@@ -73,9 +73,13 @@ from .batchsize import get_number_of_batches
 _RI_BATCH_MATRICES = 3
 _RI_BATCH_MATRICES_CUBIC_DFT = 4
 
-# NOTE: the modes of _comp_two_el_int whose Fock matrices are three-time
-# transformed; the other modes are two-time transformed.
+# The modes of _comp_two_el_int: those whose Fock matrices are three-time
+# transformed (cubic) and those whose Fock matrices are two-time transformed
+# (quadratic). A mode is valid when it is in one of the two; with a functional
+# it also needs its group sizes in NonlinearSolver._get_dft_group_sizes.
 _CUBIC_MODES = ('crf', 'tpa', '3pa', 'thg', 'thgred')
+_QUADRATIC_MODES = ('crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf', 'shg',
+                    'shg_red', 'tpa_quad', '3pa_ii', 'thg_ii', 'thgred_ii')
 
 
 def _factor_sizes(dens_factors):
@@ -133,12 +137,22 @@ class NonlinearSolver:
     Instance variables
         - eri_thresh: The electron repulsion integrals screening threshold.
         - batch_size: The batch size for computation of Fock matrices.
-        - dft: The flag for running DFT.
+        - ri: The flag for the resolution of the identity (RI-J for a pure
+          functional, RI-JK otherwise); compute takes it from the SCF results.
+        - ri_auxiliary_basis: The RI auxiliary basis set, or None for the
+          default of the RI kind used.
+        - ri_metric_threshold: The linear dependence threshold of the RI
+          metric.
+        - ri_memory_budget: The memory the SIMD RI driver of a rank may hold,
+          in GB, or None for what is free less the reserves.
         - grid_level: The accuracy level of DFT grid.
         - xcfun: The XC functional.
         - xc_screening_threshold: The value a basis function must reach over a
           grid box to be kept for it.
+        - potfile: The potential file for polarizable embedding.
         - electric_field: The static electric field.
+        - pressure: The pressure.
+        - solvation_model: The solvation model.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
         - norm_thresh: The norm threshold for a vector to be considered a zero
@@ -162,18 +176,22 @@ class NonlinearSolver:
 
     def __init__(self, comm, ostream):
         """
-        Initializes linear solver to default setup.
+        Initializes nonlinear solver to default setup.
         """
 
         # ERI settings
         self.eri_thresh = 1.0e-15
         self.batch_size = None
 
-        # RI-J
+        # RI
         self.ri = True
+        # ri_coulomb and ri_jk are not input keywords;
+        # dft_and_ri_sanity_check sets them from ri and the functional, in
+        # update_settings and compute, and compute takes ri from the SCF
+        # results (scf_results_sanity_check).
         self.ri_coulomb = False
         self.ri_jk = False
-        # NOTE: None takes the auxiliary basis set of the RI kind used
+        # None takes the auxiliary basis set of the RI kind used
         # (sanitychecks.get_ri_auxiliary_basis).
         self.ri_auxiliary_basis = None
         self._ri_jk_drv = None
@@ -182,31 +200,31 @@ class NonlinearSolver:
         self.ri_metric_threshold = 1.0e-12
         self._ri_drv = None
 
-        # NOTE: whether the SCF this response is formed on fell back from RI to
+        # Whether the SCF this response is formed on fell back from RI to
         # the four-center integrals, for want of memory or, with RI-JK, for the
         # number of atoms. It is read from the SCF results, and ri, ri_coulomb
         # and ri_jk are left as they were set.
         self._ri_fallback = False
 
-        # NOTE: whether the SCF this response is formed on was asked to use RI
+        # Whether the SCF this response is formed on was asked to use RI
         # whatever memory it needs (ScfDriver.force_ri). It is read from the
         # SCF results, and the response then uses RI whatever memory it is
         # predicted to need as well.
         self._force_ri = False
 
-        # NOTE: the memory the simd RI driver of a rank may hold, in GB, taken as
-        # it is; None takes what is free less the reserves. An attribute and not
+        # The memory the SIMD RI driver of a rank may hold, in GB, taken as it
+        # is; None takes what is free less the reserves. An attribute and not
         # an input keyword, as for the gradient's budget. The SCF's
         # ri_memory_budget is not handed on to response.
         self.ri_memory_budget = None
 
-        # NOTE: the memory each rank keeps back from the RI-JK B vectors or
+        # The memory each rank keeps back from the RI-JK B vectors or
         # the RI-J integrals for the smallest batch of this driver's nonlinear
         # Fock builds, in bytes, set by _set_ri_reserve_floor before either is
         # set up and read by riresponse.get_ri_memory_budget.
         self._ri_reserve_floor = 0
 
-        # NOTE: whether this response fell back from RI to the four-center
+        # Whether this response fell back from RI to the four-center
         # integrals for want of memory of its own, and what the build was
         # checked with. RI-JK's is decided with the B vectors at the start of
         # each calculation and lent with them (riresponse.lend_ri); RI-J's is
@@ -216,7 +234,7 @@ class NonlinearSolver:
         self._ri_j_fallback = False
         self._ri_j_memory = None
 
-        # NOTE: whether this solver's RI-JK B vectors are lent to a solver it
+        # Whether this solver's RI-JK B vectors are lent to a solver it
         # drives, and whether the ones it holds are borrowed from the driver
         # that drives it, for the duration of one compute (riresponse.lend_ri).
         self._ri_jk_lent = False
@@ -299,8 +317,6 @@ class NonlinearSolver:
             },
             'method_settings': {
                 'ri': ('bool', 'use RI approximation'),
-                'ri_coulomb': ('bool', 'use RI-J approximation'),
-                'ri_jk': ('bool', 'use RI-JK approximation'),
                 'ri_auxiliary_basis': ('str', 'RI auxiliary basis set'),
                 'xcfun': ('str_upper', 'exchange-correlation functional'),
                 'grid_level': ('int', 'accuracy level of DFT grid'),
@@ -351,7 +367,7 @@ class NonlinearSolver:
     @property
     def is_converged(self):
         """
-        Returns whether linear solver is converged.
+        Returns whether nonlinear solver is converged.
         """
 
         return self._is_converged
@@ -403,6 +419,22 @@ class NonlinearSolver:
 
         parse_input(self, method_keywords, method_dict)
 
+        # ri_coulomb and ri_jk are set from ri and the functional by
+        # dft_and_ri_sanity_check, and compute takes ri from the SCF results.
+        # A value in the input is not used.
+        ignored_ri_keys = [
+            key for key in ('ri_coulomb', 'ri_jk') if key in method_dict
+        ]
+        if ignored_ri_keys:
+            verb = 'is' if len(ignored_ri_keys) == 1 else 'are'
+            self.ostream.print_warning(
+                f'{type(self).__name__}: ' + ' and '.join(ignored_ri_keys) +
+                f' {verb} ignored. Response takes ri from the SCF, and RI is ' +
+                'RI-J for pure functionals and RI-JK for Hartree-Fock and ' +
+                'hybrid functionals.')
+            self.ostream.print_blank()
+            self.ostream.flush()
+
         dft_and_ri_sanity_check(self, 'update_settings', 'nonlinear')
 
         nonlinear_response_environment_sanity_check(self)
@@ -423,7 +455,8 @@ class NonlinearSolver:
             The dictionary of ERI information.
         """
 
-        # NOTE: only the simd driver has a response path.
+        # The RI builds of response use the SIMD RI drivers only (rijresponse,
+        # rijkresponse).
 
         if self.rank == mpi_master():
             screening = T4CScreener()
@@ -442,10 +475,9 @@ class NonlinearSolver:
         if asks_ri_coulomb and not self._ri_fallback:
             initialize_ri_j(self, molecule, basis)
 
-        # NOTE: not gated on _uses_ri_jk(), which reads this response's own
-        # fallback: that is decided again by rijkresponse.initialize_ri_jk at
-        # the start of each calculation, and one left from an earlier
-        # calculation would otherwise keep it from being decided again.
+        # NOTE: not gated on _uses_ri_jk(). That reads this response's own
+        # fallback, which initialize_ri_jk decides again for each calculation;
+        # a fallback left from an earlier calculation would prevent that.
         if asks_ri_jk and not self._ri_fallback:
             initialize_ri_jk(self, molecule, basis, reuse_ri_jk)
 
@@ -494,7 +526,7 @@ class NonlinearSolver:
         if not self._ri_fallback or not (asks_ri_coulomb or asks_ri_jk):
             return
 
-        # NOTE: response follows the ground state it is handed. RI on top of a
+        # Response follows the ground state it is handed. RI on top of a
         # four-center SCF would be the response of a different energy. The SCF
         # has already warned, so this is an info line.
         label = 'RI-J' if asks_ri_coulomb else 'RI-JK'
@@ -535,7 +567,8 @@ class NonlinearSolver:
             molgrid = grid_drv.generate(molecule, self._xcfun_ldstaging)
 
             if self.rank == mpi_master():
-                # Note: make gs_density a tuple
+                # A tuple of one density: the nonlinear exchange-correlation
+                # integrations are closed-shell only.
                 gs_density = (scf_results['D_alpha'].copy(),)
             else:
                 gs_density = None
@@ -555,7 +588,8 @@ class NonlinearSolver:
 
     def compute(self, molecule, basis, scf_results):
         """
-        Solves for the nonlinear response functions.
+        Solves for the nonlinear response functions. Implemented by the
+        derived classes; returns None here.
 
         :param molecule:
             The molecule.
@@ -579,43 +613,49 @@ class NonlinearSolver:
                        dft_dict,
                        first_order_dens,
                        second_order_dens,
-                       third_oder_dens,
+                       third_order_dens,
                        mode,
                        profiler=None,
                        dens_factors=None):
         """
-        Computes and returns a list of Fock matrices.
+        Computes the perturbed Fock matrices of a set of densities in the MO
+        basis (see _comp_two_el_int).
 
         :param mo:
             The MO coefficients
-        :param D:
-            A list of densities
         :param molecule:
             The molecule
         :param ao_basis:
             The AO basis set
         :param fock_flag:
-            The type of Fock matrices
+            'real_and_imag' to pair the columns into complex matrices (real
+            part, imaginary part), or 'real' to return them as they are.
         :param eri_dict:
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
         :param first_order_dens:
-            A list of first order densitiy matrices
+            The first-order densities
         :param second_order_dens:
-            A list of second order densitiy matrices
+            The second-order densities
+        :param third_order_dens:
+            The third-order densities
         :param mode:
-            The mode for densities in quadratic response
+            The mode for densities in quadratic/cubic response
         :param profiler:
             The profiler
+        :param dens_factors:
+            The RI-JK factors of the densities, or None (see
+            _slice_batch_factors).
 
         :return:
-            A list of Fock matrices
+            The Fock matrices as a distributed array, one matrix per column
+            (complex for 'real_and_imag'), or None for another fock_flag.
         """
 
         f_total = self._comp_two_el_int(mo, molecule, ao_basis, eri_dict,
                                         dft_dict, first_order_dens,
-                                        second_order_dens, third_oder_dens,
+                                        second_order_dens, third_order_dens,
                                         mode, profiler, dens_factors)
         nrows = f_total.data.shape[0]
         half_ncols = f_total.data.shape[1] // 2
@@ -657,7 +697,7 @@ class NonlinearSolver:
         of each solve.
         """
 
-        # NOTE: the memory a calculation frees is partly in pieces the
+        # The memory a calculation frees is partly in pieces the
         # allocator keeps rather than returns. Kept, it stays resident, and
         # what runs next reads it as memory in use and takes a smaller batch or
         # RI budget.
@@ -665,7 +705,7 @@ class NonlinearSolver:
 
     def _print_ri_memory_check(self):
         """
-        Prints, with memory profiling, the most the simd RI driver was
+        Prints, with memory profiling, the most the SIMD RI driver was
         predicted to reach and the solver held for a batch, against the growth
         of each rank's peak after the driver was set up. Every rank must call
         this.
@@ -704,7 +744,7 @@ class NonlinearSolver:
         n_sliced = 0
 
         if self._dft:
-            # NOTE: with a functional a batch is made of groups. Each group
+            # With a functional a batch is made of groups. Each group
             # holds its first-order densities beside the densities whose Fock
             # matrices are built (the second-order ones of a quadratic mode,
             # the second- and third-order ones of a cubic mode), and the
@@ -754,7 +794,7 @@ class NonlinearSolver:
             The factors of the batch.
         """
 
-        # NOTE: two shapes of factors are taken. A two-time perturbed
+        # Two shapes of factors are taken. A two-time perturbed
         # calculation hands the factors of its densities directly, as a tuple,
         # and so does a three-time one without a functional, which joins its
         # two-time and three-time densities into one array cut with one stride.
@@ -763,19 +803,18 @@ class NonlinearSolver:
         # three-time ones, cut from two arrays with strides of their own and
         # carrying two different block structures between them.
         if not isinstance(dens_factors, dict):
-            return ri_jk_slice_factors(dens_factors, batch_start,
-                                              batch_end)
+            return ri_jk_slice_factors(dens_factors, batch_start, batch_end)
 
         batch_factors = {
             'third':
                 ri_jk_slice_factors(dens_factors['third'], batch_start,
-                                           batch_end)
+                                    batch_end)
         }
 
         second = dens_factors.get('second')
 
         if second is not None:
-            # NOTE: the two-time densities are in the batch of a three-time
+            # The two-time densities are in the batch of a three-time
             # calculation only when there is a functional to integrate, and the
             # stride they are cut with is formed only there. Factors for them
             # without it is a caller which has got the two cases the wrong way
@@ -786,7 +825,7 @@ class NonlinearSolver:
                 f'{type(self).__name__}: factors for the two-time ' +
                 'densities were given where the batch holds none')
 
-            # NOTE: the stride of the two-time array, formed the same way the
+            # The stride of the two-time array, formed the same way the
             # densities were cut from it.
             first_two = batch_size_second_order * batch_ind
             last_two = min(first_two + batch_size_second_order,
@@ -839,7 +878,7 @@ class NonlinearSolver:
 
         modes = self._get_nonlinear_fock_modes()
 
-        # NOTE: the same conditions as the setups in _init_eri.
+        # The same conditions as the setups in _init_eri.
         asks_ri_coulomb = (self.ri_coulomb and self._dft and
                            self.xcfun is not None and
                            not self.xcfun.is_hybrid())
@@ -849,7 +888,7 @@ class NonlinearSolver:
                 modes):
             return
 
-        # NOTE: a grid made for this and let go; the one the builds integrate
+        # A grid made for this and let go; the one the builds integrate
         # on is made later by the driver. The largest boxes of the grid set
         # the exchange-correlation memory.
         dft_dict = self._init_dft(molecule, scf_results)
@@ -1026,7 +1065,7 @@ class NonlinearSolver:
 
         else:
             assert_msg_critical(
-                False, 'NonlinearSolver: Cannot get sizes for mode ' +
+                False, f'{type(self).__name__}: Cannot get sizes for mode ' +
                 mode.lower())
 
         return size_1, size_2, size_3
@@ -1058,19 +1097,25 @@ class NonlinearSolver:
         :param dft_dict:
             The dictionary containing DFT information
         :param first_order_dens:
-            A list of first-order densitiy matrices
+            The first-order densities, as a distributed array with one AO
+            density per column
         :param second_order_dens:
-            A list of second-order densitiy matrices
+            The second-order densities, in the same form
         :param third_order_dens:
-            A list of third-order densitiy matrices
+            The third-order densities, in the same form
         :param mode:
             The mode for densities in quadratic/cubic response
         :param profiler:
             The profiler.
+        :param dens_factors:
+            The RI-JK factors of the densities whose Fock matrices are built,
+            on the master rank, or None for a build without RI-JK factors (see
+            _slice_batch_factors).
 
         :return:
-            A tuple containing the two-electron part of the Fock matix (in MO
-            basis)
+            The Fock matrices in the MO basis as a distributed array, one
+            matrix per column; for a cubic mode with a functional, those of the
+            second-order densities followed by those of the third-order ones.
         """
 
         if profiler is not None:
@@ -1083,18 +1128,12 @@ class NonlinearSolver:
 
         # sanity check
 
-        mode_is_valid = mode.lower() in [
-            'crf', 'tpa', 'crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf',
-            'shg', 'shg_red', 'tpa_quad', '3pa', '3pa_ii', 'thg', 'thg_ii', 'thgred', 'thgred_ii'
-        ]
-        assert_msg_critical(mode_is_valid,
-                            'NonlinearSolver: Invalid mode ' + mode.lower())
-
         mode_is_cubic = mode.lower() in _CUBIC_MODES
-        mode_is_quadratic = mode.lower() in [
-            'crf_ii', 'tpa_ii', 'redtpa_i', 'redtpa_ii', 'qrf', 'shg',
-            'shg_red', 'tpa_quad', '3pa_ii', 'thg_ii', 'thgred_ii'
-        ]
+        mode_is_quadratic = mode.lower() in _QUADRATIC_MODES
+
+        assert_msg_critical(mode_is_cubic or mode_is_quadratic,
+                            f'{type(self).__name__}: Invalid mode ' +
+                            mode.lower())
 
         # determine number of batches
 
@@ -1114,11 +1153,11 @@ class NonlinearSolver:
 
         density_memory = None
 
-        # NOTE: set below only for a cubic mode with a functional, whose
+        # Set below only for a cubic mode with a functional, whose
         # second-order densities are cut with a stride of their own.
         batch_size_second_order = None
 
-        # NOTE: without factors from the caller, use_ri_jk below is false and
+        # Without factors from the caller, use_ri_jk below is false and
         # the build takes the four-center integrals, and
         # get_four_center_batch_size as the four-center builds of the linear
         # and CPHF solvers. The factors are handed on the master rank alone,
@@ -1131,20 +1170,20 @@ class NonlinearSolver:
 
         ri_build = self.comm.bcast(ri_build, root=mpi_master())
 
-        # NOTE: the exchange-correlation integration holds this once for each
-        # build, whatever the number of its densities; both kinds of build
-        # take it off the room. The nonlinear exchange-correlation
+        # The exchange-correlation integration holds this once for each build,
+        # whatever the number of its densities; both batch sizes subtract it
+        # from the memory they divide. The nonlinear exchange-correlation
         # integrations are closed-shell only (see
         # XCIntegrator.integrateKxcFock).
         call_memory = None
 
-        # NOTE: the factors the caller hands over are those of every density
-        # of the build, held on the master. Every rank is sent the factors of
-        # one batch at a time below: the right factors of its densities, which
-        # are counted with each density, and the left factors they share,
-        # which are taken off the room with the exchange-correlation memory.
-        # The master's whole set is resident when the room is read. The
-        # pickled copy a broadcast holds while it runs is not counted.
+        # The factors the caller hands over are those of every density of the
+        # build, held on the master. Every rank is sent the factors of one
+        # batch at a time below: the right factors of its densities, which are
+        # counted with each density, and the left factors they share, which
+        # are subtracted with the exchange-correlation memory. The master's
+        # whole set is resident when the free memory is read. The pickled copy
+        # a broadcast holds while it runs is not counted.
         left_memory = 0
         factor_columns = 0
 
@@ -1171,7 +1210,7 @@ class NonlinearSolver:
                                                     call_memory)
         num_batches = get_number_of_batches(n_total, batch_size, self.comm)
 
-        # double-check batch size for DFT
+        # with a functional, round the batch to whole groups of densities
 
         if self._dft:
 
@@ -1206,7 +1245,7 @@ class NonlinearSolver:
                                  (num_2 % size_2 == 0) and
                                  (num_1 // size_1 == num_2 // size_2))
 
-                errmsg = 'NonlinearSolver: '
+                errmsg = f'{type(self).__name__}: '
                 errmsg += f'inconsistent number of density matrices (mode={mode})'
                 assert_msg_critical(condition, errmsg)
 
@@ -1224,7 +1263,7 @@ class NonlinearSolver:
                 batch_size_second_order = self.comm.bcast(
                     batch_size_second_order, root=mpi_master())
 
-        # NOTE: the densities whose Fock matrices a batch builds, once a batch
+        # The densities whose Fock matrices a batch builds, once a batch
         # with a functional is rounded to whole groups: the second- and
         # third-order ones of a cubic mode, the others of a quadratic mode.
         if density_memory is not None:
@@ -1236,15 +1275,16 @@ class NonlinearSolver:
                                        min(fock_densities, n_total),
                                        left_memory)
 
-        # NOTE: **the factors are broadcast as the densities are.** They are built
+        # NOTE: the factors are broadcast as the densities are. They are built
         # on the master rank alone, and the response driver sweeps only the share
         # of the auxiliary basis each rank holds, so every rank has to take the
         # fitted path for the shares to add up. A rank which found none would take
-        # `use_ri_jk` to be false and build its share of the densities the four
-        # centre way instead, and the reduction below would add that four centre
-        # share to the fitted shares of the other ranks. What came back would be a
-        # Fock matrix of neither method. Whether there are factors is broadcast
-        # here, and the factors of each batch with its densities below.
+        # use_ri_jk to be false and build its share of the densities from the
+        # four-center integrals instead, and the reduction below would add that
+        # four-center share to the fitted shares of the other ranks. What came
+        # back would be a Fock matrix of neither method. Whether there are factors
+        # is broadcast here, and the factors of each batch with its densities
+        # below.
         factors_given = self.comm.bcast(dens_factors is not None,
                                         root=mpi_master())
 
@@ -1285,8 +1325,8 @@ class NonlinearSolver:
 
                 # DFT
 
-                # One, two and three-time perturbed Fock matrices all use
-                # one-time perturbed densities
+                # The exchange-correlation part of the two- and three-time
+                # perturbed Fock matrices takes the first-order densities
 
                 batch_start_first_order = batch_size_first_order * batch_ind
                 batch_end_first_order = min(
@@ -1408,7 +1448,7 @@ class NonlinearSolver:
             for idx in range(num_dts3):
                 dts3[idx] = self.comm.bcast(dts3[idx], root=mpi_master())
 
-            # NOTE: the factors of this batch and not of the whole set, cut from
+            # The factors of this batch and not of the whole set, cut from
             # the same columns as the densities above.
             batch_factors = None
 
@@ -1462,26 +1502,27 @@ class NonlinearSolver:
 
             fock_arrays = []
 
-            # NOTE: the resolution of the identity takes the whole batch at once,
-            # as the shared factor is transformed once for all of it, so it
+            # The resolution of the identity takes the whole batch at once, as
+            # the shared factor is transformed once for all of it, so it
             # replaces the loop rather than sitting inside it.
-            # NOTE: the factors are a tuple or a dictionary of two sets (see
+            #
+            # The factors are a tuple or a dictionary of two sets (see
             # _slice_batch_factors).
             factors_are_split = isinstance(batch_factors, dict)
 
-            # NOTE: the simd Coulomb only driver takes the whole batch too: every
-            # density is fitted against the same integrals, and the right hand sides
-            # of the fittings are gathered and reduced in one collective rather than
-            # one for each density.
+            # The SIMD Coulomb-only driver takes the whole batch too: every
+            # density is fitted against the same integrals, and the right-hand
+            # sides of the fittings are gathered and reduced in one collective
+            # rather than one for each density.
             use_ri_coulomb = (self._uses_ri_coulomb() and fock_type == 'j')
 
             use_ri_jk = (self._uses_ri_jk() and fock_type != 'j' and
                          batch_factors is not None and
                          (mode_is_quadratic or mode_is_cubic))
 
-            # NOTE: a hybrid range-separated functional has its attenuated
-            # exchange subtracted inside the same call, in the same pass over the
-            # auxiliary basis. The four-centre correction further down is not
+            # A hybrid range-separated functional has its attenuated exchange
+            # subtracted inside the same call, in the same pass over the
+            # auxiliary basis. The four-center correction further down is not
             # reached for this path at all: it sits inside the loop over the
             # densities, and that loop runs zero times here. The coefficient is
             # passed to every one of the calls below, as a batch which took it in
@@ -1499,7 +1540,7 @@ class NonlinearSolver:
                         self, ao_basis, batch_factors, fock_k_factor,
                         erf_k_factor)
                 else:
-                    # NOTE: the two groups in the order dts_for_fock puts them,
+                    # The two groups in the order dts_for_fock puts them,
                     # the two-time densities first. They are built apart because
                     # they are block diagonal where the three-time ones live
                     # between the occupied orbitals and the virtual ones, and a
@@ -1522,7 +1563,8 @@ class NonlinearSolver:
                 if self.ri_coulomb:
                     assert_msg_critical(
                         fock_type == 'j',
-                        'NonlinearSolver: RI is only applicable to pure DFT functional'
+                        f'{type(self).__name__}: RI is only applicable to pure ' +
+                        'DFT functional'
                     )
 
                 den_mat = make_matrix(ao_basis, mat_t.general)
@@ -1564,12 +1606,12 @@ class NonlinearSolver:
                 gs_density = dft_dict['gs_density']
 
                 if mode_is_quadratic:
-                    # Compute XC contribution to two-time transformed Fock matrics
+                    # Compute XC contribution to two-time transformed Fock matrices
                     xc_drv.integrate_kxc_fock(fock_arrays, molecule, ao_basis,
                                               dts1, dts2, gs_density, molgrid,
                                               self.xcfun.get_func_label(), mode)
                 elif mode_is_cubic:
-                    # Compute XC contribution to three-time transformed Fock matrics
+                    # Compute XC contribution to three-time transformed Fock matrices
                     xc_drv.integrate_kxclxc_fock(fock_arrays, molecule,
                                                  ao_basis, dts1, dts2, dts3,
                                                  gs_density, molgrid,
@@ -1679,7 +1721,7 @@ class NonlinearSolver:
 
     def _print_fock_header(self):
         """
-        Prints header for Fock computation
+        Prints header for Fock computation.
         """
 
         title = 'Fock Matrix Computation'
@@ -1690,7 +1732,7 @@ class NonlinearSolver:
 
     def _print_fock_time(self, time):
         """
-        Prints time for Fock computation
+        Prints time for Fock computation.
 
         :param time:
             Total time to compute Fock matrices
@@ -1720,14 +1762,17 @@ class NonlinearSolver:
         cur_str = 'ERI Screening Threshold         : {:.1e}'.format(
             self.eri_thresh)
         self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Convergance Threshold           : {:.1e}'.format(
+        cur_str = 'Convergence Threshold           : {:.1e}'.format(
             self.conv_thresh)
         self.ostream.print_header(cur_str.ljust(width))
         cur_str = 'Max. Number of Iterations       : {:d}'.format(self.max_iter)
         self.ostream.print_header(cur_str.ljust(width))
-        cur_str = 'Damping Parameter               : {:.6e}'.format(
-            self.damping)
-        self.ostream.print_header(cur_str.ljust(width))
+        # damping is set by the derived classes which have it.
+        damping = getattr(self, 'damping', None)
+        if damping is not None:
+            cur_str = 'Damping Parameter               : {:.6e}'.format(
+                damping)
+            self.ostream.print_header(cur_str.ljust(width))
 
         if self._dft:
             cur_str = 'Exchange-Correlation Functional : '
@@ -1743,7 +1788,7 @@ class NonlinearSolver:
 
     def _s4(self, k1, k2, k3, D, nocc, norb):
         """
-        Used for the contraction of the S[4] tensor with three response vectors
+        Used for the contraction of the S[4] tensor with three response vectors
 
         :param k1:
             A response matrix
@@ -1754,12 +1799,12 @@ class NonlinearSolver:
         :param D:
             A density matrix
         :param nocc:
-            The number of occupied orbtials
+            The number of occupied orbitals
         :param norb:
             The number of total orbitals
 
         :return:
-            The contraction of S[4] for S[4] dict
+            The contraction of S[4] for S[4] dict
         """
 
         S4_123 = self._s4_contract(k1, k2, k3, D, nocc, norb)
@@ -1769,7 +1814,7 @@ class NonlinearSolver:
 
     def _s4_contract(self, k1, k2, k3, D, nocc, norb):
         """
-        Returns the contraction of the S[4] tensor 
+        Returns the contraction of the S[4] tensor
 
         :param k1:
             A response matrix
@@ -1780,12 +1825,12 @@ class NonlinearSolver:
         :param D:
             A density matrix
         :param nocc:
-            The number of occupied orbtials
+            The number of occupied orbitals
         :param norb:
             The number of total orbitals
 
         :return:
-            The contraction of S[4] for S[4] dict
+            The contraction of S[4] for S[4] dict
         """
 
         S4N1N2N3 = self.commut(self.commut(k3, self.commut(k2, k1)), D.T)
@@ -1826,7 +1871,7 @@ class NonlinearSolver:
         :param D:
             A density matrix
         :param nocc:
-            The number of occupied orbtials
+            The number of occupied orbitals
         :param norb:
             The number of total orbitals
 
@@ -1844,9 +1889,12 @@ class NonlinearSolver:
 
         :param sendbuf:
             The 2d array containing the vector segments in columns.
+        :param root:
+            The rank which receives the full vectors.
 
         :return:
-            A 2d array containing the full vectors in columns.
+            A 2d array containing the full vectors in columns on the root rank,
+            None on the other ranks.
         """
 
         counts = self.comm.gather(sendbuf.size, root=root)
@@ -1872,12 +1920,12 @@ class NonlinearSolver:
     @staticmethod
     def ao2mo(mo, A):
         """
-        Transform a matrix to molecular basis
+        Transforms a matrix to the molecular orbital basis.
 
         :param mo:
-            molecular orbital coefficients matrix
+            The molecular orbital coefficients matrix
         :param A:
-            The matrix in AO basis that is the converted to MO basis
+            The matrix in AO basis that is converted to MO basis
 
         :return:
             The matrix in MO basis
@@ -1911,7 +1959,7 @@ class NonlinearSolver:
     @staticmethod
     def commut(A, B):
         """
-        Commutes two matricies A and B
+        Commutes two matrices A and B
 
         :param A:
             Matrix A.
@@ -1929,18 +1977,18 @@ class NonlinearSolver:
         Contracts the generalized dipole gradient tensor of rank 3 with two
         first-order response matrices. X[3]N1N2 = (1/2)[[k2,[k1,X]],D.T]
 
-        :param: k1:
+        :param k1:
             First-order response matrix
-        :param: k2:
+        :param k2:
             First-order response matrix
         :param X:
-            Dipole intergral matrix
+            Dipole integral matrix
         :param D:
             Density matrix
         :param nocc:
             Number of occupied orbitals
         :param norb:
-            Number of total orbtials
+            Number of total orbitals
 
         :return:
             Returns a matrix
@@ -1955,16 +2003,16 @@ class NonlinearSolver:
         Contracts the generalized dipole gradient tensor of rank 2 with a
         second-order response matrix. X[2]N1 = [[k1,X],D.T]
 
-        :param: k:
-            Respose vector in matrix representation
+        :param k:
+            Response vector in matrix representation
         :param X:
-            Property operator in matrix represatiation
+            Property operator in matrix representation
         :param D:
             Density matrix
         :param nocc:
             Number of occupied orbitals
         :param norb:
-            Number of total orbtials
+            Number of total orbitals
 
         :return:
             Returns a matrix
@@ -1979,18 +2027,18 @@ class NonlinearSolver:
         Contracts the generalized dipole gradient tensor of rank 2 with a
         second-order response matrix. A[2]N1 = -(1 / 2)[[k1,A],D.T]
 
-        # Note that the sign needs further investigation.
+        Note that the sign needs further investigation.
 
-        :param: k:
-            Respose vector in matrix representation
+        :param k:
+            Response vector in matrix representation
         :param A:
-            Property operator in matrix represatiation
+            Property operator in matrix representation
         :param D:
             Density matrix
         :param nocc:
             Number of occupied orbitals
         :param norb:
-            Number of total orbtials
+            Number of total orbitals
 
         :return:
             Returns a matrix
@@ -2005,18 +2053,18 @@ class NonlinearSolver:
         Contracts the generalized dipole gradient tensor of rank 3 with two
         first-order response matrices. A[3]N1N2 = -(1/6)[[k2,[k1,A]],D.T]
 
-        :param: k1:
+        :param k1:
             First-order response matrix
-        :param: k2:
+        :param k2:
             First-order response matrix
         :param A:
-            A dipole intergral matrix
+            A dipole integral matrix
         :param D:
             Density matrix
         :param nocc:
             Number of occupied orbitals
         :param norb:
-            Number of total orbtials
+            Number of total orbitals
 
         :return:
             Returns a matrix
@@ -2028,16 +2076,20 @@ class NonlinearSolver:
 
     def _zi(self, kB, kC, kD, Fc, Fd, Fbc, F0):
         """
-        Returns a matrix used for the E[4] contraction
+        Returns a matrix used for the E[4] contraction
 
-        :param kA:
-            First-order response matrix
         :param kB:
             First-order response matrix
-        :param Fa:
+        :param kC:
+            First-order response matrix
+        :param kD:
+            First-order response matrix
+        :param Fc:
             First-order perturbed Fock matrix
-        :param Fb:
+        :param Fd:
             First-order perturbed Fock matrix
+        :param Fbc:
+            Second-order perturbed Fock matrix
         :param F0:
             SCF Fock matrix
 
@@ -2052,13 +2104,13 @@ class NonlinearSolver:
     @staticmethod
     def anti_sym(vec):
         """
-        Returns an antisymetrized vector
+        Returns an antisymmetrized vector
 
         :param vec:
-            The vector to be anti-symetrized
+            The vector to be antisymmetrized
 
         :return:
-            An antisymetrized vector
+            An antisymmetrized vector
         """
 
         if vec.ndim == 1:
@@ -2072,7 +2124,7 @@ class NonlinearSolver:
 
     def _xi(self, kA, kB, Fa, Fb, F0):
         """
-        Returns a matrix used for the E[3] contraction
+        Returns a matrix used for the E[3] contraction
 
         :param kA:
             First-order response matrix
@@ -2136,6 +2188,9 @@ class NonlinearSolver:
     def is_imag(op):
         """
         Checks if an operator is imaginary.
+
+        :param op:
+            The operator.
 
         :return:
             True if operator is imaginary, False otherwise

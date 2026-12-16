@@ -302,14 +302,8 @@ class TestResponseRiOwnership:
         ]
 
         if scf_drv.rank == mpi_master():
-            lin_3pa_str = np.array([
-                val.real for val in three_pa_results['3pa_strengths']
-                ['linear'].values()
-            ])
-            cir_3pa_str = np.array([
-                val.real for val in three_pa_results['3pa_strengths']
-                ['circular'].values()
-            ])
+            lin_3pa_str = three_pa_results['3pa_strengths']['linear']
+            cir_3pa_str = three_pa_results['3pa_strengths']['circular']
             es_dipole = np.array(esm_results['excited_state_dipole_moment'])
 
             assert np.max(

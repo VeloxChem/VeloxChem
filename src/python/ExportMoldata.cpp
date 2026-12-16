@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -286,6 +286,11 @@ export_moldata(py::module &m)
              "iatom"_a,
              "unit"_a = std::string("au"))
         .def("set_atom_coordinates", &CMolecule::set_atom_coordinates, "Sets coordinates (x,y,z) of atom.", "iatom"_a, "xyz"_a)
+        .def("set_atom_basis_label",
+             &CMolecule::set_atom_basis_label,
+             "Sets basis set label of atom, in upper case; the element label of the atom is kept.",
+             "iatom"_a,
+             "basis_label"_a)
         .def("atom_indices", &CMolecule::atom_indices, "Gets indices of atoms with requested atomic label.")
         .def("check_proximity",
              &CMolecule::check_proximity,

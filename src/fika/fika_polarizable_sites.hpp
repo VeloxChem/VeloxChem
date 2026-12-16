@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -28,6 +28,7 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
 //  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 //  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+//  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef fika_polarizable_sites_hpp
 #define fika_polarizable_sites_hpp
@@ -48,6 +49,7 @@ struct PolarizableSites {
   std::vector<Point3D<double>> positions;
   std::vector<Polarizability> polarizabilities;  // 3 x 3 (isotropic alpha as alpha I)
   std::vector<std::size_t> owners;
+  std::vector<int> atomic_numbers;  // element of each site's atom (element-pair switching)
 };
 
 /// The atoms of the polarizable region with a nonzero polarizability in their force field, residue

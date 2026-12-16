@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -615,7 +615,13 @@ class MolecularOrbitals:
         return MolecularOrbitals(orbs, enes, occs, orbs_type)
 
     @staticmethod
-    def match_hdf5(fname, nuclear_charges, basis_set, scf_type, label=''):
+    def match_hdf5(fname,
+                   nuclear_charges,
+                   basis_set,
+                   scf_type,
+                   label='',
+                   ecp_core_electrons=None,
+                   atom_basis_names=None):
         """
         Checks if the hdf5 file matches the given nuclear charges and basis set.
 
@@ -628,6 +634,14 @@ class MolecularOrbitals:
         :param scf_type:
             The type of SCF calculation (restricted, unrestricted, or
             restricted_openshell).
+        :param label:
+            The prefix of the orbital datasets in the hdf5 file.
+        :param ecp_core_electrons:
+            The number of ECP core electrons of each atom, or None to not
+            compare them.
+        :param atom_basis_names:
+            The basis set name of each atom, for a legacy file without
+            ecp_core_electrons, or None to not check such a file.
 
         :return:
             Whether the hdf5 file matches the given nuclear charges and basis set.
@@ -652,6 +666,26 @@ class MolecularOrbitals:
             h5_basis_set = hf.get('basis_set')[0].decode('utf-8')
             match_basis_set = (h5_basis_set.upper() == basis_set.upper())
 
+        match_ecp = True
+        if ecp_core_electrons is not None:
+            if 'ecp_core_electrons' in hf:
+                h5_ecp_core_electrons = np.array(hf.get('ecp_core_electrons'))
+                ref_ecp_core_electrons = np.array(ecp_core_electrons)
+                match_ecp = (h5_ecp_core_electrons.shape
+                             == ref_ecp_core_electrons.shape and
+                             (h5_ecp_core_electrons
+                              == ref_ecp_core_electrons).all())
+            elif atom_basis_names is not None:
+                # Prevent an ECP mismatch with a legacy checkpoint file
+                # without ecp_core_electrons, as in a rerun with use_ecp 'yes'
+                # and a heavy element with a non-def2 basis set.
+                names_with_ecp = [
+                    name for name, n_core in zip(
+                        atom_basis_names, ecp_core_electrons) if n_core > 0
+                ]
+                match_ecp = all(
+                    name.upper().startswith('DEF2-') for name in names_with_ecp)
+
         match_scf_type = False
         if (prefix + 'scf_type') in hf:
             h5_scf_type = hf.get(prefix + 'scf_type')[0].decode('utf-8')
@@ -668,7 +702,8 @@ class MolecularOrbitals:
 
         hf.close()
 
-        return (match_nuclear_charges and match_basis_set and match_scf_type)
+        return (match_nuclear_charges and match_basis_set and match_ecp and
+                match_scf_type)
 
     @staticmethod
     def create_nto(nto_orbitals_list, nto_lambdas_list, mo_type):

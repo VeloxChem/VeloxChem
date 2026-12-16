@@ -1,11 +1,14 @@
 from pathlib import Path
+from mpi4py import MPI
 import numpy as np
 import pytest
 
 from veloxchem.veloxchemlib import mpi_master
 from veloxchem.mpitask import MpiTask
+from veloxchem.outputstream import OutputStream
 from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.espchargesdriver import EspChargesDriver
+from veloxchem.respchargesdriver import RespChargesDriver
 from veloxchem.resultsio import read_results
 
 
@@ -152,3 +155,73 @@ class TestEspCharges:
 
             scf_h5_file = Path(chg_drv.filename + '_scf.h5')
             scf_h5_file.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_esp_methanol_driver_scf(self, tmp_path, ri):
+
+        # Without scf_results the driver runs the SCF itself, with ri taken
+        # from the method settings. The reference charges are those of
+        # test_esp_methanol.
+
+        here = Path(__file__).parent
+        inpfile = str(here / 'data' / 'methanol.inp')
+
+        task = MpiTask([inpfile, None])
+        work_dir = Path(task.mpi_comm.bcast(str(tmp_path), root=mpi_master()))
+
+        ref_esp_charges = {
+            False: np.array(
+                [0.038183, 0.091353, 0.018171, 0.013240, -0.474887, 0.313940]),
+            True: np.array([
+                0.0381445, 0.0914522, 0.0181317, 0.0132006, -0.4748232,
+                0.3138942
+            ])
+        }[ri]
+
+        chg_dict = {
+            'number_layers': 1,
+            'filename': str(work_dir / 'methanol_esp'),
+        }
+        method_dict = dict(task.input_dict['method_settings'])
+        method_dict['ri'] = 'yes' if ri else 'no'
+
+        chg_drv = EspChargesDriver(task.mpi_comm, task.ostream)
+        chg_drv.update_settings(chg_dict, method_dict)
+        q_fit = chg_drv.compute(task.molecule, task.ao_basis)
+
+        if task.mpi_rank == mpi_master():
+            assert np.max(np.abs(q_fit - ref_esp_charges)) < 1.0e-5
+
+    @pytest.mark.parametrize('driver_class',
+                             [EspChargesDriver, RespChargesDriver])
+    def test_method_settings_reach_scf_driver(self, driver_class):
+
+        comm = MPI.COMM_WORLD
+        ostream = OutputStream(None)
+
+        method_dict = {
+            'ri': 'no',
+            'force_ri': 'yes',
+            'ri_auxiliary_basis': 'def2-universal-jfit',
+            'dispersion': 'yes',
+            'cpcm_epsilon': '10.0',
+            'smd_solvent': 'ethanol',
+        }
+        chg_drv = driver_class(comm, ostream)
+        chg_drv.update_settings({}, method_dict)
+        scf_drv = ScfRestrictedDriver(comm, ostream)
+        chg_drv._set_additional_scf_settings(scf_drv)
+
+        assert scf_drv.ri is False
+        assert scf_drv.force_ri is True
+        assert scf_drv.ri_auxiliary_basis == 'def2-universal-jfit'
+        assert scf_drv.dispersion is True
+        assert scf_drv.cpcm_epsilon == 10.0
+        assert scf_drv.smd_solvent == 'ethanol'
+
+        # Settings that are not given keep the defaults of the SCF driver.
+        ref_scf_drv = ScfRestrictedDriver(comm, ostream)
+        scf_drv = ScfRestrictedDriver(comm, ostream)
+        driver_class(comm, ostream)._set_additional_scf_settings(scf_drv)
+        for key in method_dict:
+            assert getattr(scf_drv, key) == getattr(ref_scf_drv, key)

@@ -2,6 +2,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 from veloxchem.veloxchemlib import mpi_master
 from veloxchem.molecule import Molecule
@@ -15,7 +16,10 @@ from veloxchem.c6driver import C6Driver
 from veloxchem.lreigensolver import LinearResponseEigenSolver
 from veloxchem.tdaeigensolver import TdaEigenSolver
 from veloxchem.lrsolverunrest import LinearResponseUnrestrictedSolver
-from veloxchem.inputparser import (unparse_input, read_unparsed_input_from_hdf5)
+from veloxchem.quadraticresponsedriver import QuadraticResponseDriver
+from veloxchem.outputstream import OutputStream
+from veloxchem.inputparser import (unparse_input, read_unparsed_input_from_hdf5,
+                                   write_unparsed_input_to_hdf5)
 
 
 def _get_restricted_water():
@@ -509,3 +513,97 @@ def test_match_settings_allows_restart_without_settings_groups(tmp_path, ri):
     restarted_drv.compute(molecule, basis, restarted_scf_results)
 
     assert restarted_drv.restart is True
+
+
+@pytest.mark.solvers
+@pytest.mark.parametrize('ri', [False, True])
+def test_match_settings_allows_restart_with_ri_keys_in_checkpoint(
+        tmp_path, ri):
+
+    molecule, basis = _get_restricted_water()
+
+    reference_drv = LinearResponseSolver()
+    reference_drv.ostream.mute()
+
+    filename = _bcast_path_string(reference_drv.comm,
+                                  str(tmp_path / 'lr_ri_keys_in_checkpoint'))
+    scf_results = _run_restarted_restricted_scf(molecule,
+                                                basis,
+                                                filename,
+                                                ri=ri)
+    reference_scf_results = dict(scf_results)
+    reference_scf_results['filename'] = filename
+
+    _configure_lr(reference_drv, filename)
+    reference_drv.compute(molecule, basis, reference_scf_results)
+
+    checkpoint_file = _bcast_path_string(reference_drv.comm,
+                                         reference_drv.checkpoint_file)
+
+    # NOTE: ri_coulomb and ri_jk are not method keywords, so the checkpoint
+    # does not carry them. They are added here with the values set from ri
+    # for Hartree-Fock, as a checkpoint file written while they were listed
+    # carries them.
+    if reference_drv.rank == mpi_master():
+        method_input = read_unparsed_input_from_hdf5(
+            checkpoint_file, group_name='method_settings')
+        assert 'ri_coulomb' not in method_input
+        assert 'ri_jk' not in method_input
+        method_input['ri_coulomb'] = 'no'
+        method_input['ri_jk'] = 'yes' if ri else 'no'
+        write_unparsed_input_to_hdf5(checkpoint_file,
+                                     method_input,
+                                     group_name='method_settings')
+
+    reference_drv.comm.barrier()
+
+    restarted_drv = LinearResponseSolver()
+    restarted_drv.ostream.mute()
+    _configure_lr(restarted_drv, filename)
+    restarted_drv.checkpoint_file = checkpoint_file
+    restarted_drv.restart = True
+
+    # NOTE: compute calls match_settings once the SCF results are applied,
+    # and restart stays True only where the settings match.
+    restarted_scf_results = dict(scf_results)
+    restarted_scf_results['filename'] = filename
+    restarted_drv.compute(molecule, basis, restarted_scf_results)
+
+    assert restarted_drv.restart is True
+
+
+@pytest.mark.parametrize('driver_cls',
+                         [LinearResponseSolver, QuadraticResponseDriver])
+@pytest.mark.parametrize(
+    'method_dict, warned_key, expected_ri_coulomb, expected_ri_jk',
+    [
+        ({'ri_jk': 'no'}, 'ri_jk', False, True),
+        ({'ri': 'no', 'ri_coulomb': 'yes'}, 'ri_coulomb', False, False),
+        ({'ri': 'no'}, None, False, False),
+    ],
+)
+def test_ignored_ri_keys_warn(tmp_path, driver_cls, method_dict, warned_key,
+                              expected_ri_coulomb, expected_ri_jk):
+
+    comm = MPI.COMM_WORLD
+    output_file = _bcast_path_string(comm,
+                                     str(tmp_path / 'ignored_ri_keys.out'))
+
+    ostream = OutputStream.create_mpi_ostream(comm, output_file)
+    drv = driver_cls(comm, ostream)
+    drv.update_settings({}, method_dict)
+    ostream.close()
+
+    # NOTE: ri_coulomb and ri_jk follow ri and the functional (here
+    # Hartree-Fock), whatever the input gave.
+    assert drv.ri_coulomb == expected_ri_coulomb
+    assert drv.ri_jk == expected_ri_jk
+
+    if comm.Get_rank() == mpi_master():
+        output_text = Path(output_file).read_text()
+        if warned_key is None:
+            assert 'is ignored' not in output_text
+            assert 'are ignored' not in output_text
+        else:
+            assert (f'{driver_cls.__name__}: {warned_key} is ignored'
+                    in output_text)

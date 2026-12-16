@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -169,6 +169,12 @@ def check_rsp_hdf5(fname, labels, molecule, basis, dft_dict, pe_dict):
 
     if not valid_checkpoint:
         return False
+
+    # The checkpoint is compared with labels and the embedding text, not with
+    # the SCF reference itself. A change of the SCF orbitals that leaves
+    # these unchanged is not detected, for example other point charges,
+    # which enter the response only through the SCF orbitals.
+    # LinearSolver.match_settings compares the response and method settings.
 
     e_nuc = molecule.effective_nuclear_repulsion_energy(basis)
 

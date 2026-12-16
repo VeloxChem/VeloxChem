@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -41,6 +41,7 @@
 #include "ChemicalElement.hpp"
 #include "Codata.hpp"
 #include "CustomViews.hpp"
+#include "ErrorHandler.hpp"
 #include "StringFormat.hpp"
 
 CMolecule::CMolecule()
@@ -420,6 +421,15 @@ CMolecule::set_atom_coordinates(const int iatom, const std::vector<double>& xyz)
     {
         _coordinates[iatom] = TPoint<double>({xyz[0], xyz[1], xyz[2]});
     }
+}
+
+auto
+CMolecule::set_atom_basis_label(const int iatom, const std::string& basis_label) -> void
+{
+    errors::assertMsgCritical((iatom >= 0) && (iatom < number_of_atoms()),
+                              std::string("Molecule.set_atom_basis_label: Index of atom is out of range"));
+
+    _atom_basis_labels[iatom].first = format::upper_case(basis_label);
 }
 
 auto

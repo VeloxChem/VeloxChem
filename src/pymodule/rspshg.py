@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -62,13 +62,6 @@ class SHG(ResponseProperty):
         rsp_dict['order'] = 'quadratic'
         rsp_dict['residue'] = 'none'
         rsp_dict['is_complex'] = 'yes'
-
-        rsp_dict['a_operator'] = 'dipole'
-        rsp_dict['b_operator'] = 'dipole'
-        rsp_dict['c_operator'] = 'dipole'
-
-        rsp_dict['a_components'] = 'xyz'
-        rsp_dict['b_components'] = 'xyz'
 
         if 'frequencies' not in rsp_dict:
             rsp_dict['frequencies'] = '0'

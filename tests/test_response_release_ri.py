@@ -294,10 +294,12 @@ class TestResponseReleaseRi:
                            ('TddftOrbitalResponse', True)]),
         ('polgrad_task', [('LinearResponseSolver', True)]),
     ])
-    def test_input_releases_the_response(self, monkeypatch, task, expected):
+    def test_input_releases_the_response(self, monkeypatch, capsys, task,
+                                         expected):
 
         releases = self.run_input(monkeypatch, self.input_lines[task])
 
         # NOTE: True is an RI set held when it was released; the response's
         # comes first, before the CPHF that follows it.
         assert releases == expected
+        capsys.readouterr()

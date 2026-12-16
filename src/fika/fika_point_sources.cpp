@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -28,6 +28,7 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
 //  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 //  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+//  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "fika_point_sources.hpp"
 
@@ -48,6 +49,9 @@ auto classical_charges(const ClassicalSystem& system) -> PointCharges {
       const auto coordinates = residue.molecule().coordinates();
       result.charges.insert(result.charges.end(), charges.begin(), charges.end());
       result.coordinates.insert(result.coordinates.end(), coordinates.begin(), coordinates.end());
+      for (const auto& element : residue.molecule().elements()) {
+        result.atomic_numbers.push_back(element.atomic_number());
+      }
       result.residue_offsets.push_back(result.charges.size());
     }
   }

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from veloxchem.veloxchemlib import mpi_master
+from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master
 from veloxchem.molecule import Molecule
 from veloxchem.mpitask import MpiTask
 from veloxchem.scfrestdriver import ScfRestrictedDriver
@@ -136,6 +136,50 @@ class TestRespCharges:
 
             scf_h5_file = Path(chg_drv.filename + '_scf.h5')
             scf_h5_file.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize('bond_indices, offset, is_below_threshold', [
+        ([1, 3], -0.01, True),
+        ([1, 3], 0.01, False),
+        ([1, 2], -0.01, True),
+        ([1, 2], 0.01, False),
+    ], ids=[
+        'ch-below-cutoff', 'ch-above-cutoff', 'co-below-cutoff',
+        'co-above-cutoff'
+    ])
+    def test_generate_constraints_with_bond_threshold(
+            self, bond_indices, offset, is_below_threshold):
+
+        # Explicit atom order: C, O, H(C), H(C), H(C), H(O)
+        molecule = Molecule.read_xyz_string("""
+            6
+            methanol
+            C  0.000000  0.000000  0.000000
+            O  1.430000  0.000000  0.000000
+            H -0.363300  1.027700  0.000000
+            H -0.363300 -0.513900  0.890000
+            H -0.363300 -0.513900 -0.890000
+            H  1.734000  0.910000  0.000000
+            """)
+
+        radii_in_angstrom = (molecule.covalent_radii_to_numpy() *
+                             bohr_in_angstrom())
+        i, j = [idx - 1 for idx in bond_indices]
+        cutoff = radii_in_angstrom[i] + radii_in_angstrom[j] + 0.4
+
+        molecule.set_distance(bond_indices,
+                              cutoff + offset,
+                              'angstrom',
+                              verbose=False)
+
+        chg_drv = RespChargesDriver()
+        _, constr_2 = chg_drv.generate_constraints(molecule)
+
+        if is_below_threshold:
+            expected_constr_2 = [0, -1, 0, 3, 4, -1]
+        else:
+            expected_constr_2 = [-1] * molecule.number_of_atoms()
+
+        assert constr_2 == expected_constr_2
 
     def test_get_origin_and_charge_dipole(self):
 

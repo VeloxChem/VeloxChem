@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -39,6 +39,51 @@ import time as tm
 from .veloxchemlib import mpi_master
 from .veloxchemlib import get_number_of_threads
 from .errorhandler import assert_msg_critical
+from ._version import __version__
+
+
+def format_float(value, width, decimals):
+    """
+    Formats a real number right-aligned in a column, with a leading blank and
+    a place for the sign (also for a positive number).
+
+    The number is printed in fixed-point notation with at most `decimals`
+    decimals and at most 15 significant digits, with fewer decimals as the
+    integer part grows. When not even one decimal fits, it is printed
+    in scientific notation.
+
+    :param value:
+        The real number.
+    :param width:
+        The width of the column (at least 10).
+    :param decimals:
+        The maximum number of decimals (at least 1).
+
+    :return:
+        The formatted string, of length `width`.
+    """
+
+    assert_msg_critical(
+        width >= 10 and decimals >= 1,
+        'format_float: width must be at least 10 and decimals at least 1')
+
+    # Number of integer digits after rounding to an integer, one for an
+    # absolute value below 1. The printed number has as many integer digits
+    # or one fewer.
+    int_digits = len(f'{abs(value):.0f}')
+
+    # Fixed-point notation: the decimals left after the blank, the sign, the
+    # integer part and the decimal point, and at most 15 significant digits.
+    ndec = min(decimals, 15 - int_digits, width - 3 - int_digits)
+    if ndec >= 1:
+        return f'{value:{width}.{ndec}f}'
+
+    # Scientific notation: the decimals left after the blank, the sign, one
+    # digit, the decimal point, 'e', the exponent sign and the exponent
+    # digits (2 or 3 depending on int_digits).
+    exp_digits = 3 if int_digits >= 100 else 2
+    ndec_exp = min(decimals, width - 6 - exp_digits)
+    return f'{value:{width}.{ndec_exp}e}'
 
 
 class OutputStream:
@@ -425,8 +470,9 @@ class OutputStream:
         self.print_title('')
         self.print_title('VELOXCHEM')
         self.print_title('AN ELECTRONIC STRUCTURE CODE')
+        self.print_title(f'Version {__version__}')
         self.print_title('')
-        self.print_title('Copyright 2018-2025 VeloxChem developers')
+        self.print_title('Copyright 2018-2026 VeloxChem developers')
         self.print_separator()
         exec_str = 'VeloxChem execution started'
         if num_nodes > 1:

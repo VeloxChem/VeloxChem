@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -37,7 +37,6 @@
 
 #include "AODensityMatrix.hpp"
 #include "AOKohnShamMatrix.hpp"
-#include "Dense4DTensor.hpp"
 #include "DenseMatrix.hpp"
 
 namespace dftsubmat {  // dftsubmat namespace
@@ -126,16 +125,6 @@ void distributeSubMatrixToDenseMatrix(CDenseMatrix&           matrix,
                                       const CDenseMatrix&     subMatrix,
                                       const std::vector<int>& aoIndices,
                                       const int               naos);
-
-/**
- Distributes partial Wxc tensor (pair functional) to full Wxc tensor.
-
- @param fullTensor the full Wxc tensor.
- @param subMatrix the partial Wxc matrix.
- @param aoIndices the index mapping from partial to full.
- @param aoCount the number of indices in partial matrix.
- */
-auto distributeSubmatrixTo4DTensor(CDense4DTensor& fullTensor, const CDenseMatrix& subMatrix, const std::vector<int>& aoIndices) -> void;
 
 }  // namespace dftsubmat
 

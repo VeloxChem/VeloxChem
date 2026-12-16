@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -71,6 +71,7 @@ class EmbeddingPotfileWriter:
         db_dir = get_data_path() / "environment_parameters"
         if self.rank == mpi_master():
             sep_db = self._load_pe_db(db_dir / "pe_sep.csv")
+            pspc_db = self._load_pe_db(db_dir / "pe_pspc.csv")
             cp3_db = self._load_pe_db(db_dir / "pe_cp3.csv")
             tip3p_db = self._build_tip3p_db()
             ff19sb_db = self._build_ff19sb_db(
@@ -79,6 +80,7 @@ class EmbeddingPotfileWriter:
             )
         else:
             sep_db = None
+            pspc_db = None
             cp3_db = None
             tip3p_db = None
             ff19sb_db = None
@@ -86,6 +88,9 @@ class EmbeddingPotfileWriter:
         self.pe_models = {
             "SEP": {
                 "db": self.comm.bcast(sep_db, root=mpi_master())
+            },
+            "PSPC": {
+                "db": self.comm.bcast(pspc_db, root=mpi_master())
             },
             "CP3": {
                 "db": self.comm.bcast(cp3_db, root=mpi_master())
@@ -103,7 +108,7 @@ class EmbeddingPotfileWriter:
         self.npe_model = None
 
     def _load_pe_db(self, csv_path: Path) -> dict:
-        """Load a SEP or CP3 parameter database."""
+        """Load a SEP, PSPC or CP3 parameter database."""
         txt_path = csv_path.with_suffix(".txt")
         if not csv_path.is_file():
             raise FileNotFoundError(f"Parameter file not found: {csv_path}")
@@ -279,7 +284,15 @@ class EmbeddingPotfileWriter:
             self,
             pe_model: str | list[str] | tuple[str, ...] | None = None,
             npe_model: str | list[str] | tuple[str, ...] | None = None):
-        """Select the PE and/or NPE parameter models used for writing."""
+        """
+        Select the PE and/or NPE parameter models used for writing.
+
+        The parameters of several models are merged. An atom of a residue
+        defined by more than one model must have the same parameters in
+        each; otherwise a ValueError is raised. SEP and PSPC both define
+        water (WAT, HOH, SOL) with different parameters, so they cannot be
+        combined.
+        """
         if pe_model is None and npe_model is None:
             raise ValueError(
                 "At least one of pe_model or npe_model must be provided.")
@@ -474,29 +487,58 @@ class EmbeddingPotfileWriter:
         return db[db_resname][resolved]
 
     @staticmethod
-    def _ensure_no_split_residues_between_pe_and_npe(snapshot: dict):
-        pe_ids = np.asarray(snapshot.get("pe_resindices",
-                                         snapshot.get("pe_resids", [])),
-                            dtype=int)
-        npe_ids = np.asarray(snapshot.get("npe_resindices",
-                                          snapshot.get("npe_resids", [])),
-                             dtype=int)
+    def _region_resindices(snapshot: dict, region: str):
+        """
+        Gets the residue indices of a region, one per atom. The source resids
+        cannot stand in: a PDB can reuse a resid across chains.
+        """
+
+        resindices = snapshot.get(f"{region}_resindices")
+        resindices = np.asarray([] if resindices is None else resindices,
+                                dtype=int)
+        coords = snapshot.get(f"{region}_coords")
+        atom_count = 0 if coords is None else len(coords)
+        if resindices.size != atom_count:
+            raise ValueError(
+                f"{region}_resindices is missing or wrong length in snapshots "
+                f"({resindices.size} for {atom_count} atoms).")
+        return resindices
+
+    @classmethod
+    def _ensure_no_split_residues_between_pe_and_npe(cls, snapshot: dict):
+        pe_ids = cls._region_resindices(snapshot, "pe")
+        npe_ids = cls._region_resindices(snapshot, "npe")
         if pe_ids.size == 0 or npe_ids.size == 0:
             return
         shared = np.intersect1d(np.unique(pe_ids), np.unique(npe_ids))
         if shared.size:
             frame = int(snapshot.get("frame", -1))
+            pe_resids = np.asarray(snapshot.get("pe_resids", pe_ids),
+                                   dtype=int)
+            labels = [
+                f"{int(index) + 1} (source resid "
+                f"{int(pe_resids[pe_ids == index][0])})" for index in shared
+            ]
             raise ValueError(
                 "Snapshot contains residues split between PE and NPE regions "
-                f"(frame {frame}, shared residue ids: {shared.tolist()}). "
+                f"(frame {frame}, shared residue indices: "
+                f"{', '.join(labels)}). "
                 "PE/NPE partitioning must be residue-exclusive.")
 
     @classmethod
-    def _validate_residue_atom_patterns(cls, atom_names, residue_ids, resnames,
-                                        region: str):
+    def _validate_residue_atom_patterns(cls, atom_names, residue_ids, resids,
+                                        resnames, region: str):
         atom_names = np.asarray(atom_names, dtype=object)
         residue_ids = np.asarray(residue_ids, dtype=int)
+        resids = np.asarray(resids, dtype=int)
         resnames = np.asarray(resnames, dtype=object)
+
+        # the residue index as written in the potfile (resindices + 1)
+        def label(residue_id):
+            resid = int(resids[residue_ids == residue_id][0])
+            return (f"residue index {int(residue_id) + 1} "
+                    f"(source resid {resid})")
+
         for resname in np.unique(resnames):
             mask = (resnames == resname)
             unique_ids = np.unique(residue_ids[mask])
@@ -510,14 +552,14 @@ class EmbeddingPotfileWriter:
                 if current != reference:
                     raise ValueError(
                         f"Inconsistent {region} atom pattern detected for "
-                        f"residue name '{resname}'. Residue id "
-                        f"{int(unique_ids[0])} has pattern {reference}, while "
-                        f"residue id {int(residue_id)} has pattern {current}. "
-                        f"{region} residues with the same residue name must "
-                        "contain the same ordered atom list.")
+                        f"residue name '{resname}'. "
+                        f"{label(unique_ids[0]).capitalize()} has pattern "
+                        f"{reference}, while {label(residue_id)} has pattern "
+                        f"{current}. {region} residues with the same residue "
+                        "name must contain the same ordered atom list.")
 
-    @staticmethod
-    def _snapshot_arrays(snapshot):
+    @classmethod
+    def _snapshot_arrays(cls, snapshot):
         arrays = {}
         for region in ("pe", "npe"):
             arrays[region] = {
@@ -527,10 +569,7 @@ class EmbeddingPotfileWriter:
                                        dtype=object),
                 "resids": np.asarray(snapshot.get(f"{region}_resids", []),
                                      dtype=int),
-                "resindices": np.asarray(snapshot.get(
-                    f"{region}_resindices",
-                    snapshot.get(f"{region}_resids", [])),
-                                         dtype=int),
+                "resindices": cls._region_resindices(snapshot, region),
                 "resnames": np.asarray(snapshot.get(f"{region}_resnames", []),
                                        dtype=object),
                 "atom_names": np.asarray(snapshot.get(f"{region}_atom_names",
@@ -566,6 +605,7 @@ class EmbeddingPotfileWriter:
                     )
             self._validate_residue_atom_patterns(data["atom_names"],
                                                  data["resindices"],
+                                                 data["resids"],
                                                  data["resnames"],
                                                  region.upper())
         self._ensure_no_split_residues_between_pe_and_npe(snapshot)
@@ -646,14 +686,23 @@ class EmbeddingPotfileWriter:
         output = StringIO()
         self._write_source(output, snapshot, source)
         output.write("@environment\nunits: angstrom\nxyz:\n")
+        # The residue index field holds resindices + 1 (1-based, as PDB
+        # resids are), not the source resid: the potfile reader groups atoms
+        # into residues by this field alone, and a PDB can reuse a resid
+        # across chains (or after resid 9999). With the source resid, the
+        # reader would merge two residues with the same resid on adjacent
+        # lines, and stop with "duplicate residue index" when they are not
+        # adjacent. The errors of _validate_residue_atom_patterns and
+        # _ensure_no_split_residues_between_pe_and_npe name the same 1-based
+        # index.
         for region, data in (("pe", pe), ("npe", npe)):
-            for coords, element, resname, resid, atom_name in zip(
+            for coords, element, resname, resindex, atom_name in zip(
                     data["coords"], data["elements"], data["resnames"],
-                    data["resids"], data["atom_names"]):
+                    data["resindices"], data["atom_names"]):
                 x, y, z = coords
                 output.write(
                     f"{str(element):<2} {x:12.6f} {y:12.6f} {z:12.6f}  "
-                    f"{str(resname)}_{region}  {int(resid)}  "
+                    f"{str(resname)}_{region}  {int(resindex) + 1}  "
                     f"{str(atom_name)}\n")
         output.write("@end\n\n@charges\n")
 

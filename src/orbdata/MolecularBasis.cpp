@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -120,8 +120,11 @@ CMolecularBasis::operator!=(const CMolecularBasis &other) const -> bool
 auto
 CMolecularBasis::add(const CAtomBasis &basis) -> void
 {
-    auto pos = std::ranges::find_if(
-        _basis_sets, [&](const auto &abas) { return (abas.get_name() == basis.get_name()) && (abas.get_identifier() == basis.get_identifier()); });
+    // An atom basis is reused only when it equals the one added, ECP included.
+    // MolecularBasis.read gives a ghost atom (Bq_I) the identifier, name and
+    // functions of its element but no ECP, so it does not share the atom basis
+    // of a real atom of that element that has an ECP.
+    auto pos = std::ranges::find_if(_basis_sets, [&](const auto &abas) { return abas == basis; });
 
     if (pos == _basis_sets.end())
     {
@@ -515,7 +518,10 @@ CMolecularBasis::get_label() const -> std::string
     {
         auto name = bas.get_name();
 
-        if (std::find(bas_names.begin(), bas_names.end(), name) == bas_names.end())
+        // Dummy atoms (Bq) are not counted, as in _labels_frequency_map.
+        const bool is_dummy = (bas.get_identifier() == 0) && name.empty();
+
+        if ((!is_dummy) && (std::find(bas_names.begin(), bas_names.end(), name) == bas_names.end()))
         {
             bas_names.push_back(name);
         }
@@ -615,7 +621,15 @@ CMolecularBasis::_labels_frequency_map() const -> std::unordered_map<std::string
 {
     std::unordered_map<std::string, int> freqmap;
 
-    std::ranges::for_each(_indices, [&](const int i) { freqmap[_basis_sets[i].get_name()]++; });
+    // MolecularBasis.read gives a dummy atom (Bq) an atom basis with
+    // identifier 0, an empty name and no functions; it is not counted. A ghost
+    // atom (Bq_O) gets the atom basis of its element, with the identifier of
+    // the element and the name of the basis set, and is counted.
+    std::ranges::for_each(_indices, [&](const int i) {
+        const auto &abas = _basis_sets[i];
+        const bool is_dummy = (abas.get_identifier() == 0) && abas.get_name().empty();
+        if (!is_dummy) { freqmap[abas.get_name()]++; }
+    });
 
     return freqmap;
 }

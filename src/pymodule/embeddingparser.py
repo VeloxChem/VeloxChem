@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -121,8 +121,8 @@ class EmbeddingParser(TrajectoryParserBase):
         :param filename:
             Output potential-file path.
         :param pe_model:
-            PE model name or sequence of names, such as ``"SEP"`` or
-            ``["CP3", "SEP"]``.
+            PE model name or sequence of names, such as ``"SEP"``,
+            ``"PSPC"`` or ``["CP3", "SEP"]``.
         :param npe_model:
             NPE model name or sequence of names, such as ``"tip3p"`` or
             ``["ff19sb", "tip3p"]``.
@@ -276,7 +276,8 @@ class EmbeddingParser(TrajectoryParserBase):
             if len(fields) not in (6, 7):
                 raise ValueError(
                     f"{source}: xyz line {line_number}: needs element, "
-                    "three coordinates, residue, resid and atom name")
+                    "three coordinates, residue name, residue index and atom "
+                    "name")
             try:
                 coordinates = [float(value) * scale for value in fields[1:4]]
             except ValueError:
