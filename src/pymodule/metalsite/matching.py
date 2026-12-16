@@ -998,6 +998,13 @@ class SiteMatcher(Shell):
 
         self.ostream.print_blank()
 
+        if entry['status'] == 'state':
+            self.ostream.print_info(
+                f'{name}: was fitted for another charge or spin state of the '
+                'metals, so nothing was measured.')
+            self.ostream.flush()
+            return
+
         if entry['status'] == 'composition':
             self.ostream.print_info(
                 f'{name}: holds different atoms, so nothing was measured.')
@@ -1144,7 +1151,8 @@ class SiteMatcher(Shell):
         """
         Measures a described site against every template, without an opinion.
 
-        Per template: the same atoms or not ('composition'), the same coarse
+        Per template: the same charge and spin state of the metals or not
+        ('state'), the same atoms or not ('composition'), the same coarse
         coordination or not ('spec'), and when both hold the best atom mapping
         and the geometric agreement of every region of RMSD_REGIONS under
         it.
@@ -1177,6 +1185,13 @@ class SiteMatcher(Shell):
                 'metal_bonds': None,
                 'regions': {},
             }
+
+            if not self.same_state(template, described):
+                # the same atoms with other charges or spins on the metals
+                # need other parameters, however well the geometry fits
+                entry['status'] = 'state'
+                findings[name] = entry
+                continue
 
             if template['composition'] != described['composition']:
                 # not the same atoms, so there is nothing to map onto
@@ -1219,6 +1234,40 @@ class SiteMatcher(Shell):
             findings[name] = entry
 
         return findings
+
+    @on_master
+    def same_state(self, template, described):
+        """
+        Says whether a template was fitted for the charge and spin state the
+        site is in.
+
+        :param template:
+            The template.
+        :param described:
+            The site.
+
+        :return:
+            True when they agree, or when one of the two does not say.
+        """
+
+        state = template.get('state')
+
+        if state is None or described.get('metal_charges') is None:
+            return True
+
+        current = util.site_state(described)
+
+        def metals(entries):
+            return sorted((entry['element'], entry['charge'])
+                          for entry in entries)
+
+        if metals(state['metals']) != metals(current['metals']):
+            # a different set of elements is a different composition, which
+            # says more than a different state
+            return (sorted(entry['element'] for entry in state['metals']) !=
+                    sorted(entry['element'] for entry in current['metals']))
+
+        return state['multiplicity'] == current['multiplicity']
 
     @on_master
     def select_template(self, comparison, criteria, criteria_name, template):
@@ -1434,6 +1483,9 @@ class SiteMatcher(Shell):
             A description of what stands in the way, or None when nothing
             does.
         """
+
+        if entry['status'] == 'state':
+            return 'different metal charge or spin state'
 
         if entry['status'] == 'composition':
             return 'different atoms'

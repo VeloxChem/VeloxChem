@@ -44,6 +44,7 @@ milliseconds belongs on a shell, decorated.
 from mpi4py import MPI
 from pathlib import Path
 import functools
+import json
 import numpy as np
 import sys
 
@@ -61,25 +62,40 @@ except ImportError:
 # center that is found but not supported is reported rather than ignored.
 METAL_ELEMENTS = ('Zn', 'Fe', 'Cu', 'Mg', 'Mn', 'Co', 'Ni', 'Ca', 'Cd')
 
-# Elements the builder is validated for. The literature distances, the
-# formal charges and the coordination rules have only been checked against
-# zinc sites, so anything else is rejected instead of silently treated as
-# if it behaved the same way.
-SUPPORTED_METAL_ELEMENTS = ('Zn', )
-
-# Formal charges assumed for bare metal ions. Only used for the active site
-# charge bookkeeping, which is checked rather than trusted.
-METAL_FORMAL_CHARGES = {
-    'Zn': 2,
-    'Mg': 2,
-    'Ca': 2,
-    'Mn': 2,
-    'Ni': 2,
-    'Co': 2,
-    'Cd': 2,
-    'Fe': 2,
-    'Cu': 2,
+# The oxidation states a metal can be given, by element: the residue template
+# of the protein force field's ion file that describes the ion, and the
+# numbers of unpaired electrons the d shell can hold, high spin first. An
+# element without an entry is rejected instead of silently treated as if it
+# behaved like one that has been checked.
+METAL_STATES = {
+    'Zn': {
+        2: {
+            'template': 'ZN',
+            'unpaired': (0, ),
+        },
+    },
+    'Fe': {
+        2: {
+            'template': 'FE2',
+            'unpaired': (4, 2, 0),
+        },
+        3: {
+            'template': 'FE',
+            'unpaired': (5, 3, 1),
+        },
+    },
 }
+
+SUPPORTED_METAL_ELEMENTS = tuple(METAL_STATES)
+
+# The charge of a metal that has only one plausible oxidation state. Any
+# other element has to be given one through metal_charges: a wrong guess
+# would produce a plausible but wrong force field.
+DEFAULT_METAL_CHARGES = {'Zn': 2}
+
+# Supported elements no finished run has been checked for yet. They are used
+# with a printed warning.
+UNVALIDATED_METAL_ELEMENTS = ('Fe', )
 
 # Elements that can donate a lone pair to a metal center.
 DONOR_ELEMENTS = ('N', 'O', 'S', 'Se')
@@ -204,6 +220,9 @@ ENZYME_SYSTEM_FILE = 'enzyme_system.xml'
 # of its own and is deliberately not written here, since it carries
 # seeded force constants rather than fitted ones.
 FORCEFIELD_FILE = 'forcefield.json'
+# what each result of the QM was computed for, so that a later run does not
+# pick up the result of another charge or spin state
+RUN_STATE_FILE = 'run_state.json'
 
 # Written into the comment of an atom by annotate_atoms, so that a force
 # field on its own still says which atoms these are. The truncation is
@@ -538,6 +557,212 @@ def residue_label(residue):
     """
 
     return f'{residue.name}{residue.id}'
+
+
+def metal_label(metal):
+    """
+    Returns the FE602-style label of a metal entry of the binding modes.
+
+    :param metal:
+        The metal entry.
+
+    :return:
+        The label.
+    """
+
+    return f'{metal["res_name"]}{metal["resid"]}'
+
+
+def _metal_setting(table, metal):
+    """
+    Looks up what a setting says about one metal: its label wins over its
+    element.
+
+    :param table:
+        The setting, keyed by label ('FE602') or by element ('Fe').
+    :param metal:
+        The metal entry.
+
+    :return:
+        The value, or None when the setting says nothing about the metal.
+    """
+
+    for key in (metal_label(metal), metal['element']):
+        if table and key in table:
+            return table[key]
+
+    return None
+
+
+def check_metal_keys(table, metals, setting):
+    """
+    Checks that every key of a per-metal setting names a metal of the
+    structure, so that a misspelled label is not silently ignored.
+
+    :param table:
+        The setting, or None.
+    :param metals:
+        Every metal entry of the structure.
+    :param setting:
+        The name of the setting, for the error message.
+    """
+
+    known = {metal_label(metal) for metal in metals}
+    known |= {metal['element'] for metal in metals}
+    unknown = [key for key in (table or {}) if key not in known]
+
+    assert_msg_critical(
+        not unknown, f'{setting}: {unknown} name(s) no metal of this '
+        f'structure. It can be keyed on {sorted(known)}')
+
+
+def metal_charge(metal, metal_charges):
+    """
+    Returns the oxidation state of a metal.
+
+    :param metal:
+        The metal entry.
+    :param metal_charges:
+        The metal_charges setting, or None.
+
+    :return:
+        The formal charge.
+    """
+
+    element = metal['element']
+    label = metal_label(metal)
+    states = METAL_STATES[element]
+    charge = _metal_setting(metal_charges, metal)
+
+    if charge is None:
+        charge = DEFAULT_METAL_CHARGES.get(element)
+
+    assert_msg_critical(
+        charge is not None, f'metal_charges: the oxidation state of {label} '
+        f'must be given, since {element} can be any of {sorted(states)}. Set '
+        f"metal_charges = {{'{element}': {max(states)}}} or name one metal "
+        f"as {{'{label}': {max(states)}}}")
+
+    assert_msg_critical(
+        charge in states, f'metal_charges: {element} with charge {charge} is '
+        f'not supported for {label}. Known charges: {sorted(states)}')
+
+    return int(charge)
+
+
+def site_spin_state(metals, multiplicity, metal_spins):
+    """
+    Works out the multiplicity of a site and the unpaired electrons of its
+    metals from the two settings that can name them.
+
+    :param metals:
+        The metal entries of the site, with their formal charges.
+    :param multiplicity:
+        The multiplicity setting, or None.
+    :param metal_spins:
+        The metal_spins setting: signed numbers of unpaired electrons by
+        label or element, or None.
+
+    :return:
+        The tuple of the multiplicity and the list of signed unpaired
+        electrons per metal, which is None when metal_spins is not set.
+    """
+
+    unpaired = [
+        METAL_STATES[metal['element']][metal['formal_charge']]['unpaired']
+        for metal in metals
+    ]
+
+    if metal_spins:
+        spins = []
+        for metal, allowed in zip(metals, unpaired):
+            label = metal_label(metal)
+            spin = _metal_setting(metal_spins, metal)
+            if spin is None and allowed == (0, ):
+                spin = 0
+            assert_msg_critical(
+                spin is not None, f'metal_spins: nothing is given for {label}')
+            assert_msg_critical(
+                abs(spin) in allowed, f'metal_spins: {label} with charge '
+                f'{metal["formal_charge"]:+d} cannot have {spin} unpaired '
+                f'electrons. Possible numbers: {list(allowed)}, negative for '
+                'the opposite direction')
+            spins.append(int(spin))
+
+        net = sum(spins)
+        assert_msg_critical(
+            net >= 0, f'metal_spins: the spins add up to {net}. Swap all '
+            'signs, so that the excess is positive')
+        assert_msg_critical(
+            multiplicity is None or multiplicity == net + 1,
+            f'metal_spins gives multiplicity {net + 1}, but multiplicity is '
+            f'set to {multiplicity}. Set only one of the two')
+
+        return net + 1, spins
+
+    if multiplicity is None:
+        open_shell = [
+            metal_label(metal) for metal, allowed in zip(metals, unpaired)
+            if allowed != (0, )
+        ]
+        parallel = sum(max(allowed) for allowed in unpaired) + 1
+        assert_msg_critical(
+            not open_shell, 'multiplicity: the spin state of '
+            f'{", ".join(open_shell)} must be given. Set multiplicity '
+            f'({parallel} for high spin and parallel), or metal_spins for '
+            'antiparallel spins')
+        return 1, None
+
+    return int(multiplicity), None
+
+
+def site_state(active_site):
+    """
+    The charge and spin state of an active site, in a form that can be
+    written to a file and compared.
+
+    :param active_site:
+        The active site.
+
+    :return:
+        The dictionary of the metals, the multiplicity and the charge.
+    """
+
+    molecule = active_site['molecule']
+    labels = molecule.get_labels()
+    metals = active_site['metal_indices']
+    charges = active_site.get('metal_charges')
+    spins = active_site.get('metal_spins')
+
+    return {
+        'metals': [{
+            'element': labels[index],
+            'charge': None if charges is None else int(charges[i]),
+            'unpaired': None if spins is None else int(spins[i]),
+        } for i, index in enumerate(metals)],
+        'multiplicity': int(molecule.get_multiplicity()),
+        'charge': int(round(molecule.get_charge())),
+    }
+
+
+def load_run_state(folder):
+    """
+    Reads what the results in a folder were computed for.
+
+    :param folder:
+        The folder of a run.
+
+    :return:
+        The state by result file name, or None when the folder has no state
+        file, which is the case for runs made before it was introduced.
+    """
+
+    path = Path(folder) / RUN_STATE_FILE
+
+    if not path.is_file():
+        return None
+
+    return json.loads(path.read_text())
 
 
 def _site_index_map(active_site):

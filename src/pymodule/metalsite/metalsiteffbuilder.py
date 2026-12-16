@@ -33,6 +33,7 @@
 from mpi4py import MPI
 from pathlib import Path
 from enum import IntEnum
+import json
 import numpy as np
 import time
 import sys
@@ -91,7 +92,7 @@ STAGE_FIELDS = {
 
 class MetalSiteForceFieldBuilder:
     """
-    Builds a bonded force field for the zinc center of a metallo-enzyme.
+    Builds a bonded force field for the metal center of a metallo-enzyme.
 
     Identifies the coordination sphere, fixes the protonation of the
     coordinating residues, truncates a QM active site at the CA-CB bonds,
@@ -140,6 +141,14 @@ class MetalSiteForceFieldBuilder:
           contact is still a bond. A contact up to util.REPORT_CUTOFF_MARGIN
           further out is still reported for review.
         - prepare_protein: if the loaded pdb structure should be prepared with pdbfixer first
+        - metal_charges: The oxidation state of the metals, by element ('Fe')
+          or by label ('FE602'). Must be given for iron; zinc is +2.
+        - multiplicity: The multiplicity of the active site. Must be given for
+          iron, here or through metal_spins.
+        - metal_spins: The signed number of unpaired electrons of each metal,
+          by element or label, for antiparallel spins: {'FE602': 5, 'FE603': -5}.
+          Sets the multiplicity and forces an unrestricted SCF that starts
+          from these spins.
         - scf_drv: SCF driver instance that can be used to override the automatically generated one
         - xcfun: The exchange-correlation functional used when scf_drv is not
           provided
@@ -224,6 +233,11 @@ class MetalSiteForceFieldBuilder:
         self.metal_bond_cutoff = 3.0
         self.prepare_protein = True
 
+        # the charge and spin state of the metals
+        self.metal_charges = None
+        self.multiplicity = None
+        self.metal_spins = None
+
         self.scf_drv = None
         self.xcfun = 'PBE0'
         self.basis_set_label = 'def2-svp'
@@ -306,7 +320,10 @@ class MetalSiteForceFieldBuilder:
             add_metal_planarity_impropers=self.add_metal_planarity_impropers,
             reparameterize_metal_angles=self.reparameterize_metal_angles,
             default_metal_bond_equilibria=self.default_metal_bond_equilibria,
-            default_metal_angle_equilibria=self.default_metal_angle_equilibria)
+            default_metal_angle_equilibria=self.default_metal_angle_equilibria,
+            metal_charges=self.metal_charges,
+            multiplicity=self.multiplicity,
+            metal_spins=self.metal_spins)
 
     def _qm(self):
         """
@@ -1098,6 +1115,7 @@ class MetalSiteForceFieldBuilder:
         self._save_intermediate(
             util.GEOMETRY_FILE,
             lambda path: optimized.write_xyz_file(str(path)))
+        self._save_run_state(util.GEOMETRY_FILE)
         self._adopt_geometry(optimized)
 
         return opt_results
@@ -1145,6 +1163,7 @@ class MetalSiteForceFieldBuilder:
 
         self._save_intermediate(util.HESSIAN_FILE,
                                 lambda path: np.savetxt(path, hessian))
+        self._save_run_state(util.HESSIAN_FILE, qm.scf_summary)
 
         # a fit above this was made from a different Hessian
         self._enter(Stage.ACTIVE_SITE)
@@ -1171,13 +1190,15 @@ class MetalSiteForceFieldBuilder:
         self._require('calculate_partial_charges', Stage.ACTIVE_SITE)
         active_site = self._active_site
 
+        qm = self._qm()
         if self.do_resp:
-            charges = self._qm().compute_resp_charges(active_site)
+            charges = qm.compute_resp_charges(active_site)
         else:
-            charges = self._qm().d4_charges(active_site)
+            charges = qm.d4_charges(active_site)
 
         self._save_intermediate(util.CHARGES_FILE,
                                 lambda path: np.savetxt(path, charges))
+        self._save_run_state(util.CHARGES_FILE, qm.scf_summary)
 
         # a fit above this carries different charges
         self._enter(Stage.ACTIVE_SITE)
@@ -1220,6 +1241,17 @@ class MetalSiteForceFieldBuilder:
         """
 
         self._require('build_forcefield', Stage.ACTIVE_SITE)
+
+        # only what is not handed in would be read from the folder
+        supplied = {
+            util.GEOMETRY_FILE: opt_geometry,
+            util.HESSIAN_FILE: hessian,
+            util.CHARGES_FILE: partial_charges,
+        }
+        self._qm().check_run_state(
+            self.folder,
+            [name for name, value in supplied.items() if value is None],
+            self._run_state())
 
         geometry = self._qm()._resolve_optimized_geometry(
             self._active_site['molecule'], self.folder, opt_geometry)
@@ -1434,6 +1466,40 @@ class MetalSiteForceFieldBuilder:
         self.ostream.print_info(f'Wrote {name} to {self.folder}')
         self.ostream.flush()
 
+    def _run_state(self):
+        """
+        What the results of this run are computed for: the charge and spin
+        state of the active site, and the functional and basis set.
+
+        :return:
+            The dictionary written to the run state file for every result.
+        """
+
+        state = util.site_state(self._active_site)
+        state['functional'] = self._functional_label().upper()
+        state['basis_set'] = self.basis_set_label.upper()
+
+        return state
+
+    def _save_run_state(self, name, scf_summary=None):
+        """
+        Records what a result was computed for, next to the result.
+
+        :param name:
+            The name of the result file.
+        :param scf_summary:
+            The energy and spin of the SCF behind it, or None.
+        """
+
+        content = self._qm().updated_run_state(self.folder, name,
+                                               self._run_state(), scf_summary)
+
+        if self.rank == mpi_master():
+            folder = Path(self.folder)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / util.RUN_STATE_FILE).write_text(
+                json.dumps(content, indent=2) + '\n')
+
     # ------------------------------------------------------------------
     # stage machinery
     # ------------------------------------------------------------------
@@ -1600,6 +1666,9 @@ class MetalSiteForceFieldBuilder:
                                     lambda path: np.savetxt(path, hessian))
         self._save_intermediate(util.CHARGES_FILE,
                                 lambda path: np.savetxt(path, corrected))
+        for name in (util.GEOMETRY_FILE, util.HESSIAN_FILE, util.CHARGES_FILE):
+            if name != util.HESSIAN_FILE or hessian is not None:
+                self._save_run_state(name)
         self._save_intermediate(
             util.FORCEFIELD_FILE,
             lambda path: MMForceFieldGenerator.save_forcefield_as_json(

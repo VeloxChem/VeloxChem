@@ -36,6 +36,7 @@ and the fit of the metal terms that reads them.
 """
 
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 import numpy as np
 
@@ -46,13 +47,15 @@ from ..scfrestdriver import ScfRestrictedDriver
 from ..scfunrestdriver import ScfUnrestrictedDriver
 from ..scfhessiandriver import ScfHessianDriver
 from ..optimizationdriver import OptimizationDriver
+from ..visualizationdriver import VisualizationDriver
 from ..errorhandler import assert_msg_critical
 from ..molecule import Molecule
 from .util import (Shell, on_master, collective, param, get_metal_keys,
                    constrained_indices, freeze_constraints, extract_pairs,
                    d4_charges, DONOR_ELEMENTS, WEAK_BRIDGE_TOLERANCE,
                    HESSIAN_BOND_COUNT, FITTED_COMMENT, GEOMETRY_FILE,
-                   HESSIAN_FILE, CHARGES_FILE)
+                   HESSIAN_FILE, CHARGES_FILE, RUN_STATE_FILE,
+                   load_run_state)
 
 
 @contextmanager
@@ -146,6 +149,11 @@ class QmParameterizer(Shell):
         self.prune_weak_bridge_bonds = prune_weak_bridge_bonds
         self.reparameterize_metal_angles = reparameterize_metal_angles
 
+        # the energy and spin of the last SCF a step ran, for the run state
+        # file; None until one ran. The only thing kept here that is not a
+        # setting: it describes a result, and no step reads it.
+        self.scf_summary = None
+
     # ------------------------------------------------------------------
     # the QM steps: collective, every rank enters them
     # ------------------------------------------------------------------
@@ -199,6 +207,90 @@ class QmParameterizer(Shell):
 
         with _muted(scf_drv, self.mute_scf):
             scf_drv.compute(molecule, basis)
+
+    @on_master
+    def summarize_scf(self, scf_drv, molecule, basis, active_site):
+        """
+        Reads the energy, <S**2> and the spin of each metal off a finished
+        SCF. A broken-symmetry SCF can converge to another state than the
+        one asked for, and these are what shows it.
+
+        :param scf_drv:
+            The SCF driver after the calculation.
+        :param molecule:
+            The molecule it ran on.
+        :param basis:
+            The basis set it ran with.
+        :param active_site:
+            The active site, for the metals and their intended spins.
+
+        :return:
+            The dictionary of the energy, <S**2> and the Mulliken spin
+            populations of the metals, or None when there is nothing to read.
+        """
+
+        results = scf_drv.scf_results
+
+        if not results or 'scf_energy' not in results:
+            return None
+
+        summary = {'scf_energy': float(results['scf_energy'])}
+
+        if results.get('scf_type') == 'restricted':
+            return summary
+
+        summary['s2'] = float(scf_drv.compute_s2(molecule, basis, results))
+
+        # Mulliken: the diagonal of (D_alpha - D_beta) S summed per atom
+        spin_density = results['D_alpha'] - results['D_beta']
+        populations = np.einsum('ij,ji->i', spin_density, results['S'])
+        orbitals = VisualizationDriver().map_atom_to_atomic_orbitals(
+            molecule, basis)
+        summary['metal_spin_populations'] = [
+            float(sum(populations[orbital] for orbital in orbitals[index]))
+            for index in active_site['metal_indices']
+        ]
+
+        self.print_spin_state(summary, molecule, active_site)
+
+        return summary
+
+    @on_master
+    def print_spin_state(self, summary, molecule, active_site):
+        """
+        Prints the spin state an SCF converged to next to the intended one.
+
+        :param summary:
+            What summarize_scf read off the SCF.
+        :param molecule:
+            The molecule.
+        :param active_site:
+            The active site, for the intended spins.
+        """
+
+        excess = (molecule.get_multiplicity() - 1) / 2.0
+        populations = summary['metal_spin_populations']
+        intended = active_site.get('metal_spins')
+
+        self.ostream.print_info(
+            f'SCF energy {summary["scf_energy"]:.6f} a.u., <S**2> '
+            f'{summary["s2"]:.3f} ({excess * (excess + 1.0):.3f} for a pure '
+            'spin state).')
+        self.ostream.print_info(
+            'Unpaired electrons per metal (Mulliken): ' +
+            ', '.join(f'{value:+.2f}' for value in populations))
+
+        if intended is not None:
+            wrong = any(
+                wanted != 0 and np.sign(found) != np.sign(wanted) or
+                abs(found - wanted) > 1.5
+                for found, wanted in zip(populations, intended))
+            if wrong:
+                self.ostream.print_warning(
+                    'The SCF did not converge to the requested spin state '
+                    f'({", ".join(f"{value:+d}" for value in intended)}).')
+
+        self.ostream.flush()
 
     @collective
     def optimize_active_site(self, active_site):
@@ -285,6 +377,8 @@ class QmParameterizer(Shell):
         # same SCF itself.
         self._print_muted_notice('the SCF for the Hessian')
         self._run_scf(scf_drv, molecule, basis)
+        self.scf_summary = self.summarize_scf(scf_drv, molecule, basis,
+                                              active_site)
 
         self._print_muted_notice('the Hessian')
 
@@ -814,6 +908,92 @@ class QmParameterizer(Shell):
                 return False
 
         return True
+
+    @on_master
+    def check_run_state(self, folder, names, state):
+        """
+        Refuses to reuse results that were computed for another state.
+
+        A geometry, a Hessian and a set of charges all fit any charge and
+        spin state of the same atoms, so nothing about the files themselves
+        shows that they belong to another one. The functional and the basis
+        set are not compared for the charges, which never depend on them.
+
+        :param folder:
+            The working folder.
+        :param names:
+            The names of the result files that would be read from it.
+        :param state:
+            The state of the current run.
+        """
+
+        found = [name for name in names if (Path(folder) / name).is_file()]
+
+        if not found:
+            return
+
+        recorded = load_run_state(folder)
+
+        if recorded is None:
+            self.ostream.print_warning(
+                f'{folder} has no {RUN_STATE_FILE}, so the charge and spin '
+                f'state of {", ".join(found)} cannot be checked.')
+            self.ostream.flush()
+            return
+
+        for name in found:
+            if name not in recorded:
+                self.ostream.print_warning(
+                    f'{RUN_STATE_FILE} in {folder} does not say what {name} '
+                    'was computed for.')
+                self.ostream.flush()
+                continue
+
+            ignored = {'functional', 'basis_set'} if name == CHARGES_FILE else (
+                set())
+            different = [
+                f'{key} is {recorded[name].get(key)} there and {value} now'
+                for key, value in state.items()
+                if key not in ignored and recorded[name].get(key) != value
+            ]
+
+            assert_msg_critical(
+                not different, f'check_run_state: {name} in {folder} was '
+                f'computed for another state: {"; ".join(different)}. Use '
+                'another folder, or remove the file to compute it again')
+
+    @on_master
+    def updated_run_state(self, folder, name, state, scf_summary=None):
+        """
+        The content of the run state file after one result was written.
+
+        :param folder:
+            The working folder.
+        :param name:
+            The name of the result file.
+        :param state:
+            The state it was computed for.
+        :param scf_summary:
+            What summarize_scf returned for it, or None. What the file says
+            already is then kept, if it is about the same state.
+
+        :return:
+            The state by result file name.
+        """
+
+        recorded = load_run_state(folder) or {}
+        entry = deepcopy(state)
+        previous = recorded.get(name, {})
+
+        if scf_summary is not None:
+            entry['scf'] = scf_summary
+        elif 'scf' in previous and all(
+                previous.get(key) == value for key, value in state.items()):
+            entry['scf'] = previous['scf']
+
+        recorded[name] = entry
+
+        return recorded
 
     @on_master
     def _resolve_source(self, supplied, filename, label, folder):

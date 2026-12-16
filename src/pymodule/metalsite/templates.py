@@ -240,11 +240,45 @@ class TemplateLoader(Shell):
             'geometry_kind': kind,
             'charges': charges,
             'folder': str(folder),
+            'state': self._load_state(folder, labels, metal_indices),
         }
 
         described = self._matcher().describe(template, forcefield.bonds.keys())
 
         return self._prune_unconnected_residues(described)
+
+    @on_master
+    def _load_state(self, folder, labels, metal_indices):
+        """
+        The charge and spin state the force field of a folder was fitted for.
+
+        :param folder:
+            The folder of the run.
+        :param labels:
+            The elements of its active site.
+        :param metal_indices:
+            The indices of its metals.
+
+        :return:
+            The state, as util.site_state returns it. A folder without a run
+            state file was made before any metal but zinc was supported, so
+            it counts as divalent and closed-shell.
+        """
+
+        recorded = util.load_run_state(folder) or {}
+
+        for name in (util.HESSIAN_FILE, util.GEOMETRY_FILE):
+            if name in recorded:
+                return recorded[name]
+
+        return {
+            'metals': [{
+                'element': labels[index],
+                'charge': 2,
+                'unpaired': None
+            } for index in metal_indices],
+            'multiplicity': 1,
+        }
 
     @on_master
     def _prune_unconnected_residues(self, template):

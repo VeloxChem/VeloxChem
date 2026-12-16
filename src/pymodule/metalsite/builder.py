@@ -48,7 +48,8 @@ from ..mmforcefieldgenerator import MMForceFieldGenerator
 from ..errorhandler import assert_msg_critical
 from .util import (
     Shell, on_master, param, print_param_list, METAL_ELEMENTS,
-    SUPPORTED_METAL_ELEMENTS, METAL_FORMAL_CHARGES, REPORT_CUTOFF_MARGIN,
+    SUPPORTED_METAL_ELEMENTS, UNVALIDATED_METAL_ELEMENTS, METAL_STATES,
+    REPORT_CUTOFF_MARGIN,
     CAP_BOND_LENGTH, DEFAULT_METAL_BOND_FORCE_CONSTANT,
     DEFAULT_METAL_ANGLE_FORCE_CONSTANT,
     DEFAULT_METAL_PLANARITY_FORCE_CONSTANT, MM_BOND_CHANGE_WARNING,
@@ -58,7 +59,8 @@ from .util import (
     UNTRUNCATABLE_RESIDUES, VARIANT_CHARGES, BETA_CARBON_COMMENT, CAP_COMMENT,
     UNPARAMETERIZED_COMMENT, UFF_TYPE_COMMENT, residue_label, _site_index_map,
     connectivity_bonds, get_metal_keys, active_site_residues, check_variant,
-    redistribute_cap_charges, constrained_indices)
+    redistribute_cap_charges, constrained_indices, metal_label,
+    check_metal_keys, metal_charge, site_spin_state)
 
 try:
     import openmm as mm
@@ -130,13 +132,22 @@ class ActiveSiteBuilder(Shell):
     :param default_metal_angle_equilibria:
         Equilibrium angles by element triple, overriding the measured ones;
         None for none.
+    :param metal_charges:
+        The oxidation state of each metal, by label ('FE602') or element
+        ('Fe'); None leaves zinc at +2 and is an error for any other metal.
+    :param multiplicity:
+        The multiplicity of the active site; None for a closed-shell site.
+    :param metal_spins:
+        The signed number of unpaired electrons of each metal, by label or
+        element, which is how antiparallel spins are asked for.
     """
 
     def __init__(self, comm, ostream, *, metal_bond_cutoff, prepare_protein,
                  constrain_capping_hydrogens, mm_constrain_metals,
                  metal_blind_typing, mute_forcefield_generator,
                  add_metal_planarity_impropers, reparameterize_metal_angles,
-                 default_metal_bond_equilibria, default_metal_angle_equilibria):
+                 default_metal_bond_equilibria, default_metal_angle_equilibria,
+                 metal_charges=None, multiplicity=None, metal_spins=None):
 
         super().__init__(comm, ostream)
 
@@ -150,6 +161,9 @@ class ActiveSiteBuilder(Shell):
         self.reparameterize_metal_angles = reparameterize_metal_angles
         self.default_metal_bond_equilibria = default_metal_bond_equilibria
         self.default_metal_angle_equilibria = default_metal_angle_equilibria
+        self.metal_charges = metal_charges
+        self.multiplicity = multiplicity
+        self.metal_spins = metal_spins
 
     @property
     def report_cutoff(self):
@@ -242,9 +256,9 @@ class ActiveSiteBuilder(Shell):
         Derives the coordination topology of the metal centers from geometry.
 
         A center is any atom of METAL_ELEMENTS; detecting one the builder
-        is not validated for is a hard failure, so a zinc structure that
+        does not support is a hard failure, so a zinc structure that
         also holds a calcium or magnesium ion has to be handed over without
-        it. The formal charge of each is taken from METAL_FORMAL_CHARGES.
+        it. The formal charge of each comes from the metal_charges setting.
 
         :param topology:
             The OpenMM topology.
@@ -276,8 +290,8 @@ class ActiveSiteBuilder(Shell):
                 'element': symbol,
                 'chain': atom.residue.chain.id,
                 'resid': atom.residue.id,
+                'res_name': atom.residue.name,
                 'res_index': atom.residue.index,
-                'formal_charge': METAL_FORMAL_CHARGES.get(symbol, 2),
             })
 
         assert_msg_critical(
@@ -285,6 +299,11 @@ class ActiveSiteBuilder(Shell):
             f'found. Recognized elements: {METAL_ELEMENTS}')
 
         self._check_supported_metals(metals, 'derive_binding_modes')
+
+        check_metal_keys(self.metal_charges, metals, 'metal_charges')
+        check_metal_keys(self.metal_spins, metals, 'metal_spins')
+        for metal in metals:
+            metal['formal_charge'] = metal_charge(metal, self.metal_charges)
 
         # Resolve which residues are forced to be ligands
         forced = self._resolve_residues(topology, coordinating_residues)
@@ -2040,8 +2059,12 @@ class ActiveSiteBuilder(Shell):
             charge += VARIANT_CHARGES[variant]
 
         molecule = Molecule(labels, np.array(coords))
+        multiplicity, spins = site_spin_state(binding_modes['metals'],
+                                              self.multiplicity,
+                                              self.metal_spins)
         molecule.set_charge(charge)
-        molecule.set_multiplicity(1)
+        molecule.set_multiplicity(multiplicity)
+        self._check_spin_state(molecule, binding_modes['metals'], spins)
 
         # the charge and the multiplicity are on the molecule, which is
         # where they are read from; keeping a second copy here only gives
@@ -2052,6 +2075,11 @@ class ActiveSiteBuilder(Shell):
             'cap_indices': cap_indices,
             'beta_carbon_indices': beta_carbon_indices,
             'metal_indices': metal_indices,
+            # what no molecule can say: which metal carries which charge, and
+            # which way its spin points
+            'metal_charges':
+            [metal['formal_charge'] for metal in binding_modes['metals']],
+            'metal_spins': spins,
             'labels': atom_labels,
             'residues':
             [f'{residues[i].name}{residues[i].id}' for i in res_indices],
@@ -2505,14 +2533,68 @@ class ActiveSiteBuilder(Shell):
         return new_binding_modes, new_active_site, True
 
     @on_master
+    def _check_spin_state(self, molecule, metals, spins):
+        """
+        Checks the multiplicity of the active site against its electrons.
+
+        :param molecule:
+            The active site molecule, with its charge and multiplicity set.
+        :param metals:
+            The metal entries of the site.
+        :param spins:
+            The signed unpaired electrons per metal, or None.
+        """
+
+        charge = int(round(molecule.get_charge()))
+        multiplicity = int(molecule.get_multiplicity())
+        electrons = int(sum(molecule.get_element_ids())) - charge
+
+        assert_msg_critical(
+            multiplicity >= 1 and (electrons - multiplicity + 1) % 2 == 0,
+            f'extract_active_site: multiplicity {multiplicity} is impossible '
+            f'for the {electrons} electrons of this active site with charge '
+            f'{charge:+d}. Check metal_charges, multiplicity and metal_spins')
+
+        open_shell = [
+            metal_label(metal) for metal in metals
+            if max(METAL_STATES[metal['element']][metal['formal_charge']]
+                   ['unpaired']) > 0
+        ]
+
+        if open_shell and multiplicity == 1 and spins is None:
+            self.ostream.print_warning(
+                f'{", ".join(open_shell)} can have unpaired electrons, but '
+                'the active site is treated as a closed shell. Set '
+                'metal_spins if the spins are antiparallel instead.')
+            self.ostream.flush()
+
+    @on_master
+    def warn_unvalidated_metals(self, metals):
+        """
+        Says which metals of a site no finished run has been checked for.
+
+        :param metals:
+            The metal entries of the site.
+        """
+
+        found = sorted({metal['element'] for metal in metals}
+                       & set(UNVALIDATED_METAL_ELEMENTS))
+
+        if found:
+            self.ostream.print_warning(
+                f'Force fields for {", ".join(found)} have not been validated '
+                'yet. Check the geometry and the force constants before using '
+                'the result.')
+            self.ostream.flush()
+
+    @on_master
     def _check_supported_metals(self, metals, method):
         """
-        Rejects metal centers the builder is not validated for.
+        Rejects metal centers without an entry in METAL_STATES.
 
-        The literature distances, the assumed formal charges and the
-        coordination rules have only been checked against zinc, so a site
-        built around any other metal would be produced with zinc's assumptions
-        silently applied to it.
+        The coordination rules and the charges have only been worked out for
+        the elements listed there, so a site built around any other metal
+        would silently be given the assumptions made for those.
 
         :param metals:
             The list of metal entries of the binding modes.
@@ -2527,9 +2609,8 @@ class ActiveSiteBuilder(Shell):
 
         assert_msg_critical(
             not unsupported, f'{method}: found {unsupported}, but '
-            f'only {list(SUPPORTED_METAL_ELEMENTS)} is supported. The '
-            'literature distances, formal charges and coordination rules have '
-            'only been validated for zinc.')
+            f'only {list(SUPPORTED_METAL_ELEMENTS)} are supported. Charges '
+            'and coordination rules are not known for any other metal.')
 
     @on_master
     def _metal_contact_label(self, ligand, binding_modes):
@@ -2612,6 +2693,7 @@ class ActiveSiteBuilder(Shell):
 
         if report_detection:
             self.print_binding_modes(binding_modes)
+            self.warn_unvalidated_metals(binding_modes['metals'])
 
         # what was forced is a decision, so it is recorded like every other
         request = deepcopy(request)
