@@ -940,13 +940,14 @@ class TestSpinInput:
         overlap[0, 1] = overlap[1, 0] = 0.2
         alpha = np.diag([1.0, 0.0, 0.0, 0.0])
         beta = np.diag([0.0, 0.0, 1.0, 0.0])
-        driver = SimpleNamespace(scf_results={
+        results = {
             'scf_energy': -2.5,
             'scf_type': 'unrestricted',
             'S': overlap,
             'D_alpha': alpha,
             'D_beta': beta,
-        },
+        }
+        driver = SimpleNamespace(scf_results=results,
                                  compute_s2=lambda *args: 1.0)
         monkeypatch.setattr(
             qm, 'VisualizationDriver', lambda *args: SimpleNamespace(

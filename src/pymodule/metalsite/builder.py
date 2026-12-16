@@ -304,9 +304,9 @@ class ActiveSiteBuilder(Shell):
         counts = {}
         for residue in deleted:
             counts[residue.name] = counts.get(residue.name, 0) + 1
-        self.ostream.print_info('Deleted ' + ', '.join(
-            f'{count} {name}' for name, count in sorted(counts.items())) +
-                                ' from the structure.')
+        names = ', '.join(
+            f'{count} {name}' for name, count in sorted(counts.items()))
+        self.ostream.print_info(f'Deleted {names} from the structure.')
         self.ostream.flush()
 
         return modeller.topology, np.array(
