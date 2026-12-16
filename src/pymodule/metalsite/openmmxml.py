@@ -72,8 +72,16 @@ written out again. Leaving every atom on the type the protein force field
 gave it keeps those terms exactly as they were, and the metal terms are
 put on by name instead. The script runs on every createSystem, so a
 solvated or rebuilt system gets them too.
+
+The atoms of a small molecule have no type in the protein force field, so
+the file defines one for each, and the script adds the terms inside the
+molecule as well.
+
+A structure can hold several equivalent sites. Each becomes a residue of its
+own with the same atom names, and all of them get the same terms.
 """
 
+from io import StringIO
 import xml.etree.ElementTree as ET
 import string
 import sys
@@ -139,22 +147,27 @@ def restructure_topology(topology, positions, active_site, forcefield):
 
     :return:
         A dictionary holding the new topology and positions, the map from
-        old atom index to new and back, where each active site atom ended
-        up and under what name, and the new residues the sidechains were
-        taken out of, keyed by the index they had in the old topology.
+        old atom index to new and back, the new residue of every site
+        ('sites') and where each active site atom ended up in it, under what
+        name, and the new residues the sidechains were taken out of, keyed by
+        the index they had in the old topology. 'site_residue' and
+        'site_atom_index' are those of the first site.
     """
 
     assert_msg_critical('openmm.app' in sys.modules,
                         'restructure_topology: openmm is required')
 
+    sites = util.equivalent_sites(active_site)
     atom_map = active_site['atom_map']
     caps = set(active_site['cap_indices'])
     site_indices = [index for index in sorted(atom_map) if index not in caps]
-    moved = {atom_map[index]: index for index in site_indices}
+    moved = {
+        site['atom_map'][index] for site in sites for index in site_indices
+    }
 
     assert_msg_critical(
-        len(moved) == len(site_indices), 'restructure_topology: two active '
-        'site atoms map to one topology atom')
+        len(moved) == len(site_indices) * len(sites), 'restructure_topology: '
+        'two active site atoms map to one topology atom')
 
     atoms = list(topology.atoms())
 
@@ -196,17 +209,26 @@ def restructure_topology(topology, positions, active_site, forcefield):
                 index_map[atom.index] = new_topology.addAtom(
                     atom.name, atom.element, new_residue, atom.id).index
 
-    site_chain = new_topology.addChain(_free_chain_id(topology))
-    site_residue = new_topology.addResidue(SITE_RESIDUE_NAME, site_chain,
-                                           SITE_RESIDUE_ID)
+    used_chains = {chain.id for chain in topology.chains()}
+    merged = []
+    for site in sites:
+        chain_id = _free_chain_id(used_chains)
+        used_chains.add(chain_id)
+        site_residue = new_topology.addResidue(
+            SITE_RESIDUE_NAME, new_topology.addChain(chain_id),
+            SITE_RESIDUE_ID)
 
-    site_atom_index = {}
-    for index in site_indices:
-        atom = atoms[atom_map[index]]
-        new_atom = new_topology.addAtom(names[index], atom.element,
-                                        site_residue)
-        index_map[atom.index] = new_atom.index
-        site_atom_index[index] = new_atom.index
+        site_atom_index = {}
+        for index in site_indices:
+            atom = atoms[site['atom_map'][index]]
+            new_atom = new_topology.addAtom(names[index], atom.element,
+                                            site_residue)
+            index_map[atom.index] = new_atom.index
+            site_atom_index[index] = new_atom.index
+        merged.append({
+            'residue': site_residue,
+            'atom_index': site_atom_index
+        })
 
     new_atoms = list(new_topology.atoms())
     bonded = set()
@@ -217,11 +239,12 @@ def restructure_topology(topology, positions, active_site, forcefield):
         bonded.add(frozenset(pair))
 
     metal_bonds, _, _ = metal_term_keys(forcefield, active_site)
-    for key in metal_bonds:
-        pair = (site_atom_index[key[0]], site_atom_index[key[1]])
-        if frozenset(pair) not in bonded:
-            new_topology.addBond(new_atoms[pair[0]], new_atoms[pair[1]])
-            bonded.add(frozenset(pair))
+    for site in merged:
+        for key in metal_bonds:
+            pair = (site['atom_index'][key[0]], site['atom_index'][key[1]])
+            if frozenset(pair) not in bonded:
+                new_topology.addBond(new_atoms[pair[0]], new_atoms[pair[1]])
+                bonded.add(frozenset(pair))
 
     new_positions = np.zeros((new_topology.getNumAtoms(), 3))
     for old_index, new_index in index_map.items():
@@ -231,11 +254,12 @@ def restructure_topology(topology, positions, active_site, forcefield):
         'topology': new_topology,
         'positions': new_positions,
         'atom_index_map': index_map,
-        'site_atom_index': site_atom_index,
+        'sites': merged,
+        'site_atom_index': merged[0]['atom_index'],
         'site_atom_name': names,
         'site_indices': site_indices,
         'atom_source': {new: old for old, new in index_map.items()},
-        'site_residue': site_residue,
+        'site_residue': merged[0]['residue'],
         'stub_residues': stub_residues,
         'metal_bonds': metal_bonds,
     }
@@ -282,17 +306,21 @@ def _site_atom_names(atoms, atom_map, site_indices):
     return names
 
 
-def _free_chain_id(topology):
+def _free_chain_id(used):
     """
-    Returns a chain id the topology does not already use.
+    Returns a chain id that is not in use yet.
+
+    :param used:
+        The chain ids in use.
     """
 
-    used = {chain.id for chain in topology.chains()}
-    for candidate in SLOT_LETTERS + string.digits:
+    for candidate in SLOT_LETTERS + string.digits + string.ascii_lowercase:
         if candidate not in used:
             return candidate
 
-    return 'MS'
+    assert_msg_critical(
+        False, '_free_chain_id: no single character is left to name the '
+        'chain of the metal site with')
 
 
 def metal_term_keys(forcefield, active_site):
@@ -313,12 +341,258 @@ def metal_term_keys(forcefield, active_site):
             [key for key in impropers if not caps & set(key)])
 
 
+def ligand_terms(forcefield, active_site):
+    """
+    The terms inside the small molecules of the site.
+
+    The protein force field knows nothing about these molecules, so every
+    one of their bonded terms is carried over, unlike those of a residue.
+
+    :return:
+        The tuple of the bonds, as (key, length, force constant), the angles,
+        as (key, angle in radians, force constant), and the torsions, as
+        (atoms, periodicity, phase in radians, barrier), impropers included.
+        All in active site indices and OpenMM units.
+    """
+
+    bonds, angles, dihedrals, impropers = util.get_ligand_keys(
+        forcefield, active_site)
+
+    torsions = []
+    for key in dihedrals:
+        term = forcefield.dihedrals[key]
+        if term['multiple']:
+            torsions.extend(
+                (key, abs(int(period)), float(np.radians(phase)),
+                 float(barrier)) for period, phase, barrier in zip(
+                     term['periodicity'], term['phase'], term['barrier']))
+        else:
+            torsions.append((key, abs(int(term['periodicity'])),
+                             float(np.radians(term['phase'])),
+                             float(term['barrier'])))
+    for key in impropers:
+        term = forcefield.impropers[key]
+        # the central atom goes third; see create_enzyme_system
+        torsions.append(((key[1], key[2], key[0], key[3]),
+                         abs(int(term['periodicity'])),
+                         float(np.radians(term['phase'])),
+                         float(term['barrier'])))
+
+    return ([(key, float(forcefield.bonds[key]['equilibrium']),
+              float(forcefield.bonds[key]['force_constant'])) for key in bonds],
+            [(key, float(np.radians(forcefield.angles[key]['equilibrium'])),
+              float(forcefield.angles[key]['force_constant']))
+             for key in angles], torsions)
+
+
+def _ligand_atom_types(active_site):
+    """
+    Names an atom type for every atom of the small molecules of the site.
+
+    :return:
+        The type name by active site index.
+    """
+
+    return {
+        index: f'{SITE_RESIDUE_NAME}-{ligand["residue"]}-{number}'
+        for ligand in active_site.get('ligands', [])
+        for number, index in enumerate(ligand['indices'], 1)
+    }
+
+
+def _ligand_template_charges(active_site, forcefield):
+    """
+    The charges the small molecules of the site start from.
+
+    The fitted charges of a molecule in the cluster do not add up to its
+    formal charge, since some of it has moved to the metal. The charge the
+    region around the site has to keep is the formal one, so the templates
+    carry that, as the ion templates do for the metals. The fitted charges
+    replace these afterwards.
+
+    :return:
+        The charge by active site index.
+    """
+
+    charges = {}
+    for ligand in active_site.get('ligands', []):
+        indices = ligand['indices']
+        fitted = [float(forcefield.atoms[index]['charge']) for index in indices]
+        shift = (ligand['charge'] - sum(fitted)) / len(indices)
+        charges.update(
+            (index, charge + shift) for index, charge in zip(indices, fitted))
+
+    return charges
+
+
+def _add_ligand_types(root, active_site, forcefield):
+    """
+    Writes the atom types of the small molecules into a force field XML, with
+    the Lennard-Jones parameters the generator gave the atoms.
+
+    :param root:
+        The ForceField element.
+    """
+
+    types = _ligand_atom_types(active_site)
+    if not types:
+        return
+
+    elements = active_site['molecule'].get_labels()
+    atom_types = ET.SubElement(root, 'AtomTypes')
+    nonbonded = ET.SubElement(root,
+                              'NonbondedForce',
+                              coulomb14scale=repr(1.0 / 1.2),
+                              lj14scale='0.5')
+    # the charges are on the residue templates, as they are in amber14
+    ET.SubElement(nonbonded, 'UseAttributeFromResidue', name='charge')
+
+    for index, name in types.items():
+        atom = forcefield.atoms[index]
+        ET.SubElement(atom_types,
+                      'Type',
+                      {'class': name},
+                      name=name,
+                      element=elements[index],
+                      mass=repr(float(atom['mass'])))
+        ET.SubElement(nonbonded,
+                      'Atom',
+                      type=name,
+                      sigma=repr(float(atom['sigma'])),
+                      epsilon=repr(float(atom['epsilon'])))
+
+
 # ----------------------------------------------------------------------
 # what the protein force field says
 # ----------------------------------------------------------------------
 
 
-def protein_atom_parameters(topology, forcefield_files):
+def load_protein_forcefield(topology, active_site, forcefield,
+                            forcefield_files):
+    """
+    Loads the protein force field with what the metal site needs in addition.
+
+    OpenMM finds the template of a residue by its elements and bonds. A lone
+    iron atom fits the templates of Fe(II) and Fe(III) equally well, and a
+    small molecule fits none, so both are assigned explicitly: the metals by
+    their charge, the molecules to a template written here.
+
+    :param topology:
+        The protonated topology.
+    :param active_site:
+        The active site.
+    :param forcefield:
+        The force field generator of the active site.
+    :param forcefield_files:
+        The OpenMM force field files for the protein.
+
+    :return:
+        The ForceField.
+    """
+
+    assert_msg_critical('openmm.app' in sys.modules,
+                        'load_protein_forcefield: openmm is required')
+
+    atoms = list(topology.atoms())
+    files = list(forcefield_files)
+    ligands = active_site.get('ligands', [])
+    types = _ligand_atom_types(active_site)
+    charges = _ligand_template_charges(active_site, forcefield)
+
+    if ligands:
+        root = ET.Element('ForceField')
+        _add_ligand_types(root, active_site, forcefield)
+        residues = ET.SubElement(root, 'Residues')
+        matrix = active_site['connectivity_matrix']
+        for ligand in ligands:
+            element = ET.SubElement(residues,
+                                    'Residue',
+                                    name=f'{SITE_RESIDUE_NAME}-'
+                                    f'{ligand["residue"]}')
+            indices = ligand['indices']
+            for index in indices:
+                ET.SubElement(element,
+                              'Atom',
+                              name=str(index),
+                              type=types[index],
+                              charge=repr(charges[index]))
+            for number, first in enumerate(indices):
+                for second in indices[number + 1:]:
+                    if matrix[first, second]:
+                        ET.SubElement(element,
+                                      'Bond',
+                                      atomName1=str(first),
+                                      atomName2=str(second))
+        files.append(StringIO(ET.tostring(root, encoding='unicode')))
+
+    protein_ff = mmapp.ForceField(*files)
+
+    assignment = {}
+    metal_charges = active_site.get('metal_charges') or []
+    elements = active_site['molecule'].get_labels()
+    for site in util.equivalent_sites(active_site):
+        atom_map = site['atom_map']
+        for index, charge in zip(site['metal_indices'], metal_charges):
+            name = util.METAL_STATES[elements[index]][charge]['template']
+            assert_msg_critical(
+                name in protein_ff._templates, 'load_protein_forcefield: '
+                f'{list(forcefield_files)} hold no ion template {name}, which '
+                f'describes {elements[index]} with charge {charge:+d}')
+            assignment[atoms[atom_map[index]].residue.index] = name
+        for ligand in ligands:
+            residue = atoms[atom_map[ligand['indices'][0]]].residue
+            assignment[residue.index] = (
+                f'{SITE_RESIDUE_NAME}-{ligand["residue"]}')
+
+    def matcher(openmm_ff, residue, *args):
+        # the same force field can be asked about another topology, whose
+        # residues have other indices
+        if residue.chain.topology is not topology:
+            return None
+        name = assignment.get(residue.index)
+        return None if name is None else openmm_ff._templates[name]
+
+    protein_ff.registerTemplateMatcher(matcher)
+
+    return protein_ff
+
+
+def untemplated_molecules(topology, forcefield_files, site_residues):
+    """
+    The small molecules outside the active site that no force field file
+    describes. The enzyme model cannot be built while there are any.
+
+    :param topology:
+        The protonated topology.
+    :param forcefield_files:
+        The OpenMM force field files for the protein.
+    :param site_residues:
+        The indices of the residues of the active site and its copies.
+
+    :return:
+        The residue labels, sorted and without repeats.
+    """
+
+    candidates = [
+        residue for residue in topology.residues()
+        if residue.index not in site_residues and util.is_small_molecule(residue)
+        and residue.name not in util.WATER_NAMES
+    ]
+    if not candidates:
+        return []
+
+    protein_ff = mmapp.ForceField(*forcefield_files)
+    bonded = protein_ff._buildBondedToAtomList(topology)
+
+    return sorted({
+        util.residue_label(residue)
+        for residue in candidates
+        if protein_ff._getResidueTemplateMatches(residue, bonded)[1] is None
+    })
+
+
+def protein_atom_parameters(topology, forcefield_files, active_site,
+                            forcefield):
     """
     Reads the atom type and charge the protein force field gives every atom.
 
@@ -332,6 +606,11 @@ def protein_atom_parameters(topology, forcefield_files):
         The protonated topology, without the metal bonds.
     :param forcefield_files:
         The OpenMM force field files for the protein.
+    :param active_site:
+        The active site, for the charges of the metals and for the small
+        molecules, whose atom types are defined by the site itself.
+    :param forcefield:
+        The force field generator of the active site.
 
     :return:
         The tuple of the loaded ForceField and, per topology atom index,
@@ -341,7 +620,8 @@ def protein_atom_parameters(topology, forcefield_files):
     assert_msg_critical('openmm.app' in sys.modules,
                         'protein_atom_parameters: openmm is required')
 
-    protein_ff = mmapp.ForceField(*forcefield_files)
+    protein_ff = load_protein_forcefield(topology, active_site, forcefield,
+                                         forcefield_files)
     bonded_to_atom = protein_ff._buildBondedToAtomList(topology)
     templates = protein_ff.getMatchingTemplates(topology)
 
@@ -365,6 +645,17 @@ def protein_atom_parameters(topology, forcefield_files):
             parameters[atom.index] = {
                 'type': template_atom.type,
                 'charge': template_atom.parameters['charge'],
+            }
+
+    # equivalent atoms of a molecule, such as the oxygens of a phosphate, can
+    # be matched in any order, so these are assigned by name instead
+    types = _ligand_atom_types(active_site)
+    charges = _ligand_template_charges(active_site, forcefield)
+    for site in util.equivalent_sites(active_site):
+        for index, name in types.items():
+            parameters[site['atom_map'][index]] = {
+                'type': name,
+                'charge': charges[index],
             }
 
     return protein_ff, parameters
@@ -403,53 +694,56 @@ def build_templates(topology,
 
     :return:
         The tuple of the template list and the backbone charge correction
-        of util.backbone_charge_shift, whose 'shift' is what each atom the
-        active site does not cover took on.
+        of util.backbone_charge_shift for the first site, whose 'shift' is
+        what each atom the active site does not cover took on.
     """
 
     charges = util.redistribute_cap_charges(active_site, partial_charges)
-    correction = util.backbone_charge_shift(
-        lambda index: protein_parameters[index]['charge'], topology,
-        active_site, charges)
-    shift = correction['shift']
-
-    atom_map = active_site['atom_map']
-    site_atom_index = restructured['site_atom_index']
     source = restructured['atom_source']
 
     types = {}
     new_charges = {}
+    corrections = []
 
-    for index in restructured['site_indices']:
-        new_index = site_atom_index[index]
-        types[new_index] = protein_parameters[atom_map[index]]['type']
-        new_charges[new_index] = float(charges[index])
+    for site, merged in zip(util.equivalent_sites(active_site),
+                            restructured['sites']):
+        correction = util.backbone_charge_shift(
+            lambda index: protein_parameters[index]['charge'], topology, site,
+            charges)
+        corrections.append(correction)
 
-    for stub in restructured['stub_residues'].values():
-        for atom in stub.atoms():
-            protein = protein_parameters[source[atom.index]]
-            types[atom.index] = protein['type']
-            new_charges[atom.index] = protein['charge'] + shift
+        for index in restructured['site_indices']:
+            new_index = merged['atom_index'][index]
+            types[new_index] = protein_parameters[site['atom_map'][index]]['type']
+            new_charges[new_index] = float(charges[index])
+
+        for res_index in correction['residue_indices']:
+            # a metal or a small molecule leaves nothing behind
+            stub = restructured['stub_residues'].get(res_index)
+            for atom in stub.atoms() if stub is not None else ():
+                protein = protein_parameters[source[atom.index]]
+                types[atom.index] = protein['type']
+                new_charges[atom.index] = protein['charge'] + correction['shift']
 
     bonded = {}
     for first, second in restructured['topology'].bonds():
         bonded.setdefault(first.index, set()).add(second.index)
         bonded.setdefault(second.index, set()).add(first.index)
 
-    site_residue = restructured['site_residue']
+    residues = [site['residue'] for site in restructured['sites']]
     templates = [
-        _template_of_residue(
-            site_residue, bonded, types, new_charges,
-            f'{site_residue.name}-{site_residue.chain.id}{site_residue.id}')
+        _template_of_residue(residue, bonded, types, new_charges,
+                             f'{residue.name}-{residue.chain.id}{residue.id}')
+        for residue in residues
     ]
 
     for stub in restructured['stub_residues'].values():
         templates.append(
             _template_of_residue(
                 stub, bonded, types, new_charges,
-                f'{stub.name}-{stub.chain.id}{stub.id}-{site_residue.name}'))
+                f'{stub.name}-{stub.chain.id}{stub.id}-{SITE_RESIDUE_NAME}'))
 
-    return templates, correction
+    return templates, corrections[0]
 
 
 def _template_of_residue(residue, bonded, types, charges, name):
@@ -550,42 +844,51 @@ MATCHER_SCRIPT = '\n'.join([
 # for. Nothing imported by forcefield.py is in scope, which is why the
 # forces are found by class name.
 TERM_SCRIPT = '\n'.join([
-    '_ms_site = {site}',
+    '_ms_sites = {sites}',
     '_ms_expected = {expected}',
     '_ms_bonds = {bonds}',
     '_ms_angles = {angles}',
     '_ms_impropers = {impropers}',
+    '_ms_ligand_bonds = {ligand_bonds}',
+    '_ms_ligand_angles = {ligand_angles}',
+    '_ms_ligand_torsions = {ligand_torsions}',
     '',
-    '_ms_index = {{}}',
+    '_ms_indices = {{}}',
     'for _ms_residue in topology.residues():',
-    '    if (_ms_residue.chain.id, _ms_residue.id) == _ms_site:',
+    '    if (_ms_residue.chain.id, _ms_residue.id) in _ms_sites:',
+    '        _ms_index = _ms_indices.setdefault(',
+    '            (_ms_residue.chain.id, _ms_residue.id), {{}})',
     '        for _ms_atom in _ms_residue.atoms():',
     '            _ms_index[_ms_atom.name] = _ms_atom.index',
     '',
-    'if len(_ms_index) != _ms_expected:',
-    '    raise ValueError(',
-    '        "metal site force field: expected %d atoms in residue %s of "',
-    '        "chain %s, found %d. The metal site is keyed on chain and "',
-    '        "residue id, so it cannot be renamed or renumbered after the "',
-    '        "force field was written."',
-    '        % (_ms_expected, _ms_site[1], _ms_site[0], len(_ms_index)))',
+    'for _ms_site in _ms_sites:',
+    '    _ms_found = len(_ms_indices.get(_ms_site, ()))',
+    '    if _ms_found != _ms_expected:',
+    '        raise ValueError(',
+    '            "metal site force field: expected %d atoms in residue %s of "',
+    '            "chain %s, found %d. The metal site is keyed on chain and "',
+    '            "residue id, so it cannot be renamed or renumbered after the "',
+    '            "force field was written."',
+    '            % (_ms_expected, _ms_site[1], _ms_site[0], _ms_found))',
     '',
     '_ms_forces = {{}}',
     'for _ms_force in sys.getForces():',
     '    _ms_forces[_ms_force.__class__.__name__] = _ms_force',
     '',
-    'for _ms_kind, _ms_terms in (("HarmonicBondForce", _ms_bonds),',
-    '                            ("HarmonicAngleForce", _ms_angles),',
-    '                            ("PeriodicTorsionForce", _ms_impropers)):',
+    'for _ms_kind, _ms_terms in (',
+    '        ("HarmonicBondForce", _ms_bonds + _ms_ligand_bonds),',
+    '        ("HarmonicAngleForce", _ms_angles + _ms_ligand_angles),',
+    '        ("PeriodicTorsionForce", _ms_impropers + _ms_ligand_torsions)):',
     '    if _ms_terms and _ms_kind not in _ms_forces:',
     '        raise ValueError(',
     '            "metal site force field: the system has no %s to add the "',
     '            "fitted metal terms to" % _ms_kind)',
     '',
     '_ms_pairs = set()',
-    'for _ms_names, _ms_length, _ms_k in _ms_bonds:',
-    '    _ms_pairs.add(frozenset((_ms_index[_ms_names[0]],',
-    '                             _ms_index[_ms_names[1]])))',
+    'for _ms_index in _ms_indices.values():',
+    '    for _ms_names, _ms_length, _ms_k in _ms_bonds:',
+    '        _ms_pairs.add(frozenset((_ms_index[_ms_names[0]],',
+    '                                 _ms_index[_ms_names[1]])))',
     '',
     'if "PeriodicTorsionForce" in _ms_forces:',
     '    _ms_force = _ms_forces["PeriodicTorsionForce"]',
@@ -598,21 +901,23 @@ TERM_SCRIPT = '\n'.join([
     '                _ms_i, _ms_p[0], _ms_p[1], _ms_p[2], _ms_p[3],',
     '                _ms_p[4], _ms_p[5], 0.0)',
     '',
-    'for _ms_names, _ms_length, _ms_k in _ms_bonds:',
-    '    _ms_forces["HarmonicBondForce"].addBond(',
-    '        _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
-    '        _ms_length, _ms_k)',
+    'for _ms_index in _ms_indices.values():',
+    '    for _ms_names, _ms_length, _ms_k in _ms_bonds + _ms_ligand_bonds:',
+    '        _ms_forces["HarmonicBondForce"].addBond(',
+    '            _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
+    '            _ms_length, _ms_k)',
     '',
-    'for _ms_names, _ms_angle, _ms_k in _ms_angles:',
-    '    _ms_forces["HarmonicAngleForce"].addAngle(',
-    '        _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
-    '        _ms_index[_ms_names[2]], _ms_angle, _ms_k)',
+    '    for _ms_names, _ms_angle, _ms_k in _ms_angles + _ms_ligand_angles:',
+    '        _ms_forces["HarmonicAngleForce"].addAngle(',
+    '            _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
+    '            _ms_index[_ms_names[2]], _ms_angle, _ms_k)',
     '',
-    'for _ms_names, _ms_period, _ms_phase, _ms_barrier in _ms_impropers:',
-    '    _ms_forces["PeriodicTorsionForce"].addTorsion(',
-    '        _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
-    '        _ms_index[_ms_names[2]], _ms_index[_ms_names[3]],',
-    '        _ms_period, _ms_phase, _ms_barrier)',
+    '    for _ms_names, _ms_period, _ms_phase, _ms_barrier in (',
+    '            _ms_impropers + _ms_ligand_torsions):',
+    '        _ms_forces["PeriodicTorsionForce"].addTorsion(',
+    '            _ms_index[_ms_names[0]], _ms_index[_ms_names[1]],',
+    '            _ms_index[_ms_names[2]], _ms_index[_ms_names[3]],',
+    '            _ms_period, _ms_phase, _ms_barrier)',
     '',
 ])
 
@@ -647,6 +952,8 @@ def forcefield_xml(active_site, forcefield, restructured, templates,
     root.append(
         ET.Comment(' Load beside: ' + ', '.join(forcefield_files) + ' '))
 
+    _add_ligand_types(root, active_site, forcefield)
+
     residues = ET.SubElement(root, 'Residues')
     for template in templates:
         element = ET.SubElement(residues, 'Residue', name=template['name'])
@@ -669,7 +976,12 @@ def forcefield_xml(active_site, forcefield, restructured, templates,
 
     bonds, angles, impropers = metal_term_keys(forcefield, active_site)
     names = restructured['site_atom_name']
-    site_residue = restructured['site_residue']
+    ligand_bonds, ligand_angles, ligand_torsions = ligand_terms(
+        forcefield, active_site)
+
+    def named(terms):
+        return [(tuple(names[index] for index in term[0]), ) + term[1:]
+                for term in terms]
 
     bond_terms = [((names[key[0]], names[key[1]]),
                    float(forcefield.bonds[key]['equilibrium']),
@@ -692,11 +1004,15 @@ def forcefield_xml(active_site, forcefield, restructured, templates,
 
     script = ET.SubElement(root, 'Script')
     script.text = '\n' + TERM_SCRIPT.format(
-        site=repr((site_residue.chain.id, site_residue.id)),
+        sites=repr([(site['residue'].chain.id, site['residue'].id)
+                    for site in restructured['sites']]),
         expected=len(restructured['site_indices']),
         bonds=repr(bond_terms),
         angles=repr(angle_terms),
-        impropers=repr(improper_terms))
+        impropers=repr(improper_terms),
+        ligand_bonds=repr(named(ligand_bonds)),
+        ligand_angles=repr(named(ligand_angles)),
+        ligand_torsions=repr(named(ligand_torsions)))
 
     ET.indent(root, space=' ')
 

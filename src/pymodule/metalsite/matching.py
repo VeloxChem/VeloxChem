@@ -379,7 +379,7 @@ class SiteMatcher(Shell):
 
         return [
             atom for atom in residue.atoms()
-            if atom.name not in util.BACKBONE_ATOM_NAMES and atom.name != 'CA'
+            if not util.is_backbone_atom(atom) and atom.name != 'CA'
             and atom.element is not None and atom.element.symbol != 'H'
         ]
 

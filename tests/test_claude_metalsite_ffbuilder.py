@@ -3217,33 +3217,34 @@ class TestMetalSiteForceFieldBuilder:
 
     def test_constants_live_in_the_core(self):
 
-        assert util.SUPPORTED_METAL_ELEMENTS == ('Zn', )
+        assert util.SUPPORTED_METAL_ELEMENTS == ('Zn', 'Fe')
         assert 'Zn' in util.METAL_ELEMENTS
         assert util.VARIANT_CHARGES['CYX'] == -1
         assert ('Zn', 'S') in util.LITERATURE_METAL_BONDS
         assert 'CB' not in util.BACKBONE_ATOM_NAMES
 
-    def test_derive_binding_modes_rejects_a_non_zinc_metal(self, tmp_path):
+    def test_derive_binding_modes_rejects_an_unsupported_metal(self, tmp_path):
         """
-        The literature distances, formal charges and coordination rules have
-        only been validated for zinc, so another metal has to be refused
-        rather than silently treated as if it were zinc.
+        The literature distances, formal charges and coordination rules only
+        exist for zinc and iron, so another metal has to be refused rather
+        than silently treated as if it were one of those.
         """
 
         pytest.importorskip('openmm')
 
         lines = Path(self.structure_file()).read_text().splitlines(True)
-        iron = [
-            line.replace('ZN', 'FE').replace('Zn', 'Fe')
+        copper = [
+            line.replace('ZN', 'CU').replace('Zn', 'Cu')
             if 'ZN' in line else line for line in lines
         ]
-        iron_file = tmp_path / 'fe_site.pdb'
-        iron_file.write_text(''.join(iron))
+        copper_file = tmp_path / 'cu_site.pdb'
+        copper_file.write_text(''.join(copper))
 
         builder = MetalSiteForceFieldBuilder()
         builder.ostream.mute()
         topology, positions = self.shells(
-            prepare_protein=False).sites.load_and_prepare_protein(str(iron_file))
+            prepare_protein=False).sites.load_and_prepare_protein(
+                str(copper_file))
 
         with pytest.raises(Exception, match='only'):
             self.derive(topology, positions)
@@ -3382,6 +3383,7 @@ class TestMetalSiteForceFieldBuilder:
             util.HESSIAN_FILE,
             util.CHARGES_FILE,
             util.FORCEFIELD_FILE,
+            util.RUN_STATE_FILE,
         }
         assert {path.name for path in folder.iterdir()} == expected
 

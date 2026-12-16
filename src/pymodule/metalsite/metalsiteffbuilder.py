@@ -149,6 +149,19 @@ class MetalSiteForceFieldBuilder:
           by element or label, for antiparallel spins: {'FE602': 5, 'FE603': -5}.
           Sets the multiplicity and forces an unrestricted SCF that starts
           from these spins.
+        - ligand_cutoff: The distance in Angstrom from a metal within which a
+          donor atom of a small molecule puts the whole molecule into the
+          active site.
+        - ligand_definitions: What each small molecule is, as a SMILES string
+          by label ('PO4605') or residue name ('PO4'). The string gives the
+          bonds, the charge and the hydrogens. A tuple of the string and a
+          list of atom names also says which atoms carry the hydrogens.
+          Without an entry, a single oxygen is a hydroxide, a phosphate is
+          HPO4(2-), and any other molecule is an error.
+        - fit_ligand_terms: The flag for fitting the bonds and angles inside
+          the small molecules to the Hessian as well.
+        - delete_residues: Residues to leave out of the structure when it is
+          read, by name or label: ['GOL', 'PO4606'].
         - scf_drv: SCF driver instance that can be used to override the automatically generated one
         - xcfun: The exchange-correlation functional used when scf_drv is not
           provided
@@ -238,6 +251,12 @@ class MetalSiteForceFieldBuilder:
         self.multiplicity = None
         self.metal_spins = None
 
+        # the small molecules bound to the metals
+        self.ligand_cutoff = 3.5
+        self.ligand_definitions = {}
+        self.fit_ligand_terms = True
+        self.delete_residues = []
+
         self.scf_drv = None
         self.xcfun = 'PBE0'
         self.basis_set_label = 'def2-svp'
@@ -323,7 +342,10 @@ class MetalSiteForceFieldBuilder:
             default_metal_angle_equilibria=self.default_metal_angle_equilibria,
             metal_charges=self.metal_charges,
             multiplicity=self.multiplicity,
-            metal_spins=self.metal_spins)
+            metal_spins=self.metal_spins,
+            ligand_cutoff=self.ligand_cutoff,
+            ligand_definitions=self.ligand_definitions,
+            delete_residues=self.delete_residues)
 
     def _qm(self):
         """
@@ -342,7 +364,8 @@ class MetalSiteForceFieldBuilder:
             average_metal_terms=self.average_metal_terms,
             metal_hessian_fitting_method=self.metal_hessian_fitting_method,
             prune_weak_bridge_bonds=self.prune_weak_bridge_bonds,
-            reparameterize_metal_angles=self.reparameterize_metal_angles)
+            reparameterize_metal_angles=self.reparameterize_metal_angles,
+            fit_ligand_terms=self.fit_ligand_terms)
 
     def _enzyme(self):
         """
@@ -535,7 +558,8 @@ class MetalSiteForceFieldBuilder:
     def build_active_site(self,
                           cif_path=None,
                           mm_opt=True,
-                          coordinating_residues=None):
+                          coordinating_residues=None,
+                          site=None):
         """
         Builds the truncated active site from a new pdb or rebuilds with edited binding
         modes from an earlier pdb
@@ -561,6 +585,12 @@ class MetalSiteForceFieldBuilder:
         :param coordinating_residues:
             Coordinating residues to include, regardless of their distance from the active site
             as ids ('130') or labels ('ASP130'). Only used when a path is given.
+        :param site:
+            Which metal site to build, counted from 0 in the order of the
+            structure file. Two metals are one site when they share a ligand or
+            are within util.SITE_METAL_DISTANCE. None is the first one, or the
+            same one as before on a rebuild. Equivalent sites are found and
+            share the parameters of this one in the enzyme model.
 
         :return:
             The active site molecule.
@@ -581,6 +611,19 @@ class MetalSiteForceFieldBuilder:
             topology = self._topology
             positions = self._positions
 
+        if site is not None:
+            # the edits name residues of the site they were made for
+            edited = any(
+                self._request[key]
+                for key in ('manual_bonds', 'extra_residues',
+                            'excluded_residues'))
+            assert_msg_critical(
+                site == self._request['site'] or not edited,
+                'MetalSiteForceFieldBuilder.build_active_site: site '
+                f'{self._request["site"]} has been edited, so another site '
+                'needs a new builder')
+            self._request = dict(self._request, site=site)
+
         state = self._build_active_site(topology,
                                         positions,
                                         mm_opt,
@@ -595,6 +638,10 @@ class MetalSiteForceFieldBuilder:
 
         # everything downstream belonged to the site that was just replaced
         self._enter(Stage.ACTIVE_SITE)
+
+        if cif_path is not None:
+            self._enzyme().missing_parameters(self._protonated_topology,
+                                              self._active_site)
 
         return self.active_site_molecule
 
@@ -832,7 +879,7 @@ class MetalSiteForceFieldBuilder:
                                                         chain=chain)
         self._reapply()
 
-    def update_protonation_state(self, resid, variant, chain=None):
+    def update_protonation_state(self, resid, variant, chain=None, atoms=None):
         """
         Sets the protonation variant of one residue of the active site.
 
@@ -857,16 +904,35 @@ class MetalSiteForceFieldBuilder:
             The variant to set, as OpenMM names it: 'ASP'/'ASH', 'GLU'/'GLH',
             'CYS'/'CYX', 'HID'/'HIE'/'HIP'/'HIN' or 'LYS'/'LYN'. Note that
             CYX here is the cysteine without its HG, which for a metal-bound
-            sidechain is the thiolate.
+            sidechain is the thiolate. For a small molecule, the SMILES string
+            of the form it should have, such as '[O-2]' for an oxo.
         :param chain:
             The chain id, when the residue id occurs in more than one chain.
+        :param atoms:
+            The names of the atoms of a small molecule that carry the
+            hydrogens, such as ['O4']. None leaves the choice to the builder.
         """
 
         self._require('update_protonation_state', Stage.ACTIVE_SITE,
                       Stage.ACTIVE_SITE)
 
-        self._protonation_overrides = self._sites().update_protonation_state(
-            self._protonation_overrides, self._topology, resid, variant, chain)
+        sites = self._sites()
+        members = util.active_site_residues(self.binding_modes)
+        residue = sites._resolve_residue(self._topology, resid, chain, members)
+
+        if util.is_small_molecule(residue):
+            # the setting itself, like any other definition of a molecule
+            self.ligand_definitions = dict(self.ligand_definitions or {})
+            self.ligand_definitions[util.residue_label(residue)] = (
+                variant if atoms is None else (variant, list(atoms)))
+        else:
+            assert_msg_critical(
+                atoms is None, 'update_protonation_state: atoms is only for '
+                'small molecules; the variant says where the hydrogens of '
+                f'{util.residue_label(residue)} go')
+            self._protonation_overrides = sites.update_protonation_state(
+                self._protonation_overrides, self._topology, resid, variant,
+                chain, members)
         self._reapply()
 
     def include_residue(self, resid, chain=None):
@@ -1087,7 +1153,7 @@ class MetalSiteForceFieldBuilder:
 
         return relaxed
 
-    def optimize_geometry(self):
+    def optimize_geometry(self, start_geometry=None):
         """
         Optimizes the active site with the beta carbons frozen.
 
@@ -1103,11 +1169,21 @@ class MetalSiteForceFieldBuilder:
 
         Collective: every rank runs it, and the drivers parallelize inside.
 
+        :param start_geometry:
+            A molecule, or the path to an xyz file, to start from instead of
+            the geometry on the builder. The optimized geometry of one spin
+            state is a good start for another.
+
         :return:
             The results of the optimization driver.
         """
 
         self._require('optimize_geometry', Stage.ACTIVE_SITE)
+
+        if start_geometry is not None:
+            self._adopt_geometry(self._qm()._resolve_optimized_geometry(
+                self._active_site['molecule'], self.folder, start_geometry))
+
         active_site = self._active_site
 
         optimized, opt_results = self._qm().optimize_active_site(active_site)
@@ -1335,6 +1411,57 @@ class MetalSiteForceFieldBuilder:
 
         return self._forcefield
 
+    def create_ligand_forcefield(self, name, partial_charges=None):
+        """
+        Writes a GAFF force field for a small molecule that is not part of
+        the active site, and adds it to protein_forcefield_files.
+
+        The molecule needs an entry in ligand_definitions before
+        build_active_site, which is what gives it hydrogens and a charge.
+
+        :param name:
+            The residue name, such as 'FMN'. All residues of that name get
+            the same parameters.
+        :param partial_charges:
+            The charges, or the path of a file of them. None computes them:
+            RESP when do_resp is on, else D4.
+
+        :return:
+            The path of the XML file.
+        """
+
+        self._require('create_ligand_forcefield', Stage.ACTIVE_SITE)
+
+        molecule, matrix = self._sites().free_molecule(
+            self._protonated_topology, self._protonated_positions, name,
+            self._request['small_molecules'])
+
+        if partial_charges is not None:
+            if isinstance(partial_charges, (str, Path)):
+                partial_charges = np.loadtxt(partial_charges)
+            charges = np.asarray(partial_charges)
+            assert_msg_critical(
+                charges.shape == (molecule.number_of_atoms(), ),
+                f'create_ligand_forcefield: {name} has '
+                f'{molecule.number_of_atoms()} atoms, but {charges.shape} '
+                'charges were given')
+        elif self.do_resp:
+            charges = self._qm().compute_resp_charges({'molecule': molecule})
+        else:
+            charges = util.d4_charges({'molecule': molecule})
+
+        path = Path(self.folder) / f'{name}.xml'
+        self._sites().write_molecule_forcefield(molecule, matrix, name, charges,
+                                                path)
+        self.ostream.print_info(f'Wrote the force field of {name} to {path}')
+        self.ostream.flush()
+
+        if str(path) not in self.protein_forcefield_files:
+            self.protein_forcefield_files = (
+                *self.protein_forcefield_files, str(path))
+
+        return str(path)
+
     def create_enzyme_system(self):
         """
         Injects the fitted metal terms into a force field system for the whole
@@ -1476,6 +1603,10 @@ class MetalSiteForceFieldBuilder:
         """
 
         state = util.site_state(self._active_site)
+        state['ligands'] = {
+            ligand['residue']: ligand['smiles']
+            for ligand in self._active_site.get('ligands', [])
+        }
         state['functional'] = self._functional_label().upper()
         state['basis_set'] = self.basis_set_label.upper()
 

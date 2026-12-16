@@ -39,10 +39,11 @@ import sys
 from ..errorhandler import assert_msg_critical
 from .util import (Shell, on_master, param, get_metal_keys,
                    get_metal_impropers, redistribute_cap_charges,
-                   backbone_charge_shift, _bond_separation)
+                   backbone_charge_shift, equivalent_sites, _bond_separation)
 from .openmmxml import (SITE_RESIDUE_NAME, protein_atom_parameters,
                         restructure_topology, build_templates,
-                        forcefield_xml, metal_term_keys)
+                        forcefield_xml, metal_term_keys, ligand_terms,
+                        load_protein_forcefield, untemplated_molecules)
 
 try:
     import openmm as mm
@@ -87,9 +88,11 @@ class EnzymeSystemBuilder(Shell):
         Injects the fitted metal terms into a force field system for the whole
         enzyme.
 
-        The protein force field already covers everything except the metal, so
-        only the metal bonds, angles and impropers are transferred -- every
-        other term of the site belongs to a residue it parameterizes itself.
+        The protein force field already covers everything except the metal
+        and the small molecules bound to it, so only the metal bonds, angles
+        and impropers and the terms inside those molecules are transferred --
+        every other term of the site belongs to a residue it parameterizes
+        itself. Equivalent sites of the structure all get the same terms.
         The active site was built from the topology, so the atom map of the
         active site gives the correspondence directly and no graph matching is
         needed. Capping hydrogens are skipped, since they stand in for CA atoms
@@ -122,11 +125,14 @@ class EnzymeSystemBuilder(Shell):
                             'create_enzyme_system: openmm is '
                             'required')
 
-        openmm_ff = mmapp.ForceField(*self.protein_forcefield_files)
+        sites = equivalent_sites(active_site)
+
+        openmm_ff = load_protein_forcefield(topology, active_site, forcefield,
+                                            self.protein_forcefield_files)
         system = openmm_ff.createSystem(topology, nonbondedMethod=mmapp.NoCutoff)
 
-        self.redistribute_charges(system, topology, active_site,
-                                  partial_charges)
+        for site in sites:
+            self.redistribute_charges(system, topology, site, partial_charges)
 
         # the exceptions were worked out from the protein force field's own
         # charges, inside createSystem, and know nothing of the ones just
@@ -139,8 +145,6 @@ class EnzymeSystemBuilder(Shell):
                     f'Brought {rescaled} 1-4 exception(s) up to date with the '
                     'fitted charges.')
 
-        atom_map = active_site['atom_map']
-        caps = set(active_site['cap_indices'])
         bonds, angles = get_metal_keys(forcefield, active_site)
         impropers = get_metal_impropers(forcefield, active_site)
 
@@ -164,6 +168,98 @@ class EnzymeSystemBuilder(Shell):
             torsion_force is not None or not impropers,
             'create_enzyme_system: the force field carries metal impropers but '
             'the protein system has no periodic torsion force to extend')
+
+        added = []
+        for site in sites:
+            added.extend(
+                self._add_site_terms(site, forcefield, bond_force, angle_force,
+                                     torsion_force))
+
+        counts = {
+            kind: sum(1 for term in added if term[0] == kind)
+            for kind in ('bond', 'angle', 'improper')
+        }
+        self.ostream.print_info(
+            f'Added {counts["bond"]} metal bond(s), {counts["angle"]} metal '
+            f'angle(s) and {counts["improper"]} metal improper(s) to the enzyme '
+            'system.')
+        self.ostream.flush()
+
+        return system, added
+
+    @on_master
+    def missing_parameters(self, topology, active_site):
+        """
+        Names the small molecules the enzyme model has no parameters for, so
+        that this is known before any QM is paid for.
+
+        :param topology:
+            The protonated topology.
+        :param active_site:
+            The active site.
+
+        :return:
+            The residue labels.
+        """
+
+        atoms = list(topology.atoms())
+        maps = [active_site['atom_map']]
+        maps += [copy['atom_map'] for copy in active_site.get('copies', [])]
+        members = {
+            atoms[index].residue.index
+            for atom_map in maps for index in atom_map.values()
+        }
+
+        missing = untemplated_molecules(topology,
+                                        self.protein_forcefield_files, members)
+
+        if missing:
+            self.ostream.print_warning(
+                f'No force field describes {", ".join(missing)}. The active '
+                'site can be fitted without, but no enzyme model can be built. '
+                'Use create_ligand_forcefield, add a file to '
+                'protein_forcefield_files, or list them in delete_residues.')
+            self.ostream.flush()
+
+        return missing
+
+    @on_master
+    def _add_site_terms(self, active_site, forcefield, bond_force, angle_force,
+                        torsion_force):
+        """
+        Adds the fitted terms of one site to the forces of a system.
+
+        :param active_site:
+            The site, for the map to the topology of the system.
+        :param forcefield:
+            The force field generator carrying the parameters.
+        :param bond_force:
+            The harmonic bond force.
+        :param angle_force:
+            The harmonic angle force.
+        :param torsion_force:
+            The periodic torsion force.
+
+        :return:
+            The list of added metal terms, as (kind, key).
+        """
+
+        atom_map = active_site['atom_map']
+        caps = set(active_site['cap_indices'])
+        bonds, angles = get_metal_keys(forcefield, active_site)
+        impropers = get_metal_impropers(forcefield, active_site)
+
+        ligand_bonds, ligand_angles, ligand_torsions = ligand_terms(
+            forcefield, active_site)
+        for key, length, constant in ligand_bonds:
+            bond_force.addBond(*[atom_map[index] for index in key], length,
+                               constant)
+        for key, angle, constant in ligand_angles:
+            angle_force.addAngle(*[atom_map[index] for index in key], angle,
+                                 constant)
+        for key, periodicity, phase, barrier in ligand_torsions:
+            torsion_force.addTorsion(*[atom_map[index] for index in key],
+                                     periodicity, phase, barrier)
 
         added = []
 
@@ -205,17 +301,7 @@ class EnzymeSystemBuilder(Shell):
                                      params['barrier'] * mmunit.kilojoule_per_mole)
             added.append(('improper', key))
 
-        counts = {
-            kind: sum(1 for term in added if term[0] == kind)
-            for kind in ('bond', 'angle', 'improper')
-        }
-        self.ostream.print_info(
-            f'Added {counts["bond"]} metal bond(s), {counts["angle"]} metal '
-            f'angle(s) and {counts["improper"]} metal improper(s) to the enzyme '
-            'system.')
-        self.ostream.flush()
-
-        return system, added
+        return added
 
     @on_master
     def create_enzyme_forcefield(self, topology, positions, active_site,
@@ -261,7 +347,7 @@ class EnzymeSystemBuilder(Shell):
                             'create_enzyme_forcefield: openmm is required')
 
         protein_ff_not_used, protein_parameters = protein_atom_parameters(
-            topology, self.protein_forcefield_files)
+            topology, self.protein_forcefield_files, active_site, forcefield)
 
         restructured = restructure_topology(topology, positions, active_site,
                                             forcefield)
@@ -269,7 +355,9 @@ class EnzymeSystemBuilder(Shell):
             f'Moved {len(restructured["site_indices"])} atoms out of '
             f'{len(restructured["stub_residues"])} residues into residue '
             f'{SITE_RESIDUE_NAME}, and bonded '
-            f'{len(restructured["metal_bonds"])} metal-ligand contacts.')
+            f'{len(restructured["metal_bonds"])} metal-ligand contacts' +
+            (f', for each of {len(restructured["sites"])} equivalent sites.'
+             if len(restructured['sites']) > 1 else '.'))
         self.ostream.flush()
 
         templates, correction = build_templates(topology, active_site,

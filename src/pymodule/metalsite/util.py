@@ -98,7 +98,7 @@ DEFAULT_METAL_CHARGES = {'Zn': 2}
 UNVALIDATED_METAL_ELEMENTS = ('Fe', )
 
 # Elements that can donate a lone pair to a metal center.
-DONOR_ELEMENTS = ('N', 'O', 'S', 'Se')
+DONOR_ELEMENTS = ('N', 'O', 'S', 'Se', 'F', 'Cl', 'Br', 'I')
 
 # How much closer one carboxylate oxygen has to be than the other, in
 # Angstrom, before the pair stops counting as a chelating bidentate and
@@ -152,6 +152,20 @@ CARBOXYLATE_RESIDUES = ('ASP', 'ASH', 'GLU', 'GLH')
 # is replaced by a capping hydrogen rather than dropped.
 BACKBONE_ATOM_NAMES = ('N', 'C', 'O', 'OXT', 'H', 'H2', 'H3', 'HA', 'HA2',
                        'HA3', 'HXT')
+
+# Two metals this close together, in Angstrom, belong to one site even when
+# no ligand is found between them.
+SITE_METAL_DISTANCE = 5.0
+
+# How well two sites have to agree, as the heavy-atom RMSD in Angstrom after
+# superposition, to be given the same parameters.
+EQUIVALENT_SITE_RMSD = 0.5
+
+# Residues that are neither an amino acid nor a small molecule: water counts
+# as a ligand only where it is bonded to a metal, and the caps of a chain
+# belong to the protein.
+WATER_NAMES = ('HOH', 'WAT', 'H2O', 'DOD', 'SOL', 'TIP', 'TP3')
+CHAIN_CAP_NAMES = ('ACE', 'NME', 'NH2', 'NMA')
 
 # Residues the CA-CB truncation cannot cut, and why. A residue that only
 # coordinates a metal is always one of ASP/GLU/CYS/HIS and never lands
@@ -559,6 +573,49 @@ def residue_label(residue):
     return f'{residue.name}{residue.id}'
 
 
+def is_small_molecule(residue):
+    """
+    Says whether a residue is a molecule of its own rather than part of a
+    protein chain: anything that has no backbone and is not a metal ion.
+
+    Water is one as well; WATER_NAMES tells it apart where that matters.
+
+    :param residue:
+        The topology residue.
+
+    :return:
+        True for a small molecule.
+    """
+
+    if residue.name in CHAIN_CAP_NAMES:
+        return False
+
+    names = set()
+    nonmetal = False
+    for atom in residue.atoms():
+        names.add(atom.name)
+        if atom.element is not None and atom.element.symbol not in METAL_ELEMENTS:
+            nonmetal = True
+
+    return nonmetal and not {'N', 'CA', 'C'} <= names
+
+
+def is_backbone_atom(atom):
+    """
+    Says whether an atom belongs to the protein backbone. The name alone does
+    not: the oxygen of a hydroxide or a water is called O as well.
+
+    :param atom:
+        The topology atom.
+
+    :return:
+        True for a backbone atom.
+    """
+
+    return (atom.name in BACKBONE_ATOM_NAMES
+            and not is_small_molecule(atom.residue))
+
+
 def metal_label(metal):
     """
     Returns the FE602-style label of a metal entry of the binding modes.
@@ -802,6 +859,9 @@ def empty_request():
       distance.
     - extra_residues / excluded_residues: residues put into or taken out
       of the truncated cluster by hand.
+    - site: which metal site of the structure is worked on.
+    - small_molecules: what each bound small molecule was built as, by
+      residue index: its label, SMILES string and charge.
 
     :return:
         The empty request.
@@ -813,6 +873,8 @@ def empty_request():
         'coordinating_residues': [],
         'extra_residues': [],
         'excluded_residues': [],
+        'site': 0,
+        'small_molecules': {},
     }
 
 
@@ -929,13 +991,56 @@ def get_metal_impropers(forcefield, active_site):
     return [key for key in forcefield.impropers if metals & set(key)]
 
 
+def ligand_pairs(active_site):
+    """
+    The bonds inside the small molecules of an active site.
+
+    :param active_site:
+        The active site.
+
+    :return:
+        The bonded pairs, as sorted tuples.
+    """
+
+    matrix = np.asarray(active_site['connectivity_matrix'])
+
+    return [(first, second) for ligand in active_site.get('ligands', [])
+            for first in ligand['indices'] for second in ligand['indices']
+            if first < second and matrix[first, second]]
+
+
+def get_ligand_keys(forcefield, active_site):
+    """
+    Returns the keys of the terms inside the small molecules of a site. A
+    term that also names a metal is a metal term and is not among them.
+
+    :param forcefield:
+        The force field generator.
+    :param active_site:
+        The active site.
+
+    :return:
+        The tuple of the bond, angle, dihedral and improper key lists.
+    """
+
+    members = [
+        set(ligand['indices']) for ligand in active_site.get('ligands', [])
+    ]
+
+    return tuple([key for key in table if any(set(key) <= atoms
+                                              for atoms in members)]
+                 for table in (forcefield.bonds, forcefield.angles,
+                               forcefield.dihedrals, forcefield.impropers))
+
+
 def active_site_residues(binding_modes):
     """
     The residues the truncated active site holds.
 
-    A residue is in the cluster when it coordinates a metal, or when
-    include_residue asked for it, and out of it when remove_residue said
-    so. Only those two requests are stored; the membership itself is
+    A residue is in the cluster when it coordinates a metal, when it is a
+    small molecule within ligand_cutoff of one, or when include_residue asked
+    for it, and out of it when remove_residue said so. Only the requests are
+    stored; the membership itself is
     worked out here every time it is needed, so that a re-detection which
     gains or loses a contact cannot leave a stored set behind.
 
@@ -947,6 +1052,7 @@ def active_site_residues(binding_modes):
     """
 
     residues = {ligand['res_index'] for ligand in binding_modes['ligands']}
+    residues |= set(binding_modes.get('nearby_molecules', []))
     residues |= set(binding_modes.get('extra_residues', []))
     residues -= set(binding_modes.get('excluded_residues', []))
 
@@ -1158,6 +1264,31 @@ def _bond_separation(bonded, first, second, limit):
         reached.update(frontier)
 
     return limit + 1
+
+
+def equivalent_sites(active_site):
+    """
+    The active site and every equivalent site of the same structure, which
+    all take the parameters fitted for the first.
+
+    :param active_site:
+        The active site.
+
+    :return:
+        One active site dictionary per site, which differ only in the atoms
+        of the topology they map to.
+    """
+
+    assert_msg_critical(
+        not active_site.get('unmatched_sites'), 'equivalent_sites: the '
+        f'structure also holds {active_site.get("unmatched_sites")}, which '
+        'is not equivalent to the fitted site and would be left without '
+        'parameters. Remove its residues with delete_residues')
+
+    return [active_site] + [
+        dict(active_site, atom_map=copy['atom_map'])
+        for copy in active_site.get('copies', [])
+    ]
 
 
 def redistribute_cap_charges(active_site, partial_charges):

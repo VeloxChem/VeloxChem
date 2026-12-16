@@ -39,6 +39,7 @@ from mpi4py import MPI
 from pathlib import Path
 from copy import deepcopy
 import numpy as np
+import string
 import tempfile
 import sys
 
@@ -46,6 +47,9 @@ from ..molecule import Molecule
 from ..outputstream import OutputStream
 from ..mmforcefieldgenerator import MMForceFieldGenerator
 from ..errorhandler import assert_msg_critical
+from ..superimpose import svd_superimpose
+from . import ligands as small_molecules
+from .matching import SiteMatcher
 from .util import (
     Shell, on_master, param, print_param_list, METAL_ELEMENTS,
     SUPPORTED_METAL_ELEMENTS, UNVALIDATED_METAL_ELEMENTS, METAL_STATES,
@@ -60,7 +64,9 @@ from .util import (
     UNPARAMETERIZED_COMMENT, UFF_TYPE_COMMENT, residue_label, _site_index_map,
     connectivity_bonds, get_metal_keys, active_site_residues, check_variant,
     redistribute_cap_charges, constrained_indices, metal_label,
-    check_metal_keys, metal_charge, site_spin_state)
+    check_metal_keys, metal_charge, site_spin_state, is_small_molecule,
+    is_backbone_atom, empty_request, SITE_METAL_DISTANCE,
+    EQUIVALENT_SITE_RMSD, WATER_NAMES)
 
 try:
     import openmm as mm
@@ -140,6 +146,16 @@ class ActiveSiteBuilder(Shell):
     :param metal_spins:
         The signed number of unpaired electrons of each metal, by label or
         element, which is how antiparallel spins are asked for.
+    :param ligand_cutoff:
+        The distance in Angstrom from a metal within which the donor atom of
+        a small molecule puts the whole molecule into the active site.
+    :param ligand_definitions:
+        What each small molecule is, as a SMILES string by label ('PO4605')
+        or residue name ('PO4'), or as a tuple of the string and the names
+        of the atoms that carry the hydrogens. None uses the defaults of the
+        ligands module.
+    :param delete_residues:
+        Residues to leave out of the structure, by label or name.
     """
 
     def __init__(self, comm, ostream, *, metal_bond_cutoff, prepare_protein,
@@ -147,7 +163,9 @@ class ActiveSiteBuilder(Shell):
                  metal_blind_typing, mute_forcefield_generator,
                  add_metal_planarity_impropers, reparameterize_metal_angles,
                  default_metal_bond_equilibria, default_metal_angle_equilibria,
-                 metal_charges=None, multiplicity=None, metal_spins=None):
+                 metal_charges=None, multiplicity=None, metal_spins=None,
+                 ligand_cutoff=3.5, ligand_definitions=None,
+                 delete_residues=None):
 
         super().__init__(comm, ostream)
 
@@ -164,6 +182,9 @@ class ActiveSiteBuilder(Shell):
         self.metal_charges = metal_charges
         self.multiplicity = multiplicity
         self.metal_spins = metal_spins
+        self.ligand_cutoff = ligand_cutoff
+        self.ligand_definitions = ligand_definitions
+        self.delete_residues = delete_residues
 
     @property
     def report_cutoff(self):
@@ -218,15 +239,20 @@ class ActiveSiteBuilder(Shell):
         else:
             pdb = mmapp.PDBFile(str(path))
 
+        topology = pdb.topology
         positions = np.array(pdb.positions.value_in_unit(mmunit.angstrom))
 
+        if self.delete_residues:
+            topology, positions = self._delete_residues(topology, positions)
+        self._shorten_chain_ids(topology)
+
         if not self.prepare_protein:
-            return pdb.topology, positions
+            return topology, positions
 
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / 'input.pdb'
             with path.open('w') as fh:
-                mmapp.PDBFile.writeFile(pdb.topology,
+                mmapp.PDBFile.writeFile(topology,
                                         np.asarray(positions) * mmunit.angstrom,
                                         fh,
                                         keepIds=True)
@@ -241,6 +267,88 @@ class ActiveSiteBuilder(Shell):
         positions = np.array(fixer.positions.value_in_unit(mmunit.angstrom))
 
         return fixer.topology, positions
+
+    @on_master
+    def _delete_residues(self, topology, positions):
+        """
+        Leaves the residues of the delete_residues setting out of a structure.
+
+        :param topology:
+            The OpenMM topology.
+        :param positions:
+            Its positions in Angstrom.
+
+        :return:
+            The tuple of the new topology and its positions.
+        """
+
+        wanted = self.delete_residues
+        if isinstance(wanted, str):
+            wanted = [wanted]
+
+        deleted = [
+            residue for residue in topology.residues()
+            if residue.name in wanted or residue_label(residue) in wanted
+        ]
+        named = {residue.name for residue in deleted}
+        named |= {residue_label(residue) for residue in deleted}
+        missing = [name for name in wanted if name not in named]
+
+        assert_msg_critical(
+            not missing, f'delete_residues: {missing} is not in the structure')
+
+        modeller = mmapp.Modeller(topology,
+                                  np.asarray(positions) * mmunit.angstrom)
+        modeller.delete(deleted)
+
+        counts = {}
+        for residue in deleted:
+            counts[residue.name] = counts.get(residue.name, 0) + 1
+        self.ostream.print_info('Deleted ' + ', '.join(
+            f'{count} {name}' for name, count in sorted(counts.items())) +
+                                ' from the structure.')
+        self.ostream.flush()
+
+        return modeller.topology, np.array(
+            modeller.positions.value_in_unit(mmunit.angstrom))
+
+    @on_master
+    def _shorten_chain_ids(self, topology):
+        """
+        Gives every chain with a long name a free single character.
+
+        The PDB format has one column for it. PDBFile replaces a longer name,
+        such as the A-2 of a biological assembly, by a letter it counts off
+        itself, which can be one that is already in use. Everything written
+        by a run is keyed on chain and residue id, so the names are settled
+        here, once.
+
+        :param topology:
+            The OpenMM topology. Its chain ids are changed in place, which is
+            safe for a topology that was just read.
+        """
+
+        ids = list(dict.fromkeys(chain.id for chain in topology.chains()))
+        used = {name for name in ids if len(name) == 1}
+        free = [
+            name for name in string.ascii_uppercase + string.ascii_lowercase +
+            string.digits if name not in used
+        ]
+        long_ids = [name for name in ids if len(name) != 1]
+
+        assert_msg_critical(
+            len(long_ids) <= len(free), 'load_and_prepare_protein: the '
+            f'structure has {len(ids)} differently named chains, more than '
+            'single characters can tell apart')
+
+        renamed = dict(zip(long_ids, free))
+        for chain in topology.chains():
+            chain.id = renamed.get(chain.id, chain.id)
+
+        if renamed:
+            self.ostream.print_info('Renamed chains: ' + ', '.join(
+                f'{old} -> {new}' for old, new in renamed.items()))
+            self.ostream.flush()
 
     # ------------------------------------------------------------------
     # detection
@@ -285,6 +393,15 @@ class ActiveSiteBuilder(Shell):
             if atom.element.symbol not in METAL_ELEMENTS:
                 continue
             symbol = atom.element.symbol
+            others = [
+                other.name for other in atom.residue.atoms()
+                if other.element is not None
+                and other.element.symbol not in METAL_ELEMENTS
+            ]
+            assert_msg_critical(
+                not others, 'derive_binding_modes: the metal '
+                f'{atom.name} is part of residue {residue_label(atom.residue)} '
+                'with other atoms, such as a heme. That is not supported')
             metals.append({
                 'index': atom.index,
                 'element': symbol,
@@ -304,9 +421,23 @@ class ActiveSiteBuilder(Shell):
         check_metal_keys(self.metal_spins, metals, 'metal_spins')
         for metal in metals:
             metal['formal_charge'] = metal_charge(metal, self.metal_charges)
+        metal_names = [
+            f'{metal_label(metal)} (chain {metal["chain"]})' for metal in metals
+        ]
+
+        sites = self.find_sites(topology, positions, metals)
+        site = request.get('site', 0)
+        assert_msg_critical(
+            0 <= site < len(sites), 'derive_binding_modes: there is no site '
+            f'{site}. The structure has {len(sites)}, counted from 0')
+        metals = [metals[entry] for entry in sites[site]]
+        site_names = [[metal_names[entry] for entry in entries]
+                      for entries in sites]
 
         # Resolve which residues are forced to be ligands
-        forced = self._resolve_residues(topology, coordinating_residues)
+        forced = self._resolve_residues(
+            topology, coordinating_residues, positions,
+            metals if len(sites) > 1 else None)
         forced |= set(request.get('coordinating_residues', []))
 
         atoms = list(topology.atoms())
@@ -340,10 +471,109 @@ class ActiveSiteBuilder(Shell):
             'extra_residues': sorted(request.get('extra_residues', [])),
             'excluded_residues': sorted(request.get('excluded_residues', [])),
             'manual_bonds': deepcopy(records),
+            'small_molecules': deepcopy(request.get('small_molecules', {})),
+            'nearby_molecules': self._nearby_molecules(atoms, positions,
+                                                       metals),
+            'site': site,
+            'sites': site_names,
             'notes': notes,
         }
 
         return binding_modes
+
+    @on_master
+    def find_sites(self, topology, positions, metals):
+        """
+        Groups the metals of a structure into sites.
+
+        Two metals belong together when one residue can bind both, or when
+        they are within SITE_METAL_DISTANCE of each other.
+
+        :param topology:
+            The OpenMM topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param metals:
+            The metal entries of the structure.
+
+        :return:
+            The sites, each as a list of positions in the metal list, in the
+            order of their first metal.
+        """
+
+        count = len(metals)
+        if count == 1:
+            return [[0]]
+
+        centers = positions[[metal['index'] for metal in metals]]
+        together = np.linalg.norm(centers[:, None] - centers[None, :],
+                                  axis=2) <= SITE_METAL_DISTANCE
+
+        reached = {}
+        for atom in topology.atoms():
+            if (atom.element is None
+                    or atom.element.symbol not in DONOR_ELEMENTS):
+                continue
+            distances = np.linalg.norm(centers - positions[atom.index], axis=1)
+            near = np.where(distances <= self.metal_bond_cutoff)[0]
+            if len(near) and not is_backbone_atom(atom):
+                reached.setdefault(atom.residue.index, set()).update(near)
+        for near in reached.values():
+            for first in near:
+                for second in near:
+                    together[first, second] = True
+
+        sites = []
+        assigned = set()
+        for start in range(count):
+            if start in assigned:
+                continue
+            members = {start}
+            frontier = [start]
+            while frontier:
+                neighbors = set(np.where(together[frontier.pop()])[0].tolist())
+                frontier.extend(neighbors - members)
+                members |= neighbors
+            assigned |= members
+            sites.append(sorted(members))
+
+        return sites
+
+    @on_master
+    def _nearby_molecules(self, atoms, positions, metals):
+        """
+        The small molecules that belong in the active site because of where
+        they are: any with a donor atom within ligand_cutoff of a metal.
+
+        :param atoms:
+            The atoms of the topology.
+        :param positions:
+            The positions in Angstrom.
+        :param metals:
+            The metal entries of the site.
+
+        :return:
+            The residue indices, sorted. Water is left out, since it only
+            counts where it is bonded to a metal.
+        """
+
+        centers = np.array([positions[metal['index']] for metal in metals])
+        distances = np.min(np.linalg.norm(np.asarray(positions)[:, None] -
+                                          centers[None, :],
+                                          axis=2),
+                           axis=1)
+
+        found = set()
+        for index in np.where(distances <= self.ligand_cutoff)[0]:
+            atom = atoms[index]
+            if atom.element is None or atom.element.symbol not in DONOR_ELEMENTS:
+                continue
+            if atom.residue.name in WATER_NAMES:
+                continue
+            if is_small_molecule(atom.residue):
+                found.add(atom.residue.index)
+
+        return sorted(found)
 
     @on_master
     def _collect_ligands(self, atoms, position_of, metals, notes, forced):
@@ -397,7 +627,7 @@ class ActiveSiteBuilder(Shell):
 
             label = residue_label(atom.residue)
 
-            if atom.name in BACKBONE_ATOM_NAMES:
+            if is_backbone_atom(atom):
                 notes.append(
                     f'backbone atom {label} {atom.name} is {closest:.2f} A '
                     'from a metal; the truncation scheme currently is sidechain-only, '
@@ -425,6 +655,8 @@ class ActiveSiteBuilder(Shell):
                 'metals':
                 bonded_to,
                 'distances': [round(distances[i], 3) for i in bonded_to],
+                'small_molecule':
+                is_small_molecule(atom.residue),
             })
 
             if not bonded_to:
@@ -453,7 +685,11 @@ class ActiveSiteBuilder(Shell):
         return ligands
 
     @on_master
-    def _resolve_residues(self, topology, coordinating_residues):
+    def _resolve_residues(self,
+                          topology,
+                          coordinating_residues,
+                          positions=None,
+                          metals=None):
         """
         Turns the residues asked for into residue indices of the topology.
 
@@ -467,6 +703,12 @@ class ActiveSiteBuilder(Shell):
             The OpenMM topology.
         :param coordinating_residues:
             The residues asked for, or None.
+        :param positions:
+            The positions in Angstrom, read only with metals.
+        :param metals:
+            The metals of the site, given when the structure has other sites
+            as well: a request that matches several residues then means the
+            one closest to these.
 
         :return:
             The residue indices, as a set.
@@ -491,6 +733,15 @@ class ActiveSiteBuilder(Shell):
             assert_msg_critical(
                 len(matched) > 0, 'coordinating_residues asked for '
                 f'{request}, which is not a residue of this structure')
+
+            if metals is not None and len(matched) > 1:
+                centers = [positions[metal['index']] for metal in metals]
+                matched = [
+                    min(matched,
+                        key=lambda residue: min(
+                            np.linalg.norm(positions[atom.index] - center)
+                            for atom in residue.atoms() for center in centers))
+                ]
 
             for residue in matched:
                 forced.add(residue.index)
@@ -544,8 +795,8 @@ class ActiveSiteBuilder(Shell):
             donors = [
                 atom for atom in atoms
                 if atom.residue.index == res_index and atom.element is not None
-                and atom.element.symbol in DONOR_ELEMENTS and atom.name not in
-                BACKBONE_ATOM_NAMES and atom.index not in metal_indices
+                and atom.element.symbol in DONOR_ELEMENTS
+                and not is_backbone_atom(atom) and atom.index not in metal_indices
             ]
 
             assert_msg_critical(
@@ -595,6 +846,7 @@ class ActiveSiteBuilder(Shell):
                 'index': atom.index,
                 'metals': [metal],
                 'distances': [round(distance, 3)],
+                'small_molecule': is_small_molecule(atom.residue),
             })
 
     @on_master
@@ -609,8 +861,8 @@ class ActiveSiteBuilder(Shell):
         reaching both metals through its two oxygens) and bridging (any other
         residue doing the same).
 
-        Only the residues of BRIDGING_RESIDUES are allowed to reach two
-        metals, through one donor atom or through two. A contact that would
+        Only small molecules and the residues of BRIDGING_RESIDUES are allowed
+        to reach two metals, through one donor atom or through two. A contact that would
         make any other residue bridge is trimmed back to its closest metal,
         and where the reach is spread over two atoms the whole far contact
         goes: carrying either further would put a metal bond into the force
@@ -638,7 +890,11 @@ class ActiveSiteBuilder(Shell):
         for ligand in ligands:
             by_residue.setdefault(ligand['res_index'], []).append(ligand)
 
-        can_bridge = BRIDGING_RESIDUES
+        can_bridge = set(BRIDGING_RESIDUES)
+        can_bridge |= {
+            ligand['res_name']
+            for ligand in ligands if ligand.get('small_molecule')
+        }
         carboxylates = CARBOXYLATE_RESIDUES
 
         # contacts the rules discard, taken out of the list at the end so that
@@ -1035,7 +1291,8 @@ class ActiveSiteBuilder(Shell):
         positions = np.asarray(positions)
 
         metal_entry = self._resolve_metal(binding_modes, metal)
-        residue = self._resolve_residue(topology, resid, chain)
+        residue = self._resolve_residue(topology, resid, chain,
+                                        active_site_residues(binding_modes))
         ligand_atom = self._resolve_ligand_atom(residue, atom, metal_entry, positions,
                                                 binding_modes['ligands'])
 
@@ -1050,7 +1307,7 @@ class ActiveSiteBuilder(Shell):
             'to a metal')
 
         assert_msg_critical(
-            ligand_atom.name not in BACKBONE_ATOM_NAMES, 'add_metal_bond: '
+            not is_backbone_atom(ligand_atom), 'add_metal_bond: '
             f'{label} {ligand_atom.name} is a backbone atom, and the '
             'truncation scheme is sidechain-only, so it cannot be made a '
             'ligand')
@@ -1078,7 +1335,8 @@ class ActiveSiteBuilder(Shell):
             reached.update(ligand['metals'])
 
         assert_msg_critical(
-            len(reached) < 2 or residue.name in BRIDGING_RESIDUES,
+            len(reached) < 2 or residue.name in BRIDGING_RESIDUES
+            or is_small_molecule(residue),
             'add_metal_bond: the bond would make '
             f'{label} reach {len(reached)} metals, and only '
             f'{list(BRIDGING_RESIDUES)} can bridge. An imidazole '
@@ -1322,7 +1580,8 @@ class ActiveSiteBuilder(Shell):
             site and there was nothing to do.
         """
 
-        residue = self._resolve_residue(topology, resid, chain)
+        residue = self._resolve_residue(topology, resid, chain,
+                                        active_site_residues(binding_modes))
         self.check_truncatable(residue)
 
         label = residue_label(residue)
@@ -1390,7 +1649,8 @@ class ActiveSiteBuilder(Shell):
             The edited request.
         """
 
-        residue = self._resolve_residue(topology, resid, chain)
+        residue = self._resolve_residue(topology, resid, chain,
+                                        active_site_residues(binding_modes))
         modes = binding_modes
         label = residue_label(residue)
         members = active_site_residues(modes)
@@ -1448,7 +1708,7 @@ class ActiveSiteBuilder(Shell):
         return request
 
     @on_master
-    def _resolve_residue(self, topology, resid, chain):
+    def _resolve_residue(self, topology, resid, chain, members=()):
         """
         Finds the one residue a manual edit is about.
 
@@ -1464,6 +1724,10 @@ class ActiveSiteBuilder(Shell):
             The residue, as an id or as a label.
         :param chain:
             The chain the residue is in, or None.
+        :param members:
+            The residue indices of the active site. A request that also
+            matches residues elsewhere, as in the other copy of a dimer,
+            means the one that is in the site.
 
         :return:
             The residue.
@@ -1475,6 +1739,10 @@ class ActiveSiteBuilder(Shell):
             if wanted in (str(residue.id), residue_label(residue)) and (
                 chain is None or str(residue.chain.id) == str(chain))
         ]
+
+        in_site = [residue for residue in matched if residue.index in members]
+        if len(in_site) == 1:
+            matched = in_site
 
         in_chain = '' if chain is None else f' of chain {chain}'
 
@@ -1579,7 +1847,7 @@ class ActiveSiteBuilder(Shell):
         donors = [
             atom for atom in atoms
             if atom.element is not None and atom.element.symbol in DONOR_ELEMENTS
-            and atom.name not in BACKBONE_ATOM_NAMES
+            and not is_backbone_atom(atom)
         ]
         label = residue_label(residue)
         names = [donor.name for donor in donors]
@@ -1798,7 +2066,7 @@ class ActiveSiteBuilder(Shell):
 
     @on_master
     def protonate(self, topology, positions, binding_modes,
-                  protonation_overrides):
+                  protonation_overrides, residue_copies=()):
         """
         Adds hydrogens with the protonation variants that the metal site
         requires.
@@ -1812,6 +2080,10 @@ class ActiveSiteBuilder(Shell):
         :param protonation_overrides:
             The variants asked for by hand, keyed on residue label, id or
             index; None for none.
+        :param residue_copies:
+            For every equivalent site, the map from a residue index of this
+            site to the one of that site. Both are given the same variant,
+            since the sites share one set of parameters.
 
         :return:
             The tuple of the protonated topology, the positions in Angstrom,
@@ -1827,15 +2099,40 @@ class ActiveSiteBuilder(Shell):
         variants_by_index, notes = self.suggest_variants(
             topology, positions, binding_modes, protonation_overrides)
 
+        topology_residues = list(topology.residues())
+        site_residues = [
+            res_index for res_index in active_site_residues(binding_modes)
+            if not is_small_molecule(topology_residues[res_index])
+        ]
+
         variant_list = [None] * topology.getNumResidues()
         for res_index, variant in variants_by_index.items():
             variant_list[res_index] = variant
+        for copies in residue_copies:
+            for res_index in site_residues:
+                variant_list[copies[res_index]] = variant_list[res_index]
 
-        modeller = mmapp.Modeller(topology, np.asarray(positions) * mmunit.angstrom)
-        actual_variants = modeller.addHydrogens(variants=variant_list)
+        def add_hydrogens():
+            modeller = mmapp.Modeller(topology,
+                                      np.asarray(positions) * mmunit.angstrom)
+            return modeller, modeller.addHydrogens(variants=variant_list)
 
-        topology_residues = list(topology.residues())
-        for res_index in active_site_residues(binding_modes):
+        modeller, actual_variants = add_hydrogens()
+
+        # a residue without a rule gets what Modeller picks from its
+        # surroundings, which can differ between two copies of a site
+        unequal = False
+        for copies in residue_copies:
+            for res_index in site_residues:
+                chosen = actual_variants[res_index]
+                if chosen != actual_variants[copies[res_index]]:
+                    variant_list[res_index] = chosen
+                    variant_list[copies[res_index]] = chosen
+                    unequal = True
+        if unequal:
+            modeller, actual_variants = add_hydrogens()
+
+        for res_index in site_residues:
             if variants_by_index.get(res_index) is not None:
                 continue
             chosen = actual_variants[res_index]
@@ -1853,7 +2150,8 @@ class ActiveSiteBuilder(Shell):
                                  topology,
                                  resid,
                                  variant,
-                                 chain=None):
+                                 chain=None,
+                                 members=()):
         """
         Records the protonation variant a residue is to be built with.
 
@@ -1874,12 +2172,14 @@ class ActiveSiteBuilder(Shell):
             The variant to set, as OpenMM names it.
         :param chain:
             The chain id, when the residue id occurs in more than one chain.
+        :param members:
+            The residue indices of the active site; see _resolve_residue.
 
         :return:
             The overrides with the residue's variant recorded.
         """
 
-        residue = self._resolve_residue(topology, resid, chain)
+        residue = self._resolve_residue(topology, resid, chain, members)
         check_variant(residue, variant)
 
         overrides = dict(protonation_overrides or {})
@@ -1976,8 +2276,11 @@ class ActiveSiteBuilder(Shell):
             f'{", ".join(orphaned)} coordinate(s) a metal but was excluded from '
             'the active site. Remove the metal bond before removing the residue')
 
+        molecules = binding_modes.get('small_molecules', {})
+
         for res_index in res_indices:
-            self.check_truncatable(residues[res_index])
+            if not is_small_molecule(residues[res_index]):
+                self.check_truncatable(residues[res_index])
 
         # Data for all active site elements
         labels = []
@@ -1987,6 +2290,7 @@ class ActiveSiteBuilder(Shell):
         cap_indices = []
         beta_carbon_indices = []
         metal_indices = []
+        ligands = []
 
         for metal in binding_modes['metals']:
             atom_map[len(coords)] = metal['index']
@@ -1998,6 +2302,29 @@ class ActiveSiteBuilder(Shell):
         for res_index in res_indices:
             residue = residues[res_index]
             res_atoms = list(residue.atoms())
+
+            if is_small_molecule(residue):
+                # kept whole: there is no bond to cut and nothing to cap
+                assert_msg_critical(
+                    res_index in molecules, 'extract_active_site: nothing is '
+                    f'known about the small molecule {residue_label(residue)}')
+                ligands.append({
+                    'residue': residue_label(residue),
+                    'indices': list(range(len(coords),
+                                          len(coords) + len(res_atoms))),
+                    'smiles': molecules[res_index]['smiles'],
+                    'charge': molecules[res_index]['charge'],
+                })
+                for position, atom in enumerate(res_atoms):
+                    symbol = atom.element.symbol
+                    # the first atom stands for the molecule, the way a beta
+                    # carbon stands for its residue
+                    prefix = f'{residue.id} ' if position == 0 else ''
+                    atom_labels.append('' if symbol == 'H' else prefix + atom.name)
+                    atom_map[len(coords)] = atom.index
+                    coords.append(positions[atom.index])
+                    labels.append(symbol)
+                continue
 
             for atom in res_atoms:
                 # Discard all backbone atoms
@@ -2044,8 +2371,12 @@ class ActiveSiteBuilder(Shell):
 
         charge = sum(metal['formal_charge'] for metal in binding_modes['metals'])
 
+        charge += sum(ligand['charge'] for ligand in ligands)
+
         for res_index in res_indices:
             residue = residues[res_index]
+            if is_small_molecule(residue):
+                continue
             variant = binding_modes['variants'].get(res_index)
             if variant is None:
                 variant = residue.name
@@ -2080,6 +2411,8 @@ class ActiveSiteBuilder(Shell):
             'metal_charges':
             [metal['formal_charge'] for metal in binding_modes['metals']],
             'metal_spins': spins,
+            # the small molecules: label, atom indices, SMILES and charge
+            'ligands': ligands,
             'labels': atom_labels,
             'residues':
             [f'{residues[i].name}{residues[i].id}' for i in res_indices],
@@ -2509,6 +2842,14 @@ class ActiveSiteBuilder(Shell):
             sorted(binding_modes.get('excluded_residues', [])),
             'manual_bonds':
             deepcopy(records),
+            'small_molecules':
+            deepcopy(binding_modes.get('small_molecules', {})),
+            'nearby_molecules':
+            list(binding_modes.get('nearby_molecules', [])),
+            'site':
+            binding_modes.get('site', 0),
+            'sites':
+            deepcopy(binding_modes.get('sites', [])),
             'notes':
             notes,
         }
@@ -2649,8 +2990,10 @@ class ActiveSiteBuilder(Shell):
                           coordinating_residues=None):
         """
         Runs the structural pass from a prepared structure to a truncated
-        active site: detects the coordination, protonates the structure to
-        match, detects again on what that returns and truncates the cluster.
+        active site: detects the coordination, puts hydrogens and bonds on
+        the small molecules, protonates the structure to match, detects again
+        on what that returns, truncates the cluster and finds the other sites
+        of the structure that can share its parameters.
 
         The detection runs twice on purpose. protonate renumbers the atoms
         and remaps nothing, so the coordination is simply derived again on
@@ -2700,9 +3043,21 @@ class ActiveSiteBuilder(Shell):
         request['coordinating_residues'] = list(
             binding_modes['coordinating_residues'])
 
+        copies, unmatched = self._pair_sites(topology, positions, request,
+                                             binding_modes)
+
+        topology, positions, request['small_molecules'] = (
+            self._build_small_molecules(topology, positions, binding_modes,
+                                        copies))
+        # the hydrogens of the small molecules renumbered the atoms
+        if request['small_molecules']:
+            binding_modes = self.derive_binding_modes(topology, positions,
+                                                      request)
+
         protonated_topology, protonated_positions, variants, notes = (
             self.protonate(topology, positions, binding_modes,
-                           protonation_overrides))
+                           protonation_overrides,
+                           [copy['residues'] for copy in copies]))
 
         request['variants'] = variants
         protonated_modes = self.derive_binding_modes(protonated_topology,
@@ -2717,6 +3072,8 @@ class ActiveSiteBuilder(Shell):
         active_site = self.extract_active_site(protonated_topology,
                                                protonated_positions,
                                                protonated_modes)
+        self._attach_copies(protonated_topology, protonated_positions, request,
+                            active_site, copies, unmatched)
         self.print_active_site(active_site, protonated_modes)
 
         return {
@@ -2726,6 +3083,580 @@ class ActiveSiteBuilder(Shell):
             'binding_modes': protonated_modes,
             'active_site': active_site,
         }
+
+    @on_master
+    def _pair_sites(self, topology, positions, request, binding_modes):
+        """
+        Pairs the residues and heavy atoms of the active site with those of
+        every other site of the structure.
+
+        Copies of a protein chain use the same residue names and numbers, so
+        those are tried first. Where they differ, the atoms are matched the
+        way a structure is matched to a template.
+
+        :param topology:
+            The prepared topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param request:
+            The record of what has been decided about the site.
+        :param binding_modes:
+            The coordination of the site.
+
+        :return:
+            The tuple of the pairings, each a dictionary of the site index,
+            its name, the residue map and the atom name map, and the list of
+            the sites that could not be paired, as (name, reason).
+        """
+
+        site = binding_modes['site']
+        residues = list(topology.residues())
+        needed = [metal['res_index'] for metal in binding_modes['metals']]
+        needed += active_site_residues(binding_modes)
+
+        # a residue that was taken out is not part of the site any more, but
+        # its partner has to be known for it to be taken out there as well
+        edited = {
+            *request.get('excluded_residues', []),
+            *(record['res_index'] for record in request.get('manual_bonds', []))
+        } - set(needed)
+
+        copies = []
+        unmatched = []
+
+        for other, names in enumerate(binding_modes['sites']):
+            if other == site:
+                continue
+
+            name = ' and '.join(names)
+            # only what the distances say: the edits are about this site, and
+            # are carried over once the residues are paired
+            plain = dict(empty_request(), site=other)
+            modes = self.derive_binding_modes(topology, positions, plain)
+
+            atoms = self._pair_by_label(residues, positions, needed, modes,
+                                        sorted(edited))
+            if atoms is None:
+                atoms = self._pair_by_structure(topology, positions, request,
+                                                modes, needed)
+            if atoms is None:
+                unmatched.append((name, 'it holds other residues'))
+                continue
+
+            copies.append({
+                'site': other,
+                'name': name,
+                'residues': {
+                    first[0]: second[0]
+                    for first, second in atoms.items()
+                },
+                'atoms': atoms,
+            })
+
+        return copies, unmatched
+
+    @on_master
+    def _pair_by_label(self, residues, positions, needed, modes, edited=()):
+        """
+        Pairs residues with the ones of the same name and number closest to
+        the metals of another site.
+
+        :param residues:
+            The residues of the topology.
+        :param positions:
+            The positions in Angstrom.
+        :param needed:
+            The indices of the residues to pair.
+        :param modes:
+            The coordination of the other site.
+        :param edited:
+            The indices of residues to pair when they have a partner, and to
+            leave out otherwise.
+
+        :return:
+            The map from (residue index, atom name) to the same of the other
+            site, over the heavy atoms, or None when a residue has no partner.
+        """
+
+        centers = [positions[metal['index']] for metal in modes['metals']]
+        pairs = {}
+        partners = set()
+
+        def names(residue):
+            return sorted(atom.name for atom in residue.atoms()
+                          if atom.element.symbol != 'H')
+
+        def distance(residue):
+            return min(
+                np.linalg.norm(positions[atom.index] - center)
+                for atom in residue.atoms() for center in centers)
+
+        for res_index in [*needed, *edited]:
+            residue = residues[res_index]
+            candidates = [
+                other for other in residues
+                if other.index not in needed and other.index not in edited
+                and residue_label(other) == residue_label(residue)
+                and names(other) == names(residue)
+            ]
+            if not candidates and res_index in edited:
+                continue
+            if not candidates:
+                return None
+            partner = min(candidates, key=distance)
+            if res_index in needed:
+                partners.add(partner.index)
+            for name in names(residue):
+                pairs[(res_index, name)] = (partner.index, name)
+
+        # every metal of the other site has to be somebody's partner
+        if len(partners) != len(needed) or {
+                metal['res_index'] for metal in modes['metals']
+        } - partners:
+            return None
+
+        return pairs
+
+    @on_master
+    def _pair_by_structure(self, topology, positions, request, modes, needed):
+        """
+        Pairs the atoms of two sites by their bonds and geometry.
+
+        :param topology:
+            The topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param request:
+            The record of what has been decided about the active site.
+        :param modes:
+            The coordination of the other site.
+        :param needed:
+            The indices of the residues that have to be paired.
+
+        :return:
+            The map from (residue index, atom name) to the same of the other
+            site, over the heavy atoms, or None when the two do not match.
+        """
+
+        atoms = list(topology.atoms())
+        plain = dict(empty_request(), site=request.get('site', 0))
+        own = self.derive_binding_modes(topology, positions, plain)
+        matcher = SiteMatcher(self.comm, self.ostream)
+
+        def describe(binding_modes):
+            members = active_site_residues(binding_modes)
+            members += [metal['res_index'] for metal in binding_modes['metals']]
+            indices = [
+                atom.index for atom in atoms
+                if atom.residue.index in members and atom.element.symbol != 'H'
+                and not is_backbone_atom(atom) and atom.name != 'CA'
+            ]
+            place = {index: i for i, index in enumerate(indices)}
+            metals = [metal['index'] for metal in binding_modes['metals']]
+            edges = [(place[bond.atom1.index], place[bond.atom2.index])
+                     for bond in topology.bonds()
+                     if bond.atom1.index in place and bond.atom2.index in place]
+            # a small molecule has no bonds in the topology yet
+            edges += self._small_molecule_bonds(atoms, positions, indices)
+            edges += [(place[metal], place[ligand['index']])
+                      for ligand in binding_modes['ligands']
+                      for metal in ligand['metals']]
+            site = {
+                'molecule':
+                Molecule([atoms[index].element.symbol for index in indices],
+                         np.array([positions[index] for index in indices])),
+                'metal_indices': [place[metal] for metal in metals],
+                'cap_indices': [],
+                'beta_carbon_indices': [],
+            }
+            return matcher.describe(site, edges), indices
+
+        mine, my_indices = describe(own)
+        theirs, their_indices = describe(modes)
+
+        if mine['composition'] != theirs['composition']:
+            return None
+
+        maps = []
+        for coarse in matcher.coarse_mappings(mine, theirs):
+            maps.extend(matcher.heavy_atom_maps(mine, theirs, coarse))
+        if not maps:
+            return None
+
+        coordinates = theirs['molecule'].get_coordinates_in_angstrom()
+        best, _, _ = matcher.best_heavy_map(mine, maps, coordinates)
+
+        pairs = {}
+        for first, second in best.items():
+            one = atoms[my_indices[first]]
+            two = atoms[their_indices[second]]
+            pairs[(one.residue.index, one.name)] = (two.residue.index, two.name)
+
+        if {key[0] for key in pairs} != set(needed):
+            # a residue that was added by hand has nothing to be matched on
+            return None
+
+        # the alpha carbon is cut off, so it took no part in the matching
+        for first, second in {
+                key[0]: value[0]
+                for key, value in pairs.items()
+        }.items():
+            pairs[(first, 'CA')] = (second, 'CA')
+
+        return pairs
+
+    @on_master
+    def _small_molecule_bonds(self, atoms, positions, indices):
+        """
+        Perceives the bonds inside small molecules from distances, for a
+        comparison made before they are described.
+
+        :param atoms:
+            The atoms of the topology.
+        :param positions:
+            The positions in Angstrom.
+        :param indices:
+            The topology indices to look at.
+
+        :return:
+            The bonds, as pairs of positions in the index list.
+        """
+
+        members = [
+            place for place, index in enumerate(indices)
+            if is_small_molecule(atoms[index].residue)
+        ]
+
+        return [(first, second) for number, first in enumerate(members)
+                for second in members[number + 1:]
+                if atoms[indices[first]].residue.index ==
+                atoms[indices[second]].residue.index and np.linalg.norm(
+                    positions[indices[first]] - positions[indices[second]]) < 1.9]
+
+    @on_master
+    def _build_small_molecules(self, topology, positions, binding_modes,
+                               copies):
+        """
+        Puts hydrogens and bonds on the small molecules of the active site, on
+        their copies in equivalent sites, and on every other one that
+        ligand_definitions names.
+
+        :param topology:
+            The prepared topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param binding_modes:
+            The coordination of the active site.
+        :param copies:
+            The equivalent sites, from _pair_sites.
+
+        :return:
+            The tuple of the new topology, its positions and, by residue
+            index, the label, SMILES string and charge of each molecule.
+        """
+
+        residues = list(topology.residues())
+        metals = [
+            positions[atom.index] for atom in topology.atoms()
+            if atom.element is not None and atom.element.symbol in METAL_ELEMENTS
+        ]
+        definitions = self.ligand_definitions or {}
+
+        def described(residue, smiles, atoms):
+            # a molecule away from every metal is only turned by its own atoms
+            near = [
+                metal for metal in metals
+                if min(np.linalg.norm(positions[atom.index] - metal)
+                       for atom in residue.atoms()) < 8.0
+            ]
+            return small_molecules.describe_ligand(residue, positions, smiles,
+                                                   near, atoms)
+
+        descriptions = {}
+        for res_index in active_site_residues(binding_modes):
+            residue = residues[res_index]
+            if not is_small_molecule(residue):
+                continue
+
+            label = residue_label(residue)
+            definition = small_molecules.definition_of(residue, definitions)
+            assert_msg_critical(
+                definition is not None, 'ligand_definitions: the small '
+                f'molecule {label} is part of the active site, but its '
+                'charge and hydrogens are not known. Set '
+                f"ligand_definitions['{residue.name}'] to its SMILES string")
+
+            smiles, atoms = (definition, None) if isinstance(
+                definition, str) else definition
+            description = described(residue, smiles, atoms)
+            descriptions[res_index] = description
+            self._print_small_molecule(description)
+
+            carriers = {parent for _, parent, _ in description['hydrogens']}
+            for copy in copies:
+                partner = copy['residues'][res_index]
+                descriptions[partner] = described(
+                    residues[partner], smiles,
+                    [copy['atoms'][(res_index, name)][1] for name in carriers])
+
+        for residue in residues:
+            if residue.index in descriptions or not is_small_molecule(residue):
+                continue
+            if (residue.name in definitions
+                    or residue_label(residue) in definitions):
+                definition = small_molecules.definition_of(residue, definitions)
+                smiles, atoms = (definition, None) if isinstance(
+                    definition, str) else definition
+                descriptions[residue.index] = described(residue, smiles, atoms)
+
+        if not descriptions:
+            return topology, positions, {}
+
+        topology, positions = small_molecules.apply_descriptions(
+            topology, positions, descriptions)
+
+        return topology, positions, {
+            res_index: {
+                key: description[key]
+                for key in ('residue', 'smiles', 'charge')
+            }
+            for res_index, description in descriptions.items()
+        }
+
+    @on_master
+    def free_molecule(self, topology, positions, name, small_molecules):
+        """
+        Takes one small molecule out of the structure, to give it a force
+        field of its own.
+
+        :param topology:
+            The protonated topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param name:
+            The residue name or label.
+        :param small_molecules:
+            What each small molecule was built as, from the request.
+
+        :return:
+            The tuple of the molecule and its connectivity matrix.
+        """
+
+        matched = [
+            residue for residue in topology.residues()
+            if name in (residue.name, residue_label(residue))
+        ]
+        assert_msg_critical(
+            len(matched) > 0 and matched[0].index in small_molecules,
+            f'create_ligand_forcefield: {name} is not a small molecule with a '
+            'known charge. Set ligand_definitions before build_active_site')
+
+        residue = matched[0]
+        atoms = list(residue.atoms())
+        place = {atom.index: i for i, atom in enumerate(atoms)}
+        molecule = Molecule([atom.element.symbol for atom in atoms],
+                            np.array([positions[atom.index] for atom in atoms]))
+        molecule.set_charge(small_molecules[residue.index]['charge'])
+        molecule.set_multiplicity(1)
+
+        matrix = np.zeros((len(atoms), len(atoms)), dtype=int)
+        for bond in topology.bonds():
+            if bond.atom1.index in place and bond.atom2.index in place:
+                first, second = place[bond.atom1.index], place[bond.atom2.index]
+                matrix[first, second] = matrix[second, first] = 1
+
+        return molecule, matrix
+
+    @on_master
+    def write_molecule_forcefield(self, molecule, matrix, name, charges, path):
+        """
+        Writes the GAFF force field of a free small molecule as an OpenMM XML.
+
+        :param molecule:
+            The molecule.
+        :param matrix:
+            Its connectivity matrix.
+        :param name:
+            The residue name.
+        :param charges:
+            Its partial charges.
+        :param path:
+            The file to write.
+        """
+
+        generator = MMForceFieldGenerator(
+            MPI.COMM_SELF,
+            OutputStream(None) if self.mute_forcefield_generator else self.ostream)
+        generator.connectivity_matrix = np.array(matrix, copy=True)
+        generator.topology_update_flag = True
+        generator.create_topology(molecule, resp=False)
+        generator.partial_charges = np.asarray(charges)
+        for index, charge in enumerate(charges):
+            generator.atoms[index]['charge'] = float(charge)
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        generator.generate_residue_xml(str(path), name)
+
+    @on_master
+    def _print_small_molecule(self, description):
+        """
+        Says what a bound small molecule is taken to be.
+
+        :param description:
+            What ligands.describe_ligand returned.
+        """
+
+        carriers = ', '.join(
+            dict.fromkeys(parent for _, parent, _ in description['hydrogens']))
+        hydrogens = f', hydrogen(s) on {carriers}' if carriers else ''
+
+        self.ostream.print_info(
+            f'{description["residue"]} is taken to be {description["smiles"]} '
+            f'with charge {description["charge"]:+d}{hydrogens}.')
+        self.ostream.flush()
+
+    @on_master
+    def _attach_copies(self, topology, positions, request, active_site, copies,
+                       unmatched):
+        """
+        Checks which of the paired sites can share the parameters of the
+        active site, and records where their atoms are.
+
+        :param topology:
+            The protonated topology.
+        :param positions:
+            Its positions in Angstrom.
+        :param request:
+            The record of what has been decided about the site.
+        :param active_site:
+            The active site. 'copies' and 'unmatched_sites' are added to it.
+        :param copies:
+            The pairings, from _pair_sites.
+        :param unmatched:
+            The sites that were not paired, as (name, reason).
+        """
+
+        atoms = list(topology.atoms())
+        by_name = {(atom.residue.index, atom.name): atom for atom in atoms}
+        hydrogens = {}
+        for bond in topology.bonds():
+            for parent, child in ((bond.atom1, bond.atom2),
+                                  (bond.atom2, bond.atom1)):
+                if child.element.symbol == 'H':
+                    hydrogens.setdefault(parent.index, []).append(child.index)
+
+        heavy = [
+            index for index, label in enumerate(
+                active_site['molecule'].get_labels()) if label != 'H'
+        ]
+
+        unmatched = list(unmatched)
+        matched = []
+
+        for copy in copies:
+            partner = {}
+            complete = True
+            for first, second in copy['atoms'].items():
+                one, two = by_name.get(first), by_name.get(second)
+                if one is None or two is None:
+                    continue
+                partner[one.index] = two.index
+                mine = sorted(hydrogens.get(one.index, []))
+                theirs = sorted(hydrogens.get(two.index, []))
+                if one.name not in BACKBONE_ATOM_NAMES + ('CA', ) and (
+                        len(mine) != len(theirs)):
+                    complete = False
+                partner.update(zip(mine, theirs))
+
+            atom_map = active_site['atom_map']
+            if not complete or any(index not in partner
+                                   for index in atom_map.values()):
+                unmatched.append((copy['name'], 'its hydrogens differ'))
+                continue
+
+            other = dict(active_site)
+            other['atom_map'] = {
+                index: partner[top_index]
+                for index, top_index in atom_map.items()
+            }
+
+            modes = self.derive_binding_modes(
+                topology, positions, self._copied_request(request, copy))
+            reached = set(other['atom_map'].values())
+            same = all(ligand['index'] in reached
+                       for ligand in modes['ligands'])
+            if same:
+                matrix = self._build_connectivity(topology, other, modes)
+                same = np.array_equal(matrix, active_site['connectivity_matrix'])
+            if not same:
+                unmatched.append((copy['name'], 'its metal bonds differ'))
+                continue
+
+            here = np.array([positions[atom_map[index]] for index in heavy])
+            there = np.array(
+                [positions[other['atom_map'][index]] for index in heavy])
+            rmsd, _, _ = svd_superimpose(there, here)
+            if rmsd > EQUIVALENT_SITE_RMSD:
+                unmatched.append((copy['name'],
+                                  f'its geometry differs by {rmsd:.2f} A'))
+                continue
+
+            self.ostream.print_info(
+                f'The site of {copy["name"]} is equivalent (heavy-atom RMSD '
+                f'{rmsd:.2f} A) and will be given the same parameters.')
+            matched.append({
+                'name': copy['name'],
+                'atom_map': other['atom_map'],
+                'rmsd': float(rmsd),
+            })
+
+        for name, reason in unmatched:
+            self.ostream.print_warning(
+                f'The site of {name} is not equivalent: {reason}. The '
+                'parameters of this site cannot be used for it, so no enzyme '
+                'model can be built from this structure.')
+        self.ostream.flush()
+
+        active_site['copies'] = matched
+        active_site['unmatched_sites'] = [name for name, _ in unmatched]
+
+    @on_master
+    def _copied_request(self, request, copy):
+        """
+        Translates what was decided about the active site to another site.
+
+        :param request:
+            The record of what has been decided about the site.
+        :param copy:
+            The pairing of the other site, from _pair_sites.
+
+        :return:
+            The request for the other site.
+        """
+
+        residues = copy['residues']
+        atoms = copy['atoms']
+        translated = deepcopy(request)
+        translated['site'] = copy['site']
+
+        for key in ('coordinating_residues', 'extra_residues',
+                    'excluded_residues'):
+            translated[key] = [
+                residues[index] for index in request.get(key, [])
+                if index in residues
+            ]
+
+        translated['manual_bonds'] = []
+        for record in request.get('manual_bonds', []):
+            entry = (record['res_index'], record['atom'])
+            if entry not in atoms:
+                continue
+            record = dict(record)
+            record['res_index'], record['atom'] = atoms[entry]
+            record['metal_res_index'] = residues[record['metal_res_index']]
+            translated['manual_bonds'].append(record)
+
+        return translated
 
     @on_master
     def site_coordination(self, topology, positions, geometry, active_site,
@@ -3707,6 +4638,12 @@ class ActiveSiteBuilder(Shell):
             param('capping hydrogens', len(active_site['cap_indices'])))
         self.ostream.print_header(
             param('bonds', int(active_site['connectivity_matrix'].sum() // 2)))
+        if len(binding_modes.get('sites', [])) > 1:
+            self.ostream.print_header(
+                param('site', f'{binding_modes["site"]} of '
+                      f'{len(binding_modes["sites"])}'))
+            self.ostream.print_header(
+                param('equivalent sites', len(active_site.get('copies', []))))
         print_param_list('residues', active_site['residues'], self.ostream)
 
         variants = sorted(binding_modes['variants'].values())

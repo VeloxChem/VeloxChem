@@ -55,7 +55,7 @@ from .util import (Shell, on_master, collective, param, get_metal_keys,
                    d4_charges, DONOR_ELEMENTS, WEAK_BRIDGE_TOLERANCE,
                    HESSIAN_BOND_COUNT, FITTED_COMMENT, GEOMETRY_FILE,
                    HESSIAN_FILE, CHARGES_FILE, RUN_STATE_FILE,
-                   load_run_state)
+                   load_run_state, ligand_pairs, get_ligand_keys)
 
 
 @contextmanager
@@ -129,12 +129,17 @@ class QmParameterizer(Shell):
         Whether the metal angles are fitted as well as the bonds. Off, they
         stay at whatever the generator guessed. The seeding reads the same
         setting.
+    :param fit_ligand_terms:
+        Whether the bonds and angles inside a bound small molecule are fitted
+        to the Hessian as well. A general force field describes the free
+        molecule, not one that shares its electrons with a metal.
     """
 
     def __init__(self, comm, ostream, *, scf_drv, xcfun, basis_set_label,
                  mute_scf, constrain_capping_hydrogens, partial_hessian_cutoff,
                  average_metal_terms, metal_hessian_fitting_method,
-                 prune_weak_bridge_bonds, reparameterize_metal_angles):
+                 prune_weak_bridge_bonds, reparameterize_metal_angles,
+                 fit_ligand_terms=True):
 
         super().__init__(comm, ostream)
 
@@ -148,6 +153,7 @@ class QmParameterizer(Shell):
         self.metal_hessian_fitting_method = metal_hessian_fitting_method
         self.prune_weak_bridge_bonds = prune_weak_bridge_bonds
         self.reparameterize_metal_angles = reparameterize_metal_angles
+        self.fit_ligand_terms = fit_ligand_terms
 
         # the energy and spin of the last SCF a step ran, for the run state
         # file; None until one ran. The only thing kept here that is not a
@@ -158,8 +164,31 @@ class QmParameterizer(Shell):
     # the QM steps: collective, every rank enters them
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def spin_guess(active_site):
+        """
+        The initial guess that starts an SCF from the requested spins.
+
+        :param active_site:
+            The active site.
+
+        :return:
+            The guess_unpaired_electrons string of the SCF driver, such as
+            '1(5),2(-5)', or None when no spins were requested.
+        """
+
+        spins = active_site.get('metal_spins')
+
+        if spins is None or not any(spins):
+            return None
+
+        # the driver counts atoms from one
+        return ','.join(
+            f'{index + 1}({spin})'
+            for index, spin in zip(active_site['metal_indices'], spins) if spin)
+
     @collective
-    def _get_scf_driver(self, molecule):
+    def _get_scf_driver(self, molecule, guess=None):
         """
         Returns the SCF driver and basis set for the active site
 
@@ -168,6 +197,10 @@ class QmParameterizer(Shell):
 
         :param molecule:
             The active site molecule.
+        :param guess:
+            The initial guess for antiparallel spins, from spin_guess. It
+            makes the SCF unrestricted whatever the multiplicity is, since
+            antiparallel spins can add up to a singlet.
 
         :return:
             The tuple of the SCF driver and the basis set.
@@ -175,12 +208,21 @@ class QmParameterizer(Shell):
 
         scf_drv = self.scf_drv
         if scf_drv is None:
-            if molecule.get_multiplicity() != 1:
+            if molecule.get_multiplicity() != 1 or guess is not None:
                 scf_drv = ScfUnrestrictedDriver(self.comm, self.ostream)
             else:
                 scf_drv = ScfRestrictedDriver(self.comm, self.ostream)
             if self.xcfun is not None:
                 scf_drv.xcfun = self.xcfun
+        elif guess is not None:
+            assert_msg_critical(
+                scf_drv.scf_type == 'unrestricted', 'metal_spins needs an '
+                'unrestricted SCF driver, but scf_drv is '
+                f'{scf_drv.scf_type}')
+
+        # a guess set on a given driver is an instruction of its own
+        if guess is not None and not scf_drv.guess_unpaired_electrons:
+            scf_drv.guess_unpaired_electrons = guess
 
         basis = MolecularBasis.read(molecule, self.basis_set_label)
 
@@ -324,7 +366,8 @@ class QmParameterizer(Shell):
             f'the constrained optimization with {len(frozen_indices)} '
             'atom(s) frozen')
 
-        scf_drv, basis = self._get_scf_driver(molecule)
+        scf_drv, basis = self._get_scf_driver(molecule,
+                                              self.spin_guess(active_site))
 
         opt_drv = OptimizationDriver(scf_drv)
         opt_drv.constraints = constraints
@@ -365,7 +408,8 @@ class QmParameterizer(Shell):
 
         molecule = active_site['molecule']
 
-        scf_drv, basis = self._get_scf_driver(molecule)
+        scf_drv, basis = self._get_scf_driver(molecule,
+                                              self.spin_guess(active_site))
 
         assert_msg_critical(
             scf_drv.solvation_model is None, 'compute_hessian: ScfHessianDriver '
@@ -421,8 +465,28 @@ class QmParameterizer(Shell):
         # be fitted to, and runs its own SCF. Handing it the active site's own
         # functional and basis would silently fit the charges at a level the
         # RESP parameters were never derived for.
+        #
+        # Antiparallel spins are the exception: the driver would see as many
+        # alpha as beta electrons and run a closed shell. It is then given the
+        # results of an SCF at the same level that starts from those spins.
+        guess = self.spin_guess(active_site)
+        basis = None
+        scf_results = None
+
+        if guess is not None:
+            basis = MolecularBasis.read(molecule, '6-31g*')
+            scf_drv = ScfUnrestrictedDriver(self.comm, self.ostream)
+            scf_drv.guess_unpaired_electrons = guess
+            self._run_scf(scf_drv, molecule, basis)
+            self.scf_summary = self.summarize_scf(scf_drv, molecule, basis,
+                                                  active_site)
+            scf_results = scf_drv.scf_results
+
         with _muted(resp_drv, self.mute_scf):
-            charges = resp_drv.compute(molecule)
+            if guess is None:
+                charges = resp_drv.compute(molecule)
+            else:
+                charges = resp_drv.compute(molecule, basis, scf_results)
 
         charges = self.comm.bcast(charges, root=mpi_master())
         charges = np.array(charges)
@@ -483,7 +547,15 @@ class QmParameterizer(Shell):
                         matrix[metal, donor] = True
                         matrix[donor, metal] = True
 
-        return extract_pairs(matrix, metals, HESSIAN_BOND_COUNT)
+        pairs, atoms = extract_pairs(matrix, metals, HESSIAN_BOND_COUNT)
+
+        if self.fit_ligand_terms:
+            # an angle reads the blocks of its two bonds, so the bonds are all
+            # that the terms inside a molecule need
+            pairs = sorted(set(pairs) | set(ligand_pairs(active_site)))
+            atoms = sorted({index for pair in pairs for index in pair})
+
+        return pairs, atoms
 
     @on_master
     def d4_charges(self, active_site):
@@ -556,16 +628,36 @@ class QmParameterizer(Shell):
         if not self.reparameterize_metal_angles:
             angles = []
 
+        ligand_bonds, ligand_angles = [], []
+        if self.fit_ligand_terms:
+            ligand_bonds, ligand_angles, _, _ = get_ligand_keys(
+                forcefield, active_site)
+
         forcefield.reparameterize(hessian,
-                                  reparameterize_keys=bonds + angles,
+                                  reparameterize_keys=bonds + angles +
+                                  ligand_bonds + ligand_angles,
                                   average_metal_terms=self.average_metal_terms,
                                   method=self.metal_hessian_fitting_method)
 
         # the generator appends to the comment the seeding wrote
-        for key in bonds:
+        for key in bonds + ligand_bonds:
             forcefield.bonds[key]['comment'] = FITTED_COMMENT
-        for key in angles:
+        for key in angles + ligand_angles:
             forcefield.angles[key]['comment'] = FITTED_COMMENT
+
+        # a bond inside a molecule always has a stiffness, so a zero can only
+        # mean that the Hessian says nothing about it
+        soft = [
+            key for key in ligand_bonds
+            if forcefield.bonds[key]['force_constant'] <= 0.0
+        ]
+        if soft:
+            self.ostream.print_warning(
+                f'{len(soft)} bond(s) inside the small molecules got no force '
+                'constant from the Hessian, so the molecules would fall '
+                'apart. Compute the Hessian again, or set fit_ligand_terms '
+                'to False.')
+            self.ostream.flush()
 
         if self.prune_weak_bridge_bonds:
             bonds, angles = self._prune_weak_bridges(
@@ -1148,6 +1240,8 @@ class QmParameterizer(Shell):
         pairs, _ = extract_pairs(active_site['connectivity_matrix'],
                                  active_site['metal_indices'],
                                  HESSIAN_BOND_COUNT)
+        if self.fit_ligand_terms:
+            pairs = pairs + ligand_pairs(active_site)
         if reused and not all(
                 self._hessian_covers(hessian, pair) for pair in pairs):
             self.ostream.print_warning(
