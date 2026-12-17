@@ -7,6 +7,7 @@ import pytest
 
 from veloxchem.molecule import Molecule
 from veloxchem.outputstream import OutputStream
+from veloxchem.superimpose import svd_superimpose
 from veloxchem.metalsite.metalffmanager import MetalForceFieldManager
 from veloxchem.metalsite.metalsiteffbuilder import MetalSiteForceFieldBuilder
 from veloxchem.metalsite import util
@@ -1038,6 +1039,69 @@ class TestMetalForceFieldManager:
         assert set(
             mapping[index] for index in template['metal_indices']) == (set(
                 manager._comparison['active_site']['metal_indices']))
+
+    @pytest.mark.parametrize('metal, swapped', [
+        ((-1.1, 2.6, 0.0), True),
+        ((0.0, 2.4, 0.0), False),
+    ])
+    def test_the_metal_distances_settle_which_oxygen_is_which(
+            self, metal, swapped):
+        """
+        The oxygen that binds the metal is paired with the one that binds it
+        in the template, also where superimposing the whole site would pair
+        them the other way round. A metal held evenly by the two oxygens says
+        nothing about which is which, so the superposition decides there.
+        """
+
+        labels = ['Zn', 'Zn', 'C', 'C', 'O', 'O', 'N', 'C', 'C', 'C', 'C', 'C']
+        edges = [(2, 3), (3, 4), (3, 5), (0, 4), (6, 7), (7, 8), (8, 9),
+                 (9, 10), (10, 11), (1, 6)]
+        reference = np.array([
+            [1.1, 2.6, 0.0],
+            [7.0, -5.0, 2.0],
+            # a carboxylate with its first oxygen on the first metal
+            [0.0, -1.5, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.1, 0.6, 0.0],
+            [-1.1, 0.6, 0.0],
+            # a chain on the second metal that holds the superposition still
+            [8.0, -6.0, 3.0],
+            [9.0, -7.0, 3.0],
+            [10.0, -6.0, 4.0],
+            [11.0, -7.0, 5.0],
+            [12.0, -6.0, 4.0],
+            [13.0, -7.0, 3.0],
+        ])
+        coordinates = reference.copy()
+        coordinates[0] = metal
+
+        matcher = self.shells().matcher
+
+        def described(coords):
+            return matcher.describe(
+                {
+                    'molecule': Molecule(labels, coords, 'angstrom'),
+                    'metal_indices': [0, 1],
+                    'cap_indices': [],
+                }, edges)
+
+        template, query = described(reference), described(coordinates)
+        coarse = matcher.coarse_mappings(template, query)
+        assert len(coarse) == 1
+        maps = matcher.heavy_atom_maps(template, query, coarse[0])
+        assert len(maps) == 2
+
+        # the superposition alone leaves the oxygens where they are
+        def rmsd(atom_map):
+            order = [atom_map[index] for index in range(len(labels))]
+            return svd_superimpose(coordinates[order], reference)[0]
+
+        assert min(maps, key=rmsd)[4] == 4
+
+        # whichever way round is built first
+        for ordered in (maps, maps[::-1]):
+            best, _, _ = matcher.best_heavy_map(template, ordered, coordinates)
+            assert (best[4], best[5]) == ((5, 4) if swapped else (4, 5))
 
     def test_comparing_measures_every_template_over_every_region(
             self, tmp_path):

@@ -49,7 +49,9 @@ something to simplify away:
   - The atom mapping is chosen on the whole site whatever region is being
     measured. A region restricts what is measured, never what is matched;
     choosing a different mapping per region would compare each region
-    against a differently oriented template.
+    against a differently oriented template. Only the symmetry inside a
+    residue, such as the two oxygens of a carboxylate, is settled by the
+    distances to its own metals first (metal_consistent_maps).
 
 The three settings the manager carries are keyword arguments here, with
 its names and its defaults, so a run and a comparison cannot come to mean
@@ -99,6 +101,13 @@ class SiteMatcher(Shell):
     # symmetry that survives the coarse level is a sidechain's, so the count
     # is small; the limit is there for a site that defeats that.
     MAX_MAPPINGS = 10000
+
+    # How much worse, in Angstrom summed over the atoms of a residue, its
+    # distances to the metals it coordinates may fit under one atom mapping
+    # than under the best one before that mapping is dropped. Below it the two
+    # ways round are as good as each other, as for an evenly bidentate
+    # carboxylate, and the superposition of the whole site decides.
+    MAPPING_DISTANCE_TOLERANCE = 0.5
 
     # How many bonds out from a metal the metal_shell region reaches.
     METAL_SHELL_BONDS = 2
@@ -540,9 +549,87 @@ class SiteMatcher(Shell):
         return maps
 
     @on_master
+    def metal_consistent_maps(self, template, maps, coordinates):
+        """
+        Drops the mappings that pair the atoms of a residue the wrong way
+        round as seen from the metals it coordinates.
+
+        A superposition of the whole site cannot be relied on for this. When
+        the metals of the two sites are not equally far apart, the fit is a
+        compromise between the centers, and it can come out lower with the
+        oxygen that binds a metal paired with the one that does not. The
+        distances from a residue to its own metals do not depend on the rest
+        of the site.
+
+        Mappings are only held against each other where they send a residue
+        to the same atoms and its metals to the same metals. Which residue is
+        paired with which is left to the superposition.
+
+        :param template:
+            The template being compared to.
+        :param maps:
+            The heavy atom mappings to choose between.
+        :param coordinates:
+            The coordinates of the queried site, in Angstrom.
+
+        :return:
+            The mappings that are left, in the order they were in.
+        """
+
+        reference = template['molecule'].get_coordinates_in_angstrom()
+        coarse = template['coarse_topology']
+
+        kept = [True] * len(maps)
+
+        for node in self.residue_nodes(coarse):
+            metals = sorted(metal[1] for metal in coarse.neighbors(node))
+            if not metals:
+                continue
+
+            atoms = sorted(coarse.nodes[node]['heavy'].nodes)
+            expected = np.linalg.norm(reference[atoms][:, None] -
+                                      reference[metals][None, :],
+                                      axis=2)
+
+            # few of the mappings differ in any one residue, so each way
+            # round is measured once
+            misfits = {}
+            best = {}
+            pairings = []
+
+            for atom_map in maps:
+                images = tuple(atom_map[index] for index in atoms)
+                centers = tuple(atom_map[index] for index in metals)
+                pairing = (images, centers)
+                group = (frozenset(images), centers)
+                pairings.append((pairing, group))
+
+                if pairing in misfits:
+                    continue
+
+                found = np.linalg.norm(coordinates[list(images)][:, None] -
+                                       coordinates[list(centers)][None, :],
+                                       axis=2)
+                misfit = np.sum(np.abs(found - expected))
+                misfits[pairing] = misfit
+                best[group] = min(misfit, best.get(group, misfit))
+
+            for i, (pairing, group) in enumerate(pairings):
+                limit = best[group] + self.MAPPING_DISTANCE_TOLERANCE
+                if misfits[pairing] > limit:
+                    kept[i] = False
+
+        consistent = [atom_map for atom_map, keep in zip(maps, kept) if keep]
+
+        # every combination is in maps unless MAX_MAPPINGS cut it short, and
+        # only then can nothing be left
+        return consistent or maps
+
+    @on_master
     def best_heavy_map(self, template, maps, coordinates):
         """
-        Picks the heavy atom mapping that superimposes the two sites best.
+        Picks the heavy atom mapping that superimposes the two sites best,
+        among those that agree with the distances to the metals.
 
         :param template:
             The template being compared to.
@@ -554,6 +641,8 @@ class SiteMatcher(Shell):
         :return:
             The tuple of the best mapping and the superposition it gives.
         """
+
+        maps = self.metal_consistent_maps(template, maps, coordinates)
 
         reference = template['molecule'].get_coordinates_in_angstrom()
         best = None
