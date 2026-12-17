@@ -129,6 +129,7 @@ class RixsDriver(LinearSolver):
         self.nstates = 5
         self.num_core_states = 5
 
+
         # Restricted subspace
         self.restricted_subspace = False
 
@@ -150,6 +151,7 @@ class RixsDriver(LinearSolver):
         self.num_virtual_orbitals = 0
         self.num_valence_orbitals = 0
         self.num_localized_orbitals = 0
+        self.core_atom = None
 
         self._orb_and_state_dict = None
 
@@ -176,6 +178,8 @@ class RixsDriver(LinearSolver):
                 ('int', 'number of involved core-orbitals'),
             'num_localized_orbitals':
                 ('int', 'number of orbitals to localize'),
+            'core_atom':
+                ('int', 'atom (1-based) of the localized core orbital'),
             'restricted_subspace':
                 ('bool', 'restricted subspace approximation'),
             'num_valence_orbitals':
@@ -306,6 +310,14 @@ class RixsDriver(LinearSolver):
             if self.rank == mpi_master():
                 assert_msg_critical(C_loc is not None,
                                     'RixsDriver.compute: orbital localization failed')
+                if self.core_atom is not None:
+                    ao = basis.number_of_basis_functions(list(range(self.core_atom - 1)), 0)
+                    ind = int(np.argmax(np.abs(C_loc[ao, mo_list])))
+                    assert_msg_critical(abs(C_loc[ao, ind]) > 0.5,
+                                        'RixsDriver.compute: no localized orbital on core_atom')
+                    C_loc[:, [0, ind]] = C_loc[:, [ind, 0]]
+                    self.ostream.print_info(
+                        f'Core orbital: localized MO {ind + 1} on atom {self.core_atom}')
                 scf_results = dict(scf_results)
                 scf_results['C_alpha'] = C_loc
 
