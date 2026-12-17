@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -53,7 +53,6 @@
 #include "XCIntegrator.hpp"
 #include "XCMolecularGradient.hpp"
 #include "XCMolecularHessian.hpp"
-#include "XCPairDensityFunctional.hpp"
 
 namespace py = pybind11;
 using namespace py::literals;
@@ -226,89 +225,6 @@ CXCIntegrator_integrate_kxclxc_fock(const CXCIntegrator&              self,
 }
 
 static auto
-CXCIntegrator_integrate_vxc_pdft(const CXCIntegrator&       self,
-                   const py::array_t<double>& densityMatrix,
-                   const py::array_t<double>& active2DM,
-                   const py::array_t<double>& activeMOs,
-                   const CMolecule&           molecule,
-                   const CMolecularBasis&     basis,
-                   const CMolecularGrid&      molecularGrid,
-                   const std::string&         xcFuncLabel,
-                   const py::dict             components,
-                   const double               rs_omega) -> py::list
-{
-    // active2DM
-
-    // sanity checks
-    std::string errsrc("integrate_vxc_pdft, active2DM: Expecting a C-style contiguous numpy array");
-    auto        c_style = py::detail::check_flags(active2DM.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    std::string errsizes("integrate_vxc_pdft, active2DM: Expecting 4 identical dimensions");
-    bool        same_size = ((active2DM.ndim() == 4) && (active2DM.shape(0) == active2DM.shape(1)) && (active2DM.shape(0) == active2DM.shape(2)) &&
-                      (active2DM.shape(0) == active2DM.shape(3)));
-    errors::assertMsgCritical(same_size, errsizes);
-
-    auto n_active = static_cast<int>(active2DM.shape(0));
-
-    // Form 4D tensor
-    CDenseMatrix tensor2DM(n_active * n_active, n_active * n_active);
-    std::memcpy(tensor2DM.values(), active2DM.data(), active2DM.size() * sizeof(double));
-
-    // activeMOs
-
-    // sanity checks
-    errsrc  = "integrate_vxc_pdft, activeMOs: Expecting a C-style contiguous numpy array";
-    c_style = py::detail::check_flags(activeMOs.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    errsizes = "integrate_vxc_pdft, activeMOs: Expecting a 2D numpy array";
-    errors::assertMsgCritical(activeMOs.ndim() == 2, errsizes);
-
-    auto naos = static_cast<int>(activeMOs.shape(1));
-
-    CDenseMatrix denseActiveMO(n_active, naos);
-    std::memcpy(denseActiveMO.values(), activeMOs.data(), activeMOs.size() * sizeof(double));
-
-    // densityMatrix
-
-    // sanity checks
-    errsrc  = "integrate_vxc_pdft, densityMatrix: Expecting a C-style contiguous numpy array";
-    c_style = py::detail::check_flags(densityMatrix.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    errsizes  = "integrate_vxc_pdft, densityMatrix: Expecting 2 identical dimensions";
-    same_size = ((densityMatrix.ndim() == 2) && (densityMatrix.shape(0) == naos) && (densityMatrix.shape(1) == naos));
-    errors::assertMsgCritical(same_size, errsizes);
-
-    // Functional
-
-    std::vector<std::string> labels;
-    std::vector<double> coeffs;
-    for (auto item : components)
-    {
-        labels.push_back(item.first.cast<std::string>());
-        coeffs.push_back(item.second.cast<double>());
-    };
-    CXCPairDensityFunctional xcfun = CXCPairDensityFunctional(xcFuncLabel, labels, coeffs);
-
-    // Create output tensors
-
-    CAOKohnShamMatrix matrixVxc(naos, naos, std::string("closedshell"));
-    matrixVxc.zero();
-
-    CDense4DTensor tensorWxc(naos, n_active, n_active, n_active);
-    tensorWxc.zero();
-
-    self.integrateVxcPDFT(matrixVxc, tensorWxc, molecule, basis, densityMatrix.data(), tensor2DM, denseActiveMO, molecularGrid, xcfun, rs_omega);
-
-    py::list returnList;
-    returnList.append(matrixVxc);
-    returnList.append(vlx_general::pointer_to_numpy(tensorWxc.values(), {naos, n_active, n_active, n_active}));
-    return returnList;
-}
-
-static auto
 CXCMolecularGradient_integrate_vxc_gradient(CXCMolecularGradient&                   self,
                                             const CMolecule&                        molecule,
                                             const CMolecularBasis&                  basis,
@@ -453,78 +369,6 @@ CXCMolecularHessian_integrate_vxc_fock_gradient(CXCMolecularHessian&       self,
     return ret;
 }
 
-static auto
-CXCIntegrator_integrate_vxc_pdft_gradient(CXCMolecularGradient&       self,
-                   const CMolecule&           molecule,
-                   const CMolecularBasis&     basis,
-                   const py::array_t<double>& densityMatrix,
-                   const py::array_t<double>& active2DM,
-                   const py::array_t<double>& activeMOs,
-                   const CMolecularGrid&      molecularGrid,
-                   const std::string&         xcFuncLabel,
-                   const py::dict             components,
-                   const double               rs_omega) -> py::array_t<double>
-{
-    // active2DM
-
-    // sanity checks
-    std::string errsrc("integrate_vxc_pdft, active2DM: Expecting a C-style contiguous numpy array");
-    auto        c_style = py::detail::check_flags(active2DM.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    std::string errsizes("integrate_vxc_pdft, active2DM: Expecting 4 identical dimensions");
-    bool        same_size = ((active2DM.ndim() == 4) && (active2DM.shape(0) == active2DM.shape(1)) && (active2DM.shape(0) == active2DM.shape(2)) &&
-                      (active2DM.shape(0) == active2DM.shape(3)));
-    errors::assertMsgCritical(same_size, errsizes);
-
-    auto n_active = static_cast<int>(active2DM.shape(0));
-
-    // Form 4D tensor
-    CDenseMatrix tensor2DM(n_active * n_active, n_active * n_active);
-    std::memcpy(tensor2DM.values(), active2DM.data(), active2DM.size() * sizeof(double));
-
-    // activeMOs
-
-    // sanity checks
-    errsrc  = "integrate_vxc_pdft, activeMOs: Expecting a C-style contiguous numpy array";
-    c_style = py::detail::check_flags(activeMOs.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    errsizes = "integrate_vxc_pdft, activeMOs: Expecting a 2D numpy array";
-    errors::assertMsgCritical(activeMOs.ndim() == 2, errsizes);
-
-    auto naos = static_cast<int>(activeMOs.shape(1));
-
-    CDenseMatrix denseActiveMO(n_active, naos);
-    std::memcpy(denseActiveMO.values(), activeMOs.data(), activeMOs.size() * sizeof(double));
-
-    // densityMatrix
-
-    // sanity checks
-    errsrc  = "integrate_vxc_pdft, densityMatrix: Expecting a C-style contiguous numpy array";
-    c_style = py::detail::check_flags(densityMatrix.ptr(), py::array::c_style);
-    errors::assertMsgCritical(c_style, errsrc);
-
-    errsizes  = "integrate_vxc_pdft, densityMatrix: Expecting 2 identical dimensions";
-    same_size = ((densityMatrix.ndim() == 2) && (densityMatrix.shape(0) == naos) && (densityMatrix.shape(1) == naos));
-    errors::assertMsgCritical(same_size, errsizes);
-
-    // Functional
-
-    std::vector<std::string> labels;
-    std::vector<double> coeffs;
-    for (auto item : components)
-    {
-        labels.push_back(item.first.cast<std::string>());
-        coeffs.push_back(item.second.cast<double>());
-    };
-    CXCPairDensityFunctional xcfun = CXCPairDensityFunctional(xcFuncLabel, labels, coeffs);
-
-    // Now compute gradients
-    auto molgrad = self.integrateVxcPDFTGradient(molecule, basis, densityMatrix.data(), tensor2DM, denseActiveMO, molecularGrid, xcfun, rs_omega);
-    return vlx_general::pointer_to_numpy(molgrad.values(), {molgrad.getNumberOfRows(), molgrad.getNumberOfColumns()});
-}
-
 // Exports classes/functions in src/dft to python
 
 void
@@ -575,25 +419,25 @@ export_dft(py::module& m)
         .def(
             "x_to_numpy",
             [](const CMolecularGrid& self) -> py::array_t<double> {
-                return vlx_general::pointer_to_numpy(self.getCoordinatesX(), std::vector<int>{self.getNumberOfGridPoints()});
+                return vlx_general::pointer_to_numpy(self.getCoordinatesX(), std::vector<py::ssize_t>{self.getNumberOfGridPoints()});
             },
             "Gets X coordinates of grid as numpy array.")
         .def(
             "y_to_numpy",
             [](const CMolecularGrid& self) -> py::array_t<double> {
-                return vlx_general::pointer_to_numpy(self.getCoordinatesY(), std::vector<int>{self.getNumberOfGridPoints()});
+                return vlx_general::pointer_to_numpy(self.getCoordinatesY(), std::vector<py::ssize_t>{self.getNumberOfGridPoints()});
             },
             "Gets Y coordinates of grid as numpy array.")
         .def(
             "z_to_numpy",
             [](const CMolecularGrid& self) -> py::array_t<double> {
-                return vlx_general::pointer_to_numpy(self.getCoordinatesZ(), std::vector<int>{self.getNumberOfGridPoints()});
+                return vlx_general::pointer_to_numpy(self.getCoordinatesZ(), std::vector<py::ssize_t>{self.getNumberOfGridPoints()});
             },
             "Gets Z coordinates of grid as numpy array.")
         .def(
             "w_to_numpy",
             [](const CMolecularGrid& self) -> py::array_t<double> {
-                return vlx_general::pointer_to_numpy(self.getWeights(), std::vector<int>{self.getNumberOfGridPoints()});
+                return vlx_general::pointer_to_numpy(self.getWeights(), std::vector<py::ssize_t>{self.getNumberOfGridPoints()});
             },
             "Gets weights of grid as numpy array.")
         .def(
@@ -631,6 +475,14 @@ export_dft(py::module& m)
 
     PyClass<CXCIntegrator>(m, "XCIntegrator")
         .def(py::init<>())
+        .def(
+            "set_screening_threshold", &CXCIntegrator::setScreeningThresholdForGTOValues,
+            "Sets the value a basis function has to reach over a box of the grid to be kept for it. "
+            "What this keeps is what the matrix phases of the quadrature are quadratic in.",
+            "threshold"_a)
+        .def(
+            "get_screening_threshold", &CXCIntegrator::getScreeningThresholdForGTOValues,
+            "Gets the value a basis function has to reach to be kept.")
         .def(
             "integrate_vxc_fock",
             [](const CXCIntegrator&                    self,
@@ -745,7 +597,26 @@ export_dft(py::module& m)
                 CXCIntegrator_integrate_kxclxc_fock(self, aoFockArrays, molecule, basis, rwDensityArrays, rw2DensityArrays, rw3DensityArrays, gsDensityArrays, molecularGrid, fvxc, cubeMode);
             },
             "Integrates 4th-order exchange-correlation contribution.")
-        .def("integrate_vxc_pdft", &CXCIntegrator_integrate_vxc_pdft)
+        .def("get_largest_box_ao_counts_for_response_fock_xc",
+             &CXCIntegrator::getLargestBoxAOCountsForResponseFockXC,
+             "Gets the numbers of basis functions the largest boxes of this rank's share of the grid keep in the "
+             "exchange-correlation part of response Fock matrices (integrate_fxc_fock, integrate_kxc_fock, "
+             "integrate_kxclxc_fock), largest first.",
+             "molecule"_a,
+             "basis"_a,
+             "molecular_grid"_a,
+             "xc_functional"_a,
+             "count"_a)
+        .def("get_largest_boxes_for_response_fock_xc",
+             &CXCIntegrator::getLargestBoxesForResponseFockXC,
+             "Gets the (numbers of basis functions, numbers of grid points) of the largest boxes of this rank's share "
+             "of the grid in the exchange-correlation part of response Fock matrices (integrate_fxc_fock, "
+             "integrate_kxc_fock, integrate_kxclxc_fock), most functions first.",
+             "molecule"_a,
+             "basis"_a,
+             "molecular_grid"_a,
+             "xc_functional"_a,
+             "count"_a)
         .def(
             "compute_gto_values",
             [](CXCIntegrator& self, const CMolecule& molecule, const CMolecularBasis& basis, const CMolecularGrid& molecularGrid)
@@ -784,6 +655,13 @@ export_dft(py::module& m)
 
     PyClass<CXCMolecularGradient>(m, "XCMolecularGradient")
         .def(py::init<>())
+        .def(
+            "set_screening_threshold", &CXCMolecularGradient::setScreeningThresholdForGTOValues,
+            "Sets the value a basis function has to reach over a box of the grid to be kept for it.",
+            "threshold"_a)
+        .def(
+            "get_screening_threshold", &CXCMolecularGradient::getScreeningThresholdForGTOValues,
+            "Gets the value a basis function has to reach to be kept.")
         .def(
             "integrate_vxc_gradient",
             [](CXCMolecularGradient&      self,
@@ -839,13 +717,19 @@ export_dft(py::module& m)
             "rwDensityArraysTwo"_a,
             "gsDensityArrays"_a,
             "molecularGrid"_a,
-            "xcFuncLabel"_a)
-        .def("integrate_vxc_pdft_gradient", &CXCIntegrator_integrate_vxc_pdft_gradient);
+            "xcFuncLabel"_a);
 
     // CXCMolecularHessian class
 
     PyClass<CXCMolecularHessian>(m, "XCMolecularHessian")
         .def(py::init<>())
+        .def(
+            "set_screening_threshold", &CXCMolecularHessian::setScreeningThresholdForGTOValues,
+            "Sets the value a basis function has to reach over a box of the grid to be kept for it.",
+            "threshold"_a)
+        .def(
+            "get_screening_threshold", &CXCMolecularHessian::getScreeningThresholdForGTOValues,
+            "Gets the value a basis function has to reach to be kept.")
         .def(
             "integrate_exc_hessian",
             [](CXCMolecularHessian&                    self,
@@ -916,21 +800,9 @@ export_dft(py::module& m)
         .def("get_dimension_of_derivatives", &CXCFunctional::getDimensionOfDerivatives, "Gets dimension of derivatives.")
         .def("__deepcopy__", [](const CXCFunctional &self, py::dict) { return CXCFunctional(self); });
 
-    // XCPairDensityFunctional class
-    PyClass<CXCPairDensityFunctional>(m, "XCPairDensityFunctional")
-        .def(py::init<const std::string&, const std::vector<std::string>&, const std::vector<double>&>(),
-             "name_of_functional"_a,
-             "labels"_a,
-             "coeffs"_a)
-        .def(py::init<const CXCPairDensityFunctional&>())
-        .def(py::self == py::self)
-        .def("get_func_label", &CXCPairDensityFunctional::getFunctionalLabel, "Gets functional name.")
-        .def("get_func_type", &CXCPairDensityFunctional::getFunctionalType, "Gets functional type.");
-
     // exposing functions
 
     m.def("available_functionals", &vxcfuncs::getAvailableFunctionals, "Gets a list of available exchange-correlation functionals.");
-    m.def("available_pdft_functionals", &vxcfuncs::getAvailablePairDensityFunctionals, "Gets a list of available pdft exchange-correlation functionals components.");
 
     m.def("parse_xc_func",
           &vxcfuncs::getExchangeCorrelationFunctional,

@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -53,7 +53,7 @@ from .batchsize import get_batch_size
 class HessianOrbitalResponse(CphfSolver):
     """
     Implements solver for the coupled-perturbed Hartree-Fock (CPHF) equations
-    for the Hessian orbital response
+    for the Hessian orbital response.
 
     :param comm:
         The MPI communicator.
@@ -64,7 +64,6 @@ class HessianOrbitalResponse(CphfSolver):
     def __init__(self, comm=None, ostream=None):
         """
         Initializes orbital response driver to default setup.
-
         """
 
         super().__init__(comm, ostream)
@@ -93,8 +92,9 @@ class HessianOrbitalResponse(CphfSolver):
                     pe_dict,
                     atom_pairs=None):
         """
-        Computes the right hand side for the CPHF equations for
-        the analytical Hessian, all atomic coordinates.
+        Computes the right-hand side of the CPHF equations for the analytical
+        Hessian, for all atomic coordinates (or those of the atoms in
+        atom_pairs).
 
         :param molecule:
             The molecule.
@@ -102,9 +102,19 @@ class HessianOrbitalResponse(CphfSolver):
             The AO basis set.
         :param scf_results:
             The tensors from the converged SCF calculation.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param atom_pairs:
+            The atom pairs of the Hessian, or None for all atoms.
 
-        :returns:
-            The RHS of the CPHF equations.
+        :return:
+            A dictionary with the distributed right-hand sides (atoms in
+            ascending order, three per atom), and the first-order
+            integral-derivative and ERI-overlap terms of the Hessian.
         """
 
         profiler = Profiler({
@@ -123,12 +133,14 @@ class HessianOrbitalResponse(CphfSolver):
             density = scf_results['D_alpha']
             eocc = scf_results['E_alpha'][:nocc]
             mo = scf_results['C_alpha']
+            S = scf_results['S']
             point_charges = scf_results.get('point_charges', None)
             qm_vdw_params = scf_results.get('qm_vdw_params', None)
         else:
             density = None
             eocc = None
             mo = None
+            S = None
             point_charges = None
             qm_vdw_params = None
 
@@ -149,7 +161,7 @@ class HessianOrbitalResponse(CphfSolver):
 
         omega_ao = -1.0 * np.linalg.multi_dot([mo_occ, np.diag(eocc), mo_occ.T])
 
-        # partition atoms for parallellisation
+        # partition atoms for parallelization
         if atom_pairs is None:
             local_atoms = partition_atoms(natm, self.rank, self.nodes)
         else:
@@ -159,14 +171,14 @@ class HessianOrbitalResponse(CphfSolver):
                     atoms_in_pairs.append(i)
                 if j not in atoms_in_pairs:
                     atoms_in_pairs.append(j)
-            # Note: sort the list for consistency with scfhessiandriver
+            # NOTE: sorted, as in ScfHessianDriver, which indexes the results
+            # by the position of an atom in the sorted list.
             atoms_in_pairs = sorted(atoms_in_pairs)
-            # Note: keep this consistent with scfhessiandriver
             local_atoms = atoms_in_pairs[self.rank::self.nodes]
             natm_in_pairs = len(atoms_in_pairs)
 
-        # Gathers information of which rank has which atom,
-        # and then broadcasts this to all ranks
+        # which rank has which atom, gathered and broadcast to all ranks,
+        # sorted by atom index
         atom_idx_rank = [(iatom, self.rank) for iatom in local_atoms]
         gathered_atom_idx_rank = self.comm.gather(atom_idx_rank)
         if self.rank == mpi_master():
@@ -255,19 +267,24 @@ class HessianOrbitalResponse(CphfSolver):
 
         # XC derivatives
 
-        # Note: Parallelization of DFT integration is done over grid points
-        # instead of atoms.
+        # The DFT integration is parallelized over grid points, not atoms.
 
         profiler.start_timer('dXC')
 
         if self._dft:
             xc_mol_hess = XCMolecularHessian()
 
+            if self.xc_screening_threshold is not None:
+                xc_mol_hess.set_screening_threshold(
+                    self.xc_screening_threshold)
+
             naos = basis.get_dimensions_of_basis()
 
             if atom_pairs is None:
                 batch_size = get_batch_size(None, natm * 3, naos, self.comm)
-                batch_size = batch_size // 3
+                # three Fock matrices per atom, and at least one atom:
+                # get_batch_size gives 1 or 2 where little memory is free
+                batch_size = max(batch_size // 3, 1)
 
                 num_batches = natm // batch_size
                 if natm % batch_size != 0:
@@ -275,10 +292,10 @@ class HessianOrbitalResponse(CphfSolver):
             else:
                 batch_size = get_batch_size(None, natm_in_pairs * 3, naos,
                                             self.comm)
-                batch_size = batch_size // 3
+                batch_size = max(batch_size // 3, 1)
 
                 num_batches = natm_in_pairs // batch_size
-                if natm % batch_size != 0:
+                if natm_in_pairs % batch_size != 0:
                     num_batches += 1
 
             for batch_ind in range(num_batches):
@@ -397,23 +414,35 @@ class HessianOrbitalResponse(CphfSolver):
             # the oo part of the CPHF coefficients in AO basis
             if self.rank == mpi_master():
                 uij_ao_list = []
+                # The oo density as factors for RI-JK, uij_ao = C(occ) X
+                # C(occ)^T. The MOs are orthonormal in the S metric, so
+                # X = C(occ)^T S uij_ao S C(occ).
+                ri_jk_factors_uij = ((mo_occ, [])
+                                     if self._uses_ri_jk()
+                                     else None)
             else:
                 uij_ao_list = None
+                ri_jk_factors_uij = None
 
             for x in range(3):
                 key_ix = (iatom, x)
                 ovlp_deriv_ao_ix = dist_ovlp_deriv_ao[key_ix].get_full_matrix()
 
                 if self.rank == mpi_master():
-                    uij_ao_list.append(
-                        np.linalg.multi_dot(
-                            [density, -0.5 * ovlp_deriv_ao_ix, density]))
+                    uij_ao = np.linalg.multi_dot(
+                        [density, -0.5 * ovlp_deriv_ao_ix, density])
+                    uij_ao_list.append(uij_ao)
+                    if ri_jk_factors_uij is not None:
+                        xmat = np.linalg.multi_dot(
+                            [mo_occ.T, S, uij_ao, S, mo_occ])
+                        ri_jk_factors_uij[1].append(mo_occ @ xmat.T)
 
             profiler.add_timing_info('UijAO', tm.time() - uij_t0)
 
-            # create AODensity and Fock matrix objects, contract with ERI
+            # the Fock matrices of the uij densities
             fock_uij = self._comp_lr_fock(uij_ao_list, molecule, basis,
-                                          eri_dict, dft_dict, pe_dict, profiler)
+                                          eri_dict, dft_dict, pe_dict, profiler,
+                                          dens_factors=ri_jk_factors_uij)
 
             if self.rank == mpi_master():
                 uij_ao_list.clear()
@@ -429,9 +458,8 @@ class HessianOrbitalResponse(CphfSolver):
 
                 dist_DFD_ix = DistributedArray(DFD_ix, self.comm)
 
-                # Note: hessian_eri_overlap, i.e. inner product of P_P_Six_fock_ao and
-                # P_P_Sjy, is obtained from fock_uij and uij_ao_jy in hessian orbital
-                # response
+                # hessian_eri_overlap: D F(uij) D for (iatom, x), contracted
+                # with the overlap derivative of (jatom, y)
 
                 for jatom, root_rank_j in all_atom_idx_rank:
                     if jatom < iatom:
@@ -446,7 +474,7 @@ class HessianOrbitalResponse(CphfSolver):
                     for y in range(3):
                         key_jy = (jatom, y)
 
-                        # 2.0 * (np.dot(DFD_ix_list[x], (-0.5 * ovlp_deriv_ao_jy)))
+                        # 2 * DFD_ix . (-1/2 S_jy)
                         hess_ijxy = -np.dot(
                             dist_DFD_ix.data.reshape(-1),
                             dist_ovlp_deriv_ao[key_jy].data.reshape(-1))
@@ -537,9 +565,6 @@ class HessianOrbitalResponse(CphfSolver):
 
         return {
             'dist_cphf_rhs': dist_cphf_rhs,
-            # 'ovlp_deriv_oo': ovlp_deriv_oo,
-            # 'fock_deriv_ao': fock_deriv_ao,
-            # 'fock_uij': fock_uij,
             'hessian_first_integral_derivatives': hessian_first_integral_derivatives,
             'hessian_eri_overlap': hessian_eri_overlap,
         }
@@ -566,18 +591,23 @@ class HessianOrbitalResponse(CphfSolver):
             The atom index.
         :param eri_dict:
             The dictionary containing ERI information.
+        :param point_charges:
+            The point charges (coordinates in the first three rows, charges in
+            the fourth), or None.
+        :param qm_vdw_params:
+            The QM vdW parameters (not used here).
 
-        :return fmat_deriv:
-            The derivative of the Fock matrix wrt. atom i.
+        :return:
+            The derivative of the Fock matrix with respect to the coordinates
+            of atom i.
         """
 
         # number of atomic orbitals
         nao = basis.get_dimensions_of_basis()
 
-        # initialize fmat variable
         fmat_deriv = np.zeros((3, nao, nao))
 
-        # kinetic integral gadient
+        # kinetic integral gradient
         kin_grad_drv = KineticEnergyGeom100Driver()
 
         gmats_kin = kin_grad_drv.compute(molecule, basis, i)
@@ -655,7 +685,7 @@ class HessianOrbitalResponse(CphfSolver):
                 if i in ecp_atom_indices:
                     gmat_ecp_010 = gmats_ecp_010.matrix_to_numpy(label)
 
-                # Note different signs for 100 and 010 contributions
+                # the 100 and 010 contributions have different signs
                 fmat_deriv[x] += (gmat_ecp_100 + gmat_ecp_100.T)
                 if i in ecp_atom_indices:
                     fmat_deriv[x] -= gmat_ecp_010
@@ -692,7 +722,8 @@ class HessianOrbitalResponse(CphfSolver):
         screener_atom = T4CScreener()
         screener_atom.partition_atom(basis, molecule, 'eri', i)
 
-        # Fock gradient
+        # Fock gradient: four-center also where the orbital response uses RI,
+        # as the derivative integrals of ScfHessianDriver are
         fock_grad_drv = FockGeom1000Driver()
         gmats_eri = fock_grad_drv.compute(basis, screener_atom, screener,
                                           den_mat_for_fock, i, fock_type,
@@ -724,7 +755,10 @@ class HessianOrbitalResponse(CphfSolver):
 
     def print_cphf_header(self, title):
         """
-        Prints information on the solver setup
+        Prints information on the solver setup.
+
+        :param title:
+            The title of the setup block.
         """
 
         self.ostream.print_blank()

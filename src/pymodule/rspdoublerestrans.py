@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -58,7 +58,7 @@ class DoubleResTransition(ResponseProperty):
         else:
             method_dict = dict(method_dict)
 
-        rsp_dict['property'] = 'transition dipole moment'
+        rsp_dict['property'] = 'excited state moment'
         rsp_dict['order'] = 'quadratic'
         rsp_dict['residue'] = 'double'
         rsp_dict['is_complex'] = 'yes'

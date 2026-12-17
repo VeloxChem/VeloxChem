@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -96,4 +96,14 @@ CTimer::getElapsedTime() const
 #endif
 
     return ss.str();
+}
+
+double
+CTimer::getElapsedSeconds() const
+{
+#ifndef _MSC_VER
+    return std::chrono::duration_cast<std::chrono::duration<double>>(_duration).count();
+#else
+    return _duration;
+#endif
 }

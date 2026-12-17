@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -295,8 +295,14 @@ class OptimizationDriver:
             basis = args[0]
             if self.restart:
                 valid_chkpnt = self.grad_drv.scf_driver.validate_checkpoint(
-                    molecule.get_element_ids(), basis.get_label(),
-                    self.grad_drv.scf_driver.scf_type)
+                    molecule.get_element_ids(),
+                    basis.get_label(),
+                    self.grad_drv.scf_driver.scf_type,
+                    ecp_core_electrons=basis.get_number_of_ecp_core_electrons(),
+                    atom_basis_names=[
+                        basis.basis_sets()[i].get_name()
+                        for i in basis.basis_sets_indices()
+                    ])
                 if valid_chkpnt:
                     if self.rank == mpi_master():
                         molecule, basis = read_molecule_and_basis(
@@ -1559,10 +1565,13 @@ class OptimizationDriver:
                 key: value
                 for key, value in opt_results.items() if key != 'final_molecule'
             }
+
+            write_t0 = tm.time()
+
             write_opt_results_to_hdf5(fname, h5_opt_results)
 
-            valstr = 'Optimization results written to file: '
-            valstr += fname
+            valstr = f'Optimization results written to file: {fname} '
+            valstr += f'(took {tm.time() - write_t0:.2f} sec).'
             self.ostream.print_info(valstr)
             self.ostream.print_blank()
             self.ostream.flush()

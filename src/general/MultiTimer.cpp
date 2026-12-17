@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -103,4 +103,19 @@ CMultiTimer::getSummary() const
     }
 
     return ss.str();
+}
+
+std::vector<std::pair<std::string, double>>
+CMultiTimer::getTimings() const
+{
+    std::vector<std::pair<std::string, double>> timings;
+
+    timings.reserve(_timers.size());
+
+    for (size_t timer_id = 0; timer_id < _timers.size(); timer_id++)
+    {
+        timings.push_back({_labels[timer_id], _timers[timer_id].getElapsedSeconds()});
+    }
+
+    return timings;
 }

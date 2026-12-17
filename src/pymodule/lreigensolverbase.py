@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -54,8 +54,55 @@ except ImportError:
 
 class LinearResponseEigenSolverBase(LinearSolver):
     """
-    Thin shared scaffold for restricted and unrestricted LR eigensolvers.
+    Implements the parts of the linear response eigensolver shared by the
+    restricted and unrestricted references.
+
+    :param comm:
+        The MPI communicator, None for MPI.COMM_WORLD.
+    :param ostream:
+        The output stream, None for stdout on the master rank.
+
+    Instance variables
+        - nstates: Number of excited states.
+        - num_extra_roots: The number of roots refined above nstates.
+        - extra_root_cluster_thresh: The largest gap (in Hartree) between
+          neighbouring Ritz values that extends the refined roots.
+        - max_extra_cluster_roots: The largest number of roots added by that
+          extension.
+        - initial_guess_multiplier: The number of initial guesses per state.
+        - guess_scaling_threshold: The number of states above which the
+          initial guesses grow by one per state.
+        - max_subspace_dim: The reduced-space dimension above which the
+          reduced space is collapsed, None for 40 times nstates.
+        - collapse_nvec: The number of Ritz vectors kept in a collapse, at
+          least the refined roots; None for twice nstates.
+        - core_excitation: The flag for computing core-excited states.
+        - num_core_orbitals: The number of core-orbitals involved in
+          the core-excited states.
+        - nto: The flag for natural transition orbital analysis.
+        - nto_pairs: The number of NTO pairs in NTO analysis.
+        - nto_cubes: The flag for writing NTO cube files.
+        - detach_attach: The flag for detachment/attachment density analysis.
+        - detach_attach_cubes: The flag for writing detachment/attachment
+          density cube files.
+        - cube_origin: The origin of cubic grid points.
+        - cube_stepsize: The step size of cubic grid points in X, Y and Z
+          directions.
+        - cube_points: The number of cubic grid points in X, Y and Z directions.
+        - esa: The flag for computing excited state absorption.
+        - esa_from_state: The state to excite from (1 for S1), None for all.
+        - collapsed_subspace: Whether the reduced space was collapsed in the
+          current iteration, with collapsed_from_dim and collapsed_to_dim.
     """
+
+    # The reference is reported as unstable when a projected E[2] block has an
+    # eigenvalue below minus this value (in Hartree). Numerical errors in these
+    # eigenvalues are far smaller. For H2, twisted ethylene and the triplet of
+    # noradrenaline with B3LYP/def2-SVP, switching between RI-JK and
+    # four-center integrals, between grid levels 2 and 6, or between SCF
+    # thresholds 1e-4 and 1e-10 moved them by at most 5e-5. Modes that are zero
+    # by symmetry (C, O and B atoms, OH radical) came out within 3e-6 of zero.
+    _reference_instability_thresh = 1.0e-3
 
     def __init__(self, comm=None, ostream=None):
         """
@@ -74,6 +121,11 @@ class LinearResponseEigenSolverBase(LinearSolver):
         super().__init__(comm, ostream)
 
         self.nstates = 3
+
+        # roots refined above nstates (see LinearSolver._get_num_refined_roots)
+        self.num_extra_roots = 2
+        self.extra_root_cluster_thresh = 1.0e-3
+        self.max_extra_cluster_roots = 2
 
         self.initial_guess_multiplier = 3
         self.guess_scaling_threshold = 10
@@ -98,6 +150,10 @@ class LinearResponseEigenSolverBase(LinearSolver):
         self.collapsed_subspace = False
         self.collapsed_from_dim = None
         self.collapsed_to_dim = None
+
+        # the rotation types and lowest eigenvalues found by
+        # _check_reference_stability, or None
+        self._reference_instability = None
 
         self._input_keywords['response'].update({
             'nstates': ('int', 'number of excited states'),
@@ -167,7 +223,8 @@ class LinearResponseEigenSolverBase(LinearSolver):
         Gets a full solution vector from the distributed solution.
 
         :param solution:
-            The distributed solution as a tuple.
+            The distributed solution, with the gerade and ungerade parts as
+            its two columns.
 
         :return:
             The full solution vector.
@@ -199,15 +256,41 @@ class LinearResponseEigenSolverBase(LinearSolver):
 
         return 20 * self.nstates * 2
 
+    def _get_max_num_refined_roots(self):
+        """
+        Gets the largest number of Ritz roots that can receive new trial
+        vectors in one iteration.
+        """
+
+        return (self.nstates + self.num_extra_roots +
+                self.max_extra_cluster_roots)
+
+    def _get_num_refined_roots_for(self, ritz_values):
+        """
+        Gets the number of refined Ritz roots for the given Ritz values.
+
+        :param ritz_values:
+            The Ritz values in ascending order.
+
+        :return:
+            The number of refined roots.
+        """
+
+        return self._get_num_refined_roots(ritz_values, self.nstates,
+                                           self.num_extra_roots,
+                                           self.extra_root_cluster_thresh,
+                                           self.max_extra_cluster_roots)
+
     def _get_collapse_nvec(self):
         """
-        Gets the number of Ritz states retained during collapse.
+        Gets the number of Ritz states retained during collapse. The collapsed
+        space keeps at least every root that can be refined.
         """
 
         if self.collapse_nvec is not None:
-            return max(self.nstates, self.collapse_nvec)
+            return max(self._get_max_num_refined_roots(), self.collapse_nvec)
 
-        return 2 * self.nstates
+        return max(self._get_max_num_refined_roots(), 2 * self.nstates)
 
     def _should_collapse_subspace(self):
         """
@@ -239,6 +322,58 @@ class LinearResponseEigenSolverBase(LinearSolver):
         vectors = self._normalize_half_size(vectors)
 
         return vectors
+
+    def _check_reference_stability(self, e2gg, e2uu, factor):
+        """
+        Warns, once per calculation, when the reduced-space E[2] shows that the
+        SCF reference is not a minimum of the energy.
+
+        A gerade trial vector gives an antisymmetric transition density and an
+        ungerade one a symmetric density, so e2gg and e2uu are the electronic
+        Hessian projected on imaginary and on real orbital rotations. With the
+        trial vectors orthogonal, scaling by their norms gives the Rayleigh-Ritz
+        values, and the lowest of them is an upper bound to the lowest
+        eigenvalue of the Hessian. The reduced-space solution leaves negative
+        directions out, so a root that has an imaginary excitation energy is
+        missing from the results, and the other roots may not converge.
+
+        :param e2gg:
+            The projected E[2] of the gerade trial vectors (master rank).
+        :param e2uu:
+            The projected E[2] of the ungerade trial vectors (master rank).
+        :param factor:
+            The factor that e2gg and e2uu were formed with.
+        """
+
+        # collective, so computed on every rank
+        n2_ger = factor * self._dist_bger.squared_norm(axis=0)
+        n2_ung = factor * self._dist_bung.squared_norm(axis=0)
+
+        if self.rank != mpi_master() or self._reference_instability is not None:
+            return
+
+        found = []
+
+        for rotation, e2, n2 in (('real', e2uu, n2_ung),
+                                 ('imaginary', e2gg, n2_ger)):
+            scale = 1.0 / np.sqrt(n2)
+            lowest = np.linalg.eigvalsh(e2 * np.outer(scale, scale))[0]
+            if lowest < -self._reference_instability_thresh:
+                found.append((rotation, lowest))
+
+        if not found:
+            return
+
+        self._reference_instability = found
+
+        for rotation, lowest in found:
+            self.ostream.print_warning(
+                'E[2] has an eigenvalue of at most '
+                f'{lowest:.2e} a.u. for {rotation} orbital rotations.')
+        self.ostream.print_warning(
+            'Check whether the SCF solution is a true minimum.')
+        self.ostream.print_blank()
+        self.ostream.flush()
 
     def _print_iteration(self, relative_residual_norm, ws):
         """
@@ -277,9 +412,9 @@ class LinearResponseEigenSolverBase(LinearSolver):
         Applies preconditioner to distributed trial vectors.
 
         :param vectors:
-            The set of vectors.
+            The vectors, keyed by root.
         :param precond:
-            The preconditioner.
+            The preconditioners, keyed by root, or None for none.
 
         :return:
             The preconditioned gerade and ungerade trial vectors.
@@ -313,15 +448,16 @@ class LinearResponseEigenSolverBase(LinearSolver):
 
     def _preconditioning(self, precond, v_in):
         """
-        Applies preconditioner to a tuple of distributed trial vectors.
+        Applies the preconditioner to a distributed vector with gerade and
+        ungerade columns.
 
         :param precond:
             The preconditioner.
         :param v_in:
-            The input trial vectors.
+            The input vector, with gerade and ungerade columns.
 
         :return:
-            A tuple of distributed trial vectors after preconditioning.
+            The preconditioned vector, with gerade and ungerade columns.
         """
 
         pa = precond.data[:, 0]
@@ -384,6 +520,13 @@ class LinearResponseEigenSolverBase(LinearSolver):
         for key, val in vars(self).items():
             if isinstance(val, (MPI.Intracomm, OutputStream)):
                 continue
+            # The RI drivers and B vectors are not copied: the SIMD RI
+            # drivers cannot be copied in Python, and every calculation forms
+            # its own at its start (rijkresponse.initialize_ri_jk,
+            # rijresponse.initialize_ri_j). The copy keeps them as
+            # constructed, neither lent nor borrowing.
+            if key in self._ri_not_copied:
+                continue
             setattr(new_rsp_drv, key, deepcopy(val))
 
         return new_rsp_drv
@@ -392,6 +535,21 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                 b_unit):
         """
         Gets absorption spectrum.
+
+        :param rsp_results:
+            The dictionary containing linear response results.
+        :param x_data:
+            The photon energies or wavelengths of the spectrum.
+        :param x_unit:
+            The unit of x_data ('au', 'ev' or 'nm').
+        :param b_value:
+            The Lorentzian broadening (half width at half maximum).
+        :param b_unit:
+            The unit of b_value ('au' or 'ev').
+
+        :return:
+            The spectrum as a dictionary of x_label, y_label, x_data and
+            y_data.
         """
 
         assert_msg_critical(
@@ -441,7 +599,10 @@ class LinearResponseEigenSolverBase(LinearSolver):
             y = 0.0
             for e, f in zip(exc_ene_au, osc_str):
                 b_factor = b_au / ((e - x_au)**2 + b_au**2)
-                y += sigma_factor * b_factor * f
+                # The absorption cross-section carries a factor of the
+                # photon energy, while the oscillator strength already
+                # contains the transition energy.
+                y += sigma_factor * (x_au / e) * b_factor * f
             y_data.append(y)
 
         spectrum['x_data'] = list(x_data)
@@ -452,6 +613,21 @@ class LinearResponseEigenSolverBase(LinearSolver):
     def get_ecd_spectrum(self, rsp_results, x_data, x_unit, b_value, b_unit):
         """
         Gets ECD spectrum.
+
+        :param rsp_results:
+            The dictionary containing linear response results.
+        :param x_data:
+            The photon energies or wavelengths of the spectrum.
+        :param x_unit:
+            The unit of x_data ('au', 'ev' or 'nm').
+        :param b_value:
+            The Lorentzian broadening (half width at half maximum).
+        :param b_unit:
+            The unit of b_value ('au' or 'ev').
+
+        :return:
+            The spectrum as a dictionary of x_label, y_label, x_data and
+            y_data.
         """
 
         assert_msg_critical(
@@ -503,7 +679,8 @@ class LinearResponseEigenSolverBase(LinearSolver):
             y = 0.0
             for e, r in zip(exc_ene_au, rot_str_au):
                 b_factor = b_au / ((e - x_au)**2 + b_au**2)
-                y += delta_eps_factor * b_factor * e * r
+                # The ECD intensity carries a factor of the photon energy.
+                y += delta_eps_factor * b_factor * x_au * r
             y_data.append(y)
 
         spectrum['x_data'] = list(x_data)
@@ -518,7 +695,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray absorption spectrum from the response calculation.
+        Plots the X-ray absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -550,7 +727,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                     ax=None,
                     x_unit="nm"):
         """
-        Plot the UV-Vis absorption spectrum from the response calculation.
+        Plots the UV-Vis absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -584,7 +761,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray CD spectrum from the response calculation.
+        Plots the X-ray CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -615,7 +792,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the CD spectrum from the response calculation.
+        Plots the CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -646,7 +823,7 @@ class LinearResponseEigenSolverBase(LinearSolver):
                                hartree_in_ev()),
              plot_type="electronic"):
         """
-        Plot the absorption or ECD spectrum from the response calculation.
+        Plots the absorption or ECD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -655,8 +832,8 @@ class LinearResponseEigenSolverBase(LinearSolver):
         :param broadening_value:
             The broadening value in eV.
         :param plot_type:
-            The type of plot to generate. 'uv', 'xas', 'ecd', 'xcd', or
-            'electronic'.
+            The type of plot to generate: 'uv' (or 'uv-vis', 'uv_vis'),
+            'xas', 'ecd', 'xcd', or 'electronic' (absorption and CD).
         """
 
         assert_msg_critical('matplotlib' in sys.modules,

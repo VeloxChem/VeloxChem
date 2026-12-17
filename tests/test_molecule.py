@@ -1,5 +1,6 @@
 from mpi4py import MPI
 from pathlib import Path
+from copy import deepcopy
 from textwrap import dedent
 import re
 import numpy as np
@@ -183,6 +184,27 @@ class TestMolecule:
                                                ('AUG-CC-PVDZ', 'H'), ('', 'O')]
         assert 'Bq_N' in mol.get_xyz_string()
         assert 'Bq_H' in mol.get_xyz_string()
+
+    def test_set_atom_basis_label(self):
+
+        mol = Molecule.read_molecule_string("""Bq_N  0.0  0.0  0.0  def2-svp
+                                               O     0.0  1.0  0.0""")
+
+        # the labels of a copy are set, the original keeps its labels; the
+        # element label of the ghost atom is kept
+        mol_copy = deepcopy(mol)
+        mol_copy.set_atom_basis_label(0, '')
+        mol_copy.set_atom_basis_label(1, 'def2-svpd')
+
+        assert mol_copy.get_atom_basis_labels() == [('', 'N'),
+                                                    ('DEF2-SVPD', 'O')]
+        assert mol.get_atom_basis_labels() == [('DEF2-SVP', 'N'), ('', 'O')]
+        assert mol_copy.get_identifiers() == [0, 8]
+        assert 'Bq_N' in mol_copy.get_xyz_string()
+
+        basis = MolecularBasis.read(mol_copy, 'def2-svp', ostream=None)
+        assert [abas.get_name() for abas in basis.basis_sets()
+               ] == ['DEF2-SVP', 'DEF2-SVPD']
 
     @pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1,
                         reason='skip pytest.raises for multiple MPI processes')
@@ -932,6 +954,7 @@ class TestMolecule:
             [0, 0, 0, 0, 1, 0, 0],
         ])
         assert np.array_equal(connectivity, ref_connectivity)
+        assert not np.any(mol.get_connectivity_matrix(factor=0.1))
 
     def test_get_connectivity_matrix_uses_h2_special_factor(self):
 
@@ -940,8 +963,54 @@ class TestMolecule:
 
         assert np.array_equal(mol.get_connectivity_matrix(),
                               np.array([[0, 1], [1, 0]]))
+        assert np.array_equal(mol.get_connectivity_matrix(factor=1.3),
+                              np.array([[0, 1], [1, 0]]))
         assert np.array_equal(mol.get_connectivity_matrix(H2_factor=1.3),
                               np.array([[0, 0], [0, 0]]))
+        assert np.array_equal(
+            mol.get_connectivity_matrix(H2_factor=1.3,
+                                        custom_factors={('H', 'H'): 1.8}),
+            np.array([[0, 1], [1, 0]]))
+
+    @pytest.mark.parametrize(('first', 'second', 'distance'), [
+        ('Br', 'I', 3.25),
+        ('I', 'Br', 3.25),
+        ('I', 'I', 3.50),
+    ])
+    def test_get_connectivity_matrix_halogen_factor_precedence(
+            self, first, second, distance):
+
+        mol = Molecule.read_molecule_string(
+            f'{first} 0 0 0\n{second} {distance} 0 0', 'angstrom')
+        no_bond = np.zeros((2, 2), dtype=int)
+        bond = np.array([[0, 1], [1, 0]])
+        pair = (second.lower(), first.upper())
+
+        assert np.array_equal(mol.get_connectivity_matrix(), no_bond)
+        assert np.array_equal(mol.get_connectivity_matrix(factor=1.3), no_bond)
+        assert np.array_equal(
+            mol.get_connectivity_matrix(factor=1.3, custom_factors={pair: 1.3}),
+            bond)
+
+    def test_get_connectivity_matrix_custom_factor_non_default_pair(self):
+
+        pytest.importorskip('rdkit')
+
+        mol = Molecule.read_smiles('CO')
+        labels = mol.get_labels()
+        c_index = labels.index('C')
+        o_index = labels.index('O')
+
+        default_conn = mol.get_connectivity_matrix()
+        assert default_conn[c_index, o_index] == 1
+        assert default_conn[o_index, c_index] == 1
+
+        # C-O is not a default special pair; a small custom factor should
+        # suppress its bond in both matrix directions.
+        custom_conn = mol.get_connectivity_matrix(
+            custom_factors={('C', 'O'): 0.5})
+        assert custom_conn[c_index, o_index] == 0
+        assert custom_conn[o_index, c_index] == 0
 
     def testfind_connected_atoms(self):
 
@@ -1419,6 +1488,170 @@ class TestMolecule:
 
         mol = Molecule.read_smiles('CCO.C1CCCC1.c1ccccc1')
         assert mol.number_of_atoms() == 36
+
+    def test_read_smiles_preserves_halogen_connectivity(self, capsys):
+
+        Chem = pytest.importorskip('rdkit.Chem')
+        halogens = ('Cl', 'Br', 'I')
+        smiles_cases = [f'{x}C{y}' for x in halogens for y in halogens]
+        for smiles in smiles_cases + ['BrBr', 'BrI', 'II']:
+            mol = Molecule.read_smiles(smiles)
+            expected = Chem.GetAdjacencyMatrix(Chem.AddHs(
+                Chem.MolFromSmiles(smiles)))
+            assert np.array_equal(mol.get_connectivity_matrix(), expected), smiles
+            assert 'bonds found from the atom distances differ' not in (
+                capsys.readouterr().out), smiles
+
+    def test_align_principal_axes(self):
+
+        tol = 1.0e-10
+
+        # CHFClBr, a chiral molecule without symmetry
+        mol = Molecule.read_molecule_string(
+            """C   0.1   0.2  -0.1
+               H   0.0   0.0   1.1
+               F   1.3   0.1  -0.5
+               Cl -0.8   1.5  -0.7
+               Br -0.9  -1.6  -0.6""", 'angstrom')
+
+        def signed_volume(coords):
+            return np.linalg.det(coords[1:4] - coords[0])
+
+        ref_dist = mol.get_distance_matrix_in_angstrom()
+        ref_volume = signed_volume(mol.get_coordinates_in_bohr())
+
+        mol._align_principal_axes()
+        coords = mol.get_coordinates_in_bohr()
+
+        assert np.allclose(mol.center_of_mass_in_bohr(), np.zeros(3), tol,
+                           tol, False)
+        assert np.allclose(mol.get_distance_matrix_in_angstrom(), ref_dist,
+                           tol, tol, False)
+        # a proper rotation keeps the handedness
+        assert abs(signed_volume(coords) - ref_volume) < tol
+
+        imoms, axes = mol.moments_of_inertia(principal_axes=True)
+        assert imoms[0] < imoms[1] < imoms[2]
+        assert np.allclose(np.abs(axes), np.eye(3), tol, tol, False)
+
+    def test_read_smiles_aligns_principal_axes(self):
+
+        pytest.importorskip('rdkit')
+
+        # UFF leaves linear and planar molecules flat to about 1e-4 bohr
+        tol = 1.0e-3
+
+        mol = Molecule.read_smiles('[Na+]')
+        assert np.max(np.abs(mol.get_coordinates_in_bohr())) < tol
+
+        mol = Molecule.read_smiles('O=C=O')
+        coords = mol.get_coordinates_in_bohr()
+        assert np.max(np.abs(coords[:, 1:])) < tol
+        assert np.max(np.abs(coords[:, 0])) > 1.0
+
+        mol = Molecule.read_smiles('c1ccc2ccccc2c1')
+        coords = mol.get_coordinates_in_bohr()
+        extent = np.max(coords, axis=0) - np.min(coords, axis=0)
+        assert extent[0] > extent[1] > 1.0
+        assert extent[2] < tol
+
+        mol = Molecule.read_smiles('CCCCCC')
+        imoms, axes = mol.moments_of_inertia(principal_axes=True)
+        assert np.allclose(np.abs(axes), np.eye(3), tol, tol, False)
+
+        # every component is aligned and they are placed along x
+        mol = Molecule.read_smiles('c1ccccc1.c1ccccc1')
+        coords = mol.get_coordinates_in_bohr()
+        assert np.max(np.abs(coords[:, 2])) < tol
+
+    def test_smiles_to_xyz_embeds_again_when_bonds_differ(self, monkeypatch):
+
+        pytest.importorskip('rdkit')
+        from rdkit.Chem import AllChem
+
+        embed_calls = []
+        original_embed = AllChem.EmbedMolecule
+
+        def counting_embed(*args, **kwargs):
+            embed_calls.append(1)
+            return original_embed(*args, **kwargs)
+
+        # the first geometry is taken to have no bonds, the second is checked
+        # with the real connectivity
+        conn_calls = []
+        original_conn = Molecule.get_connectivity_matrix
+
+        def first_without_bonds(mol, *args, **kwargs):
+            conn_calls.append(1)
+            conn = original_conn(mol, *args, **kwargs)
+            if len(conn_calls) == 1:
+                return np.zeros_like(conn)
+            return conn
+
+        monkeypatch.setattr(AllChem, 'EmbedMolecule', counting_embed)
+        monkeypatch.setattr(Molecule, 'get_connectivity_matrix',
+                            first_without_bonds)
+
+        xyz = Molecule.smiles_to_xyz('CCO')
+
+        assert len(embed_calls) == 2
+        assert int(xyz.splitlines()[0]) == 9
+
+    def test_smiles_to_xyz_warns_when_no_geometry_has_the_smiles_bonds(
+            self, monkeypatch, capsys):
+
+        pytest.importorskip('rdkit')
+        from rdkit.Chem import AllChem
+
+        embed_calls = []
+        original_embed = AllChem.EmbedMolecule
+
+        def counting_embed(*args, **kwargs):
+            embed_calls.append(1)
+            return original_embed(*args, **kwargs)
+
+        original_conn = Molecule.get_connectivity_matrix
+
+        def without_bonds(mol, *args, **kwargs):
+            return np.zeros_like(original_conn(mol, *args, **kwargs))
+
+        monkeypatch.setattr(AllChem, 'EmbedMolecule', counting_embed)
+        monkeypatch.setattr(Molecule, 'get_connectivity_matrix', without_bonds)
+
+        xyz = Molecule.smiles_to_xyz('CCO')
+
+        assert len(embed_calls) == 10
+        assert int(xyz.splitlines()[0]) == 9
+        assert 'bonds found from the atom distances differ' in (
+            capsys.readouterr().out)
+
+    def test_read_smiles_keeps_components_apart(self):
+
+        pytest.importorskip('rdkit')
+
+        smiles_list = ['CCCCCCCCCC', 'c1ccccc1', 'O']
+        mol = Molecule.read_smiles('.'.join(smiles_list))
+
+        sizes = [
+            Molecule.read_smiles(smiles).number_of_atoms()
+            for smiles in smiles_list
+        ]
+        component = np.repeat(np.arange(len(sizes)), sizes)
+        between_components = component[:, None] != component[None, :]
+
+        dist_in_bohr = (mol.get_distance_matrix_in_angstrom() /
+                        bohr_in_angstrom())
+        assert np.min(dist_in_bohr[between_components]) > 10.0 - 1.0e-8
+
+    def test_read_smiles_finds_no_bonds_between_large_atoms(self):
+
+        pytest.importorskip('rdkit')
+
+        # The Cs-Cs, Rb-Rb, and Cs-Rb bond cutoffs all exceed the default
+        # 10 bohr gap between components.
+        for smiles in ['[Cs+].[Cs+].[O-2]', '[Rb+].[Rb+]', '[Cs+].[Rb+]']:
+            mol = Molecule.read_smiles(smiles)
+            assert not np.any(mol.get_connectivity_matrix())
 
     def test_read_smiles_with_reorder_hydrogens(self):
 

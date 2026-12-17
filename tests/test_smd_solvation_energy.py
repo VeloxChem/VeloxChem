@@ -10,18 +10,24 @@ from veloxchem.scfrestdriver import ScfRestrictedDriver
 class TestSmdSolvation:
 
     def run_smd_solvation(self, mol, xcfun_label, smd_solvent, ref_epsilon,
-                          ref_solv_energy):
+                          ref_solv_energy, *, ri):
 
         basis_label = 'def2-svp'
         bas = MolecularBasis.read(mol, basis_label, ostream=None)
 
         scf_drv = ScfRestrictedDriver()
+        scf_drv.ri = ri
         scf_drv.xcfun = xcfun_label
 
         scf_drv.solvation_model = 'smd'
         scf_drv.smd_solvent = smd_solvent
         scf_drv.ostream.mute()
-        scf_drv.compute(mol, bas)
+        scf_results = scf_drv.compute(mol, bas)
+
+        if scf_drv.rank == mpi_master():
+            if ri:
+                assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+                assert not scf_results['ri_fallback']
 
         if scf_drv.rank == mpi_master():
             assert scf_drv.cpcm_drv.epsilon == ref_epsilon
@@ -29,7 +35,8 @@ class TestSmdSolvation:
             assert abs(ref_solv_energy[1] - scf_drv.smd_cds_energy) < 1.0e-3
             assert abs(sum(ref_solv_energy) - scf_drv.smd_energy) < 1.0e-3
 
-    def test_pbe0(self):
+    @pytest.mark.parametrize('ri', [False, True])
+    def test_pbe0(self, ri):
 
         pytest.importorskip('rdkit')
 
@@ -52,4 +59,31 @@ class TestSmdSolvation:
             xcfun_label='pbe0',
             smd_solvent='water',
             ref_epsilon=78.355,
-            ref_solv_energy=[-0.01208379720722, 0.00383188957126])
+            ref_solv_energy=[-0.01208379720722, 0.00383188957126],
+            ri=ri)
+
+    def test_get_solvation_energy(self):
+
+        pytest.importorskip('rdkit')
+
+        mol = Molecule.read_xyz_string("""3
+        xyz
+        O   0.0000000   0.0000000   0.0000000
+        H   0.0000000   0.7600000   0.5900000
+        H   0.0000000  -0.7600000   0.5900000
+        """)
+        bas = MolecularBasis.read(mol, 'sto-3g', ostream=None)
+
+        scf_drv = ScfRestrictedDriver()
+        scf_drv.solvation_model = 'smd'
+        scf_drv.smd_solvent = 'water'
+        scf_drv.ostream.mute()
+        scf_drv.compute(mol, bas)
+
+        solv_energy = scf_drv.get_solvation_energy()
+
+        if scf_drv.rank == mpi_master():
+            assert solv_energy == scf_drv.smd_energy
+            assert abs(-0.007953941928336795 - solv_energy) < 1.0e-6
+        else:
+            assert solv_energy is None

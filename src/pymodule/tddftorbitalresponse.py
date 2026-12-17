@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -41,7 +41,7 @@ from .distributedarray import DistributedArray
 from .dftutils import get_default_grid_level
 from .inputparser import parse_input
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           ri_sanity_check, dft_sanity_check, pe_sanity_check,
+                           dft_and_ri_sanity_check, pe_sanity_check,
                            solvation_model_sanity_check,
                            rsp_results_solvation_sanity_check,
                            gostshyp_sanity_check,
@@ -50,9 +50,16 @@ from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
 
 class TddftOrbitalResponse(CphfSolver):
     """
-    Implements orbital response Lagrange multipliers computation using a
-    conjugate gradient scheme for the random phase approximation (RPA)
-    level of theory.
+    Implements the computation of the orbital response Lagrange multipliers
+    of an excited state, with the iterative subspace solver of CphfSolver,
+    for the random phase approximation (RPA) and the Tamm-Dancoff
+    approximation (TDA).
+
+    Instance variables
+        - tamm_dancoff: Whether the response is TDA (set from the response
+          results in compute_rhs).
+        - state_deriv_index: The excited states of interest (1 is S1), or
+          None for all.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -98,8 +105,8 @@ class TddftOrbitalResponse(CphfSolver):
         parse_input(self, orbrsp_keywords, orbrsp_dict)
 
     def compute(self, molecule, basis, scf_tensors, rsp_results):
-        """ Computes the lambda orbital response multipliers and
-            excited state first order properties.
+        """
+        Computes the lambda orbital response multipliers.
 
         :param molecule:
             The molecule.
@@ -139,8 +146,8 @@ class TddftOrbitalResponse(CphfSolver):
     def compute_rhs(self, molecule, basis, scf_tensors, eri_dict, dft_dict,
                     pe_dict, rsp_results):
         """
-        Computes the right-hand side (RHS) of the RPA orbital response equation
-        including the necessary density matrices using molecular data.
+        Computes the right-hand side (RHS) of the RPA or TDA orbital response
+        equation, including the necessary density matrices.
 
         :param molecule:
             The molecule.
@@ -148,6 +155,12 @@ class TddftOrbitalResponse(CphfSolver):
             The AO basis set.
         :param scf_tensors:
             The dictionary of tensors from the converged SCF calculation.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
         :param rsp_results:
             The results from a converged linear response calculation.
 
@@ -162,11 +175,8 @@ class TddftOrbitalResponse(CphfSolver):
         # check SCF results
         scf_results_sanity_check(self, scf_tensors)
 
-        # check RI setup
-        ri_sanity_check(self)
-
-        # check dft setup
-        dft_sanity_check(self, 'compute')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute')
 
         # check pe setup
         pe_sanity_check(self, molecule=molecule)
@@ -189,17 +199,14 @@ class TddftOrbitalResponse(CphfSolver):
         self.tamm_dancoff = self.comm.bcast(self.tamm_dancoff,
                                             root=mpi_master())
 
-        # TODO: in the original implementation eri_dict, dft_dict, pe_dict
-        # are passed as arguments, but I am not sure why. Better to initialize
-        # here instead and remove from function arguments.
-        # ERI information
-        eri_dict = self._init_eri(molecule, basis)
-
-        # DFT information
-        dft_dict = self._init_dft(molecule, scf_tensors, silent=True)
-
-        # PE information
-        pe_dict = self._init_pe(molecule, basis, silent=True)
+        # eri_dict, dft_dict and pe_dict are the ones
+        # CphfSolver.compute_subspace_solver set up just before, which the
+        # solve uses as well; the RI-JK B vectors or the RI-J driver, or the
+        # fallback of either, were set up there. C-PCM and GOSTSHYP are set up
+        # here, after the checks above that switch them on (_cpcm, _gostshyp)
+        # and take the solvation settings of the response results;
+        # compute_subspace_solver calls _init_cpcm and _init_gostshyp before
+        # compute_rhs without running these checks.
 
         # CPCM information
         self._init_cpcm(molecule, basis)
@@ -231,7 +238,7 @@ class TddftOrbitalResponse(CphfSolver):
         # 3) Construct the initial guess => in parent class
         # 4) Write the linear operator for matrix-vector product
         #    => in parent class
-        # 5) Run the conjugate gradient => in parent class
+        # 5) Solve the equations (iterative subspace) => in parent class
 
         if self.rank == mpi_master():
 
@@ -249,12 +256,12 @@ class TddftOrbitalResponse(CphfSolver):
             # n_states x nocc x nvir
             if self.state_deriv_index is None:
                 # if no states are selected, calculate all
-                # first excitd state is S1 (index starts at 1)
+                # first excited state is S1 (index starts at 1)
                 self.state_deriv_index = list(
                     np.arange(1,
                               len(rsp_results['eigenvalues']) + 1))
 
-            # number of degrees of freedon:
+            # number of degrees of freedom:
             dof = len(self.state_deriv_index)
             exc_vec = np.zeros((dof, nocc, nvir))
             deexc_vec = np.zeros((dof, nocc, nvir))
@@ -308,9 +315,30 @@ class TddftOrbitalResponse(CphfSolver):
                     np.linalg.multi_dot([mo_occ, dm_oo[i], mo_occ.T]) +
                     np.linalg.multi_dot([mo_vir, dm_vv[i], mo_vir.T]))
 
-            # Make a list of unrel. DMs and excittion vectors:
+            # Make a list of unrelaxed DMs and excitation vectors:
             dm_ao_list = (list(unrel_dm_ao) + list(x_plus_y_ao) +
                           list(x_minus_y_ao))
+            xy_dm_ao = list(x_plus_y_ao) + list(x_minus_y_ao)
+
+            # Factors of the same densities for the resolution of the
+            # identity, where the solver is using RI-JK. The unrelaxed density
+            # is block diagonal in the orbitals, the transition densities are
+            # not, so the two are built in different shapes.
+            ri_jk_factors_1pdm = None
+            ri_jk_factors_xy = None
+
+            if self._uses_ri_jk():
+                ri_jk_factors_1pdm = (
+                    mo_occ,
+                    [np.matmul(mo_occ, dm_oo[i].T) for i in range(dof)],
+                    mo_vir,
+                    [np.matmul(mo_vir, dm_vv[i].T) for i in range(dof)],
+                )
+                ri_jk_factors_xy = (
+                    mo_occ,
+                    [np.matmul(mo_vir, x_plus_y[i].T) for i in range(dof)] +
+                    [np.matmul(mo_vir, x_minus_y[i].T) for i in range(dof)],
+                )
 
             # 2) Construct the right-hand side
 
@@ -338,6 +366,9 @@ class TddftOrbitalResponse(CphfSolver):
         else:
             dof = None
             dm_ao_list = None
+            xy_dm_ao = None
+            ri_jk_factors_1pdm = None
+            ri_jk_factors_xy = None
 
             if self._dft:
                 perturbed_dm_ao_list = None
@@ -361,8 +392,51 @@ class TddftOrbitalResponse(CphfSolver):
         molgrid = dft_dict['molgrid']
         gs_density = dft_dict['gs_density']
 
-        fock_ao_rhs = self._comp_lr_fock(dm_ao_list, molecule, basis, eri_dict,
-                                         dft_dict, pe_dict, profiler)
+        # NOTE: with C-PCM, the unrelaxed density takes the reaction field of
+        # the ground state, in equilibrium (the static dielectric constant),
+        # and the transition densities that of the response's kernel, which
+        # with non_equilibrium_solv is the optical dielectric constant.
+
+        if self._uses_ri_jk():
+            if self.rank == mpi_master():
+                unrel_dm_ao_list = list(unrel_dm_ao)
+            else:
+                unrel_dm_ao_list = None
+            fock_1pdm = self._comp_lr_fock(unrel_dm_ao_list,
+                                           molecule,
+                                           basis,
+                                           eri_dict,
+                                           dft_dict,
+                                           pe_dict,
+                                           profiler,
+                                           dens_factors=ri_jk_factors_1pdm,
+                                           cpcm_non_equilibrium=False)
+            fock_xy = self._comp_lr_fock(
+                xy_dm_ao,
+                molecule,
+                basis,
+                eri_dict,
+                dft_dict,
+                pe_dict,
+                profiler,
+                dens_factors=ri_jk_factors_xy,
+                cpcm_non_equilibrium=self.non_equilibrium_solv)
+            if self.rank == mpi_master():
+                fock_ao_rhs = fock_1pdm + fock_xy
+            else:
+                fock_ao_rhs = None
+        else:
+            # dm_ao_list: dof unrelaxed densities, then dof X+Y and dof X-Y
+            fock_ao_rhs = self._comp_lr_fock(
+                dm_ao_list,
+                molecule,
+                basis,
+                eri_dict,
+                dft_dict,
+                pe_dict,
+                profiler,
+                cpcm_non_equilibrium=([False] * dof +
+                                      [self.non_equilibrium_solv] * 2 * dof))
 
         profiler.start_timer('Kxc')
 
@@ -377,9 +451,11 @@ class TddftOrbitalResponse(CphfSolver):
         if self._dft:
             # Quadratic response routine for TDDFT E[3] term g^xc
             xc_drv = XCIntegrator()
-            # molgrid.partition_grid_points()
-            # molgrid.distribute_counts_and_displacements(self.rank,
-            #                                    self.nodes, self.comm)
+
+            if self.xc_screening_threshold is not None:
+                xc_drv.set_screening_threshold(
+                    self.xc_screening_threshold)
+
             xc_drv.integrate_kxc_fock(fock_gxc_ao, molecule, basis,
                                       perturbed_dm_ao_list, zero_dm_ao_list,
                                       gs_density, molgrid,
@@ -479,13 +555,13 @@ class TddftOrbitalResponse(CphfSolver):
 
         :param molecule:
             The molecule.
-        :param basis.
-            The basis set.
-        :param scf_tensors.
-            The scf tensors.
+        :param basis:
+            The AO basis set.
+        :param scf_tensors:
+            The dictionary of tensors from the converged SCF calculation.
 
         :return:
-            a numpy array containing the Lagrange multipliers in AO basis.
+            A numpy array containing the Lagrange multipliers in AO basis.
         """
 
         # check molecule
@@ -494,11 +570,8 @@ class TddftOrbitalResponse(CphfSolver):
         # check SCF results
         scf_results_sanity_check(self, scf_tensors)
 
-        # check RI setup
-        ri_sanity_check(self)
-
-        # check dft setup
-        dft_sanity_check(self, 'compute')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute')
 
         # check pe setup
         pe_sanity_check(self, molecule=molecule)
@@ -529,8 +602,10 @@ class TddftOrbitalResponse(CphfSolver):
 
         profiler.start_timer('Prep')
 
-        # ERI information
-        eri_dict = self._init_eri(molecule, basis)
+        # ERI information. The RI-JK B vectors or the RI-J driver, or the
+        # fallback of either, are the ones compute set up: callers run compute
+        # first, with the same molecule and basis.
+        eri_dict = self._init_eri(molecule, basis, reuse_ri=True)
 
         # DFT information
         dft_dict = self._init_dft(molecule, scf_tensors, silent=True)
@@ -622,6 +697,7 @@ class TddftOrbitalResponse(CphfSolver):
         dist_cphf_ov = self.cphf_results['dist_cphf_ov']
 
         lambda_ao_list = []
+        lambda_rights = []
         for x in range(dof):
             cphf_ov_x = dist_cphf_ov[x].get_full_vector(0)
             if self.rank == mpi_master():
@@ -629,11 +705,30 @@ class TddftOrbitalResponse(CphfSolver):
                     np.linalg.multi_dot(
                         [mo_occ,
                          cphf_ov_x.reshape(nocc, nvir), mo_vir.T]))
+                if self._uses_ri_jk():
+                    lambda_rights.append(
+                        np.matmul(mo_vir, cphf_ov_x.reshape(nocc, nvir).T))
 
         profiler.stop_timer('lambda')
 
-        fock_lambda = self._comp_lr_fock(lambda_ao_list, molecule, basis,
-                                         eri_dict, dft_dict, pe_dict, profiler)
+        if self._uses_ri_jk():
+            lambda_factors = ((mo_occ, lambda_rights)
+                              if self.rank == mpi_master() else None)
+        else:
+            lambda_factors = None
+
+        # NOTE: the lambda multipliers are a ground-state orbital relaxation;
+        # with C-PCM their reaction field is in equilibrium (the static
+        # dielectric constant), whatever non_equilibrium_solv is.
+        fock_lambda = self._comp_lr_fock(lambda_ao_list,
+                                         molecule,
+                                         basis,
+                                         eri_dict,
+                                         dft_dict,
+                                         pe_dict,
+                                         profiler,
+                                         dens_factors=lambda_factors,
+                                         cpcm_non_equilibrium=False)
 
         profiler.start_timer('Other')
 
@@ -715,7 +810,10 @@ class TddftOrbitalResponse(CphfSolver):
 
     def print_cphf_header(self, title):
         """
-        Prints information on the solver setup
+        Prints information on the solver setup.
+
+        :param title:
+            The title of the header.
         """
 
         self.ostream.print_blank()
@@ -735,10 +833,6 @@ class TddftOrbitalResponse(CphfSolver):
         cur_str = 'Convergence Threshold           : {:.1e}'.format(
             self.conv_thresh)
         self.ostream.print_header(cur_str.ljust(str_width))
-
-        if self.ri_coulomb:
-            cur_str = 'Resolution of the Identity      : RI-J'
-            self.ostream.print_header(cur_str.ljust(str_width))
 
         if self._dft:
             cur_str = 'Exchange-Correlation Functional : '

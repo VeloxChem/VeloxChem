@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -126,6 +126,22 @@ getSpeedOfLightInVacuumInSI()
     // speed of light in vacuum: 299 792 458 [m s^-1]
 
     return 299792458.0;
+}
+
+double
+getVacuumElectricPermittivityInSI()
+{
+    // vacuum electric permittivity: 8.854 187 8128 e-12 [F m^-1]
+
+    return 8.8541878128e-12;
+}
+
+double
+getAtomicUnitOfElectricPolarizabilityInSI()
+{
+    // the atomic unit of electric polarizability: 1.648 777 274 36 e-41 [C^2 m^2 J^-1]
+
+    return 1.64877727436e-41;
 }
 
 double

@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from veloxchem.veloxchemlib import (mpi_master, hartree_in_ev,
-                                    hartree_in_inverse_nm)
+                                    hartree_in_inverse_nm,
+                                    hartree_in_wavenumber)
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.outputstream import OutputStream
@@ -17,7 +18,7 @@ from veloxchem.tpatransitiondriver import TpaTransitionDriver
 @pytest.mark.solvers
 class TestTpaTransition:
 
-    def run_scf(self, xcfun_label, ri_coulomb=False):
+    def run_scf(self, xcfun_label, ri_coulomb=False, ri_jk=False):
 
         molecule_string = """
             O  0.0           0.0  0.0
@@ -32,7 +33,7 @@ class TestTpaTransition:
 
         scf_drv = ScfRestrictedDriver()
         scf_drv.xcfun = xcfun_label
-        scf_drv.ri_coulomb = ri_coulomb
+        scf_drv.ri = ri_coulomb or ri_jk
         scf_drv.conv_thresh = scf_conv_thresh
         scf_drv.ostream.mute()
         scf_results = scf_drv.compute(molecule, basis)
@@ -40,18 +41,21 @@ class TestTpaTransition:
         return scf_results, molecule, basis
 
     def run_tpatransition(self, xcfun_label, ref_energies, ref_strengths,
-                          ri_coulomb=False):
+                          ri_coulomb=False, ri_jk=False):
 
         tpa_nstates = 2
         tpa_conv_thresh = 1.0e-7
 
         scf_results, molecule, ao_basis = self.run_scf(xcfun_label,
-                                                       ri_coulomb=ri_coulomb)
+                                                       ri_coulomb=ri_coulomb,
+                                                       ri_jk=ri_jk)
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.xcfun = xcfun_label
         tpa_drv.nstates = tpa_nstates
         tpa_drv.conv_thresh = tpa_conv_thresh
+        if ri_jk:
+            tpa_drv.ri_auxiliary_basis = 'def2-universal-jkfit'
         tpa_drv.ostream.mute()
         tpa_results = tpa_drv.compute(molecule, ao_basis, scf_results)
 
@@ -86,7 +90,7 @@ class TestTpaTransition:
 
         scf_drv = ScfRestrictedDriver()
         scf_drv.xcfun = xcfun_label
-        scf_drv.ri_coulomb = ri_coulomb
+        scf_drv.ri = ri_coulomb
         scf_drv.conv_thresh = 1.0e-8
         scf_drv.filename = filename
         scf_drv.ostream.mute()
@@ -130,6 +134,15 @@ class TestTpaTransition:
                                ref_energies,
                                ref_strengths,
                                ri_coulomb=True)
+
+    def test_tpatransition_ri_jk_hf(self):
+
+        ref_energies = [0.16569606746912344, 0.21191135775840889]
+        ref_strengths = [4.134118567278221, 15.847818280617608]
+        self.run_tpatransition('hf',
+                               ref_energies,
+                               ref_strengths,
+                               ri_jk=True)
 
     def test_get_spectrum(self):
 
@@ -225,10 +238,11 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
         fig, ax = plt.subplots()
         returned_ax = tpa_drv.plot_spectrum(tpa_results,
                                             x_unit='ev',
-                                            broadening_value=0.123984,
+                                            broadening_value=broadening_ev,
                                             broadening_unit='ev',
                                             ax=ax)
 
@@ -251,10 +265,11 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
         fig, ax = plt.subplots()
         returned_ax = tpa_drv.plot_spectrum(tpa_results,
                                             x_unit='ev',
-                                            broadening_value=0.123984,
+                                            broadening_value=broadening_ev,
                                             broadening_unit='ev',
                                             polarization='circular',
                                             ax=ax)
@@ -275,11 +290,46 @@ class TestTpaTransition:
 
         tpa_drv = TpaTransitionDriver()
         tpa_drv.ostream.mute()
+        broadening_ev = 1000.0 / hartree_in_wavenumber() * hartree_in_ev()
 
         assert tpa_drv.plot_spectrum(tpa_results,
                                      x_unit='ev',
-                                     broadening_value=0.123984,
+                                     broadening_value=broadening_ev,
                                      broadening_unit='ev') is None
+
+    @pytest.mark.parametrize('x_unit', ['au', 'ev', 'nm'])
+    def test_plot_spectrum_default_grid(self, x_unit):
+
+        pytest.importorskip('matplotlib')
+        import matplotlib.pyplot as plt
+
+        if MPI.COMM_WORLD.Get_rank() != mpi_master():
+            return
+
+        tpa_results = {
+            'photon_energies': np.array([0.15]),
+            'tpa_strengths': {
+                'linear': np.array([1.0]),
+                'circular': np.array([1.5]),
+            },
+        }
+
+        tpa_drv = TpaTransitionDriver()
+        tpa_drv.ostream.mute()
+        fig, ax = plt.subplots()
+        try:
+            tpa_drv.plot_spectrum(tpa_results, x_unit=x_unit, ax=ax)
+
+            x_data = np.asarray(ax.lines[0].get_xdata())
+            y_data = np.asarray(ax.lines[0].get_ydata())
+            assert np.all(np.diff(x_data) > 0.0)
+
+            # The default grid extends 10 photon-energy HWHM to each side of
+            # the line, where a Lorentzian is 1/101 of its peak.
+            assert y_data[0] < 0.02 * np.max(y_data)
+            assert y_data[-1] < 0.02 * np.max(y_data)
+        finally:
+            plt.close(fig)
 
     def test_tpatransition_results_hdf5_roundtrip(self, tmp_path):
 

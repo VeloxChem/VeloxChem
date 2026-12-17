@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -42,15 +42,17 @@ from .oneeints import compute_linear_momentum_integrals
 from .oneeints import compute_angular_momentum_integrals
 from .veloxchemlib import mpi_master, hartree_in_wavenumber
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
 from .distributedarray import DistributedArray
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           ri_sanity_check, dft_sanity_check,
+                           dft_and_ri_sanity_check,
                            nonlinear_response_environment_sanity_check)
 from .errorhandler import assert_msg_critical
+from .riresponse import lend_ri
+from .rijkresponse import initialize_ri_jk
 from .checkpoint import (check_distributed_focks, read_distributed_focks,
                          write_distributed_focks)
 
@@ -66,10 +68,14 @@ class QuadraticResponseDriver(NonlinearSolver):
 
     Instance variables
         - is_converged: The flag for convergence.
-        - comp: The list of all the gamma tensor components
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
+        - b_frequencies: The frequencies of the B operator.
+        - c_frequencies: The frequencies of the C operator.
+        - a_operator: The A operator.
+        - b_operator: The B operator.
+        - c_operator: The C operator.
         - a_component: Cartesian component of the A operator.
         - b_component: Cartesian component of the B operator.
         - c_component: Cartesian component of the C operator.
@@ -94,7 +100,6 @@ class QuadraticResponseDriver(NonlinearSolver):
         # cpp settings
         self.b_frequencies = (0,)
         self.c_frequencies = (0,)
-        self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
 
         self.a_operator = 'electric dipole'
@@ -120,7 +125,7 @@ class QuadraticResponseDriver(NonlinearSolver):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings
+        Updates response and method settings.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -133,19 +138,30 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         super().update_settings(rsp_dict, method_dict)
 
+    def _get_nonlinear_fock_modes(self):
+        """
+        Gets the modes of the nonlinear Fock builds this driver makes.
+
+        :return:
+            A tuple of modes.
+        """
+
+        return ('qrf',)
+
     def compute(self, molecule, ao_basis, scf_results):
         """
         Computes a quadratic response function.
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary of the quadratic response functions and their E[3],
+            X[2] and A[2] terms, keyed by (label, wb, wc), on the master rank.
         """
 
         operator_mapping = {
@@ -180,15 +196,15 @@ class QuadraticResponseDriver(NonlinearSolver):
         # sanity check
         assert_msg_critical(
             self.is_valid_component(self.a_component, self.a_operator),
-            'QuadaticResponseDriver: Undefined or invalid a_component')
+            f'{type(self).__name__}: Undefined or invalid a_component')
 
         assert_msg_critical(
             self.is_valid_component(self.b_component, self.b_operator),
-            'QuadaticResponseDriver: Undefined or invalid b_component')
+            f'{type(self).__name__}: Undefined or invalid b_component')
 
         assert_msg_critical(
             self.is_valid_component(self.c_component, self.c_operator),
-            'QuadaticResponseDriver: Undefined or invalid c_component')
+            f'{type(self).__name__}: Undefined or invalid c_component')
 
         if self.norm_thresh is None:
             self.norm_thresh = self.conv_thresh * 1.0e-6
@@ -208,11 +224,8 @@ class QuadraticResponseDriver(NonlinearSolver):
         if self.filename is not None and self.checkpoint_file is None:
             self.checkpoint_file = f'{self.filename}_rsp.h5'
 
-        # check RI setup
-        ri_sanity_check(self)
-
-        # check dft setup
-        dft_sanity_check(self, 'compute', 'nonlinear')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute', 'nonlinear')
 
         profiler = Profiler({
             'timing': False,
@@ -274,27 +287,25 @@ class QuadraticResponseDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._a_op_key in ['electric_dipole', 'electric_quadrupole']:
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._b_op_key in ['electric_dipole', 'electric_quadrupole']:
                     b_grad[ind] *= -1.0
 
             c_grad = list(c_grad)
             for ind in range(len(c_grad)):
                 c_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r and rr^T for multipole operator
+                # Nonlinear response uses r and rr^T as the multipole operators
                 if self._c_op_key in ['electric_dipole', 'electric_quadrupole']:
                     c_grad[ind] *= -1.0
 
-        # Storing the dipole integral matrices used for the X[2] and
-        # A[2] contractions in MO basis
-        # note: use plain addition instead of sum
+        # The A frequencies, wb + wc (plain addition instead of sum)
         wa = [x[0] + x[1] for x in zip(self.b_frequencies, self.c_frequencies)]
 
         freqpairs = [wl for wl in zip(self.b_frequencies, self.c_frequencies)]
@@ -316,14 +327,16 @@ class QuadraticResponseDriver(NonlinearSolver):
             ABC.update(B)
             ABC.update(C)
 
+            # The property integral matrices in MO basis, used for the X[2] and
+            # A[2] contractions
             X = {
-                # Note: nonliear response uses r for dipole operator
+                # Nonlinear response uses r as the dipole operator
                 'electric_dipole': {
                     'x': 2 * self.ao2mo(mo, dipole_mats[0]) * (-1.0),
                     'y': 2 * self.ao2mo(mo, dipole_mats[1]) * (-1.0),
                     'z': 2 * self.ao2mo(mo, dipole_mats[2]) * (-1.0),
                 },
-                # Note: nonliear response uses rr^T for quadrupole operator
+                # Nonlinear response uses rr^T as the quadrupole operator
                 'electric_quadrupole': {
                     'xx': 2 * self.ao2mo(mo, quadrupole_mats[0]) * (-1.0),
                     'xy': 2 * self.ao2mo(mo, quadrupole_mats[1]) * (-1.0),
@@ -351,9 +364,24 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         else:
             X = None
-            self.comp = None
 
         # Computing the first-order response vectors (3 per frequency)
+
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
+        self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
+
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_quad_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
+        if self.ri_jk and not self._ri_fallback:
+            initialize_ri_jk(self, molecule, ao_basis)
+
         N_drv = ComplexResponseSolver(self.comm, self.ostream)
 
         cpp_keywords = {
@@ -361,7 +389,7 @@ class QuadraticResponseDriver(NonlinearSolver):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
@@ -372,7 +400,8 @@ class QuadraticResponseDriver(NonlinearSolver):
             fpath = fpath.with_name(fpath.stem)
             N_drv.checkpoint_file = str(fpath) + '_qrf.h5'
 
-        N_results = N_drv.compute(molecule, ao_basis, scf_results, ABC)
+        with lend_ri(self, N_drv):
+            N_results = N_drv.compute(molecule, ao_basis, scf_results, ABC)
 
         self._is_converged = N_drv.is_converged
 
@@ -382,8 +411,8 @@ class QuadraticResponseDriver(NonlinearSolver):
         profiler.check_memory_usage('CPP')
 
         quad_dict = self.compute_quad_components(Focks, freqpairs, X, d_a_mo,
-                                                 Nx, self.comp, scf_results,
-                                                 molecule, ao_basis, profiler)
+                                                 Nx, scf_results, molecule,
+                                                 ao_basis, profiler)
 
         valstr = '*** Time spent in quadratic response calculation: '
         valstr += '{:.2f} sec ***'.format(time.time() - start_time)
@@ -393,32 +422,43 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         profiler.end(self.ostream)
 
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
+        self._print_ri_memory_check()
+
+        self._release_freed_memory()
+
         return quad_dict
 
-    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx, track,
+    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx,
                                 scf_results, molecule, ao_basis, profiler):
         """
-        Computes all the relevent terms to compute a general quadratic response function
+        Computes all the relevant terms to compute a general quadratic
+        response function.
 
-        :param freqparis:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            complex response solver.
+        :param freqpairs:
+            A list of all the frequency pairs
         :param X:
-            A dictonary of matricies containing all the property integrals
+            A dictionary of matrices containing all the property integrals
         :param d_a_mo:
             The SCF density in MO basis
         :param Nx:
-            A dictonary containing all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
 
         :return:
-            A dictionary containing all the relevent terms for quadratic response
+            A dictionary of the quadratic response functions and their terms,
+            on the master rank.
         """
 
         if self.rank == mpi_master():
@@ -435,20 +475,30 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         nocc = molecule.number_of_alpha_occupied_orbitals(ao_basis)
 
-        eri_dict = self._init_eri(molecule, ao_basis)
+        eri_dict = self._init_eri(molecule, ao_basis, reuse_ri_jk=True)
 
         dft_dict = self._init_dft(molecule, scf_results)
 
         # computing all compounded first-order densities
-        first_order_dens, second_order_dens = self.get_densities(
+        first_order_dens, second_order_dens, ri_jk_factors = self.get_densities(
             freqpairs, Nx, mo, nocc, norb)
 
         profiler.check_memory_usage('Densities')
 
-        #  computing the compounded first-order Fock matrices
+        fock_profiler = Profiler({
+            'timing': self.timing,
+            'profiling': self.profiling,
+            'memory_profiling': self.memory_profiling,
+            'memory_tracing': self.memory_tracing,
+        })
+
+        # computing the compounded first-order Fock matrices
         fock_dict = self.get_fock_dict(freqpairs, first_order_dens,
                                        second_order_dens, F0, mo, molecule,
-                                       ao_basis, eri_dict, dft_dict)
+                                       ao_basis, eri_dict, dft_dict,
+                                       ri_jk_factors, fock_profiler)
+
+        fock_profiler.end(self.ostream)
 
         profiler.check_memory_usage('Focks')
 
@@ -565,7 +615,7 @@ class QuadraticResponseDriver(NonlinearSolver):
         :param freqpairs:
             A list of the frequencies
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -575,13 +625,23 @@ class QuadraticResponseDriver(NonlinearSolver):
             Number of orbitals
 
         :return:
-            first_order_dens (first-order one-time tranformed compounded
-            densities) and second_order_dens (first-order two-time tranformed
-            compounded densities)
+            first_order_dens (first-order one-time transformed compounded
+            densities), second_order_dens (first-order two-time transformed
+            compounded densities), and the RI-JK factors of the second-order
+            densities (None where they are not used, or away from the master
+            rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
+
+        # The factors of the second-order densities, collected beside them.
+        # None away from the master rank and where the Fock build does not use
+        # RI-JK (_uses_ri_jk()); nothing then reads them.
+        ri_jk_factors = None
+
+        if self.rank == mpi_master() and self._uses_ri_jk():
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for (wb, wc) in freqpairs:
 
@@ -593,14 +653,33 @@ class QuadraticResponseDriver(NonlinearSolver):
                 kb = self.complex_lrvec2mat(Nb, nocc, norb)
                 kc = self.complex_lrvec2mat(Nc, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Db = self.commut_mo_density(kb, nocc)
                 Dc = self.commut_mo_density(kc, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 Dbc = self.commut(kb, Dc) + self.commut(kc, Db)
+
+                # A density of second order is block diagonal in the
+                # orbitals, the occupied block carrying the occupied orbitals on
+                # both sides and the virtual block the virtual ones. The blocks
+                # are taken here, before the transformation to the atomic
+                # orbitals throws the structure away, so that the resolution of
+                # the identity contracts the factors rather than the matrix. The
+                # orbitals are real and only the block is complex, so the real
+                # and the imaginary density are the real and the imaginary block
+                # with the same orbitals on either side of them.
+                if ri_jk_factors is not None:
+                    block_oo = Dbc[:nocc, :nocc]
+                    block_vv = Dbc[nocc:, nocc:]
+                    mo_occ = mo[:, :nocc]
+                    mo_vir = mo[:, nocc:]
+                    for block in (block_oo.real, block_oo.imag):
+                        ri_jk_factors[1].append(np.matmul(mo_occ, block.T))
+                    for block in (block_vv.real, block_vv.imag):
+                        ri_jk_factors[3].append(np.matmul(mo_vir, block.T))
 
                 # density transformation from MO to AO basis
 
@@ -641,7 +720,7 @@ class QuadraticResponseDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_fock_dict(self,
                       wi,
@@ -652,14 +731,18 @@ class QuadraticResponseDriver(NonlinearSolver):
                       molecule,
                       ao_basis,
                       eri_dict,
-                      dft_dict=None):
+                      dft_dict=None,
+                      ri_jk_factors=None,
+                      profiler=None):
         """
         Computes the Fock matrices for a quadratic response function
 
         :param wi:
-            A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+            A list of the frequency pairs
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -672,9 +755,13 @@ class QuadraticResponseDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors of the second-order densities, or None.
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -714,7 +801,9 @@ class QuadraticResponseDriver(NonlinearSolver):
             dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                              'real_and_imag', eri_dict,
                                              dft_dict, first_order_dens,
-                                             second_order_dens, None, 'qrf')
+                                             second_order_dens, None, 'qrf',
+                                             profiler,
+                                             dens_factors=ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -737,22 +826,22 @@ class QuadraticResponseDriver(NonlinearSolver):
         Contracts E[3]
 
         :param wi:
-            A list of freqs
+            A list of the frequency pairs
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of
-            response solver
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for QRF
+            A dictionary of the E[3] contractions for each B frequency, on the
+            master rank
         """
 
         e3vec = {}
@@ -802,14 +891,13 @@ class QuadraticResponseDriver(NonlinearSolver):
 
         :param label:
             The label
-        :param freq:
-            The frequency
         :param value:
             The complex value
         :param width:
             The width for the output
         """
 
-        w_str = '{:<9s} {:20.8f} {:20.8f}j'.format(label, value.real,
-                                                   value.imag)
+        w_str = '{:<9s}'.format(label)
+        w_str += format_float(value.real, 21, 8)
+        w_str += format_float(value.imag, 21, 8) + 'j'
         self.ostream.print_header(w_str.ljust(width))

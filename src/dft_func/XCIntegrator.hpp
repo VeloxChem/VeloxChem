@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -35,10 +35,11 @@
 
 #include <array>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "AODensityMatrix.hpp"
 #include "AOKohnShamMatrix.hpp"
-#include "Dense4DTensor.hpp"
 #include "DenseMatrix.hpp"
 #include "GridBox.hpp"
 #include "GtoBlock.hpp"
@@ -47,7 +48,6 @@
 #include "Molecule.hpp"
 #include "MultiTimer.hpp"
 #include "XCFunctional.hpp"
-#include "XCPairDensityFunctional.hpp"
 
 /**
  Class CXCIntegrator implements XC integrator.
@@ -65,6 +65,20 @@ class CXCIntegrator
      Creates an XC integrator object.
      */
     CXCIntegrator();
+
+    /// @brief Sets the value a basis function has to reach over a box of the grid to
+    /// be kept for it.
+    /// @param threshold The threshold.
+    auto setScreeningThresholdForGTOValues(const double threshold) -> void
+    {
+        _screeningThresholdForGTOValues = threshold;
+    }
+
+    /// @brief Gets the value a basis function has to reach to be kept.
+    auto getScreeningThresholdForGTOValues() const -> double
+    {
+        return _screeningThresholdForGTOValues;
+    }
 
     /**
      Integrates first-order exchange-correlation functional contribution to AO
@@ -240,31 +254,42 @@ class CXCIntegrator
                              const CXCFunctional&    fvxc,
                              const std::string&      cubeMode) const -> void;
 
-    /**
-     Integrates first-order pair-density functional contribution to AO
-     Fock matrix and MO "Q-matrix".
+    /// @brief Gets the numbers of basis functions the largest boxes of this rank's
+    /// share of the grid keep in the exchange-correlation part of response Fock
+    /// matrices (integrateFxcFock, integrateKxcFock, integrateKxcLxcFock).
+    /// @param molecule The molecule.
+    /// @param basis The molecular basis.
+    /// @param molecularGrid The molecular grid, with this rank's boxes.
+    /// @param fvxc The exchange-correlation functional, LDA, GGA or meta-GGA.
+    /// @param count The number of boxes to report.
+    /// @return The counts of the count boxes that keep the most functions, largest
+    /// first; fewer where this rank has fewer boxes, none where the grid is not
+    /// partitioned into boxes.
+    auto getLargestBoxAOCountsForResponseFockXC(const CMolecule&       molecule,
+                                                const CMolecularBasis& basis,
+                                                const CMolecularGrid&  molecularGrid,
+                                                const CXCFunctional&   fvxc,
+                                                const int              count) const -> std::vector<int>;
 
-     @param aoFockMatrix the AO Fock matrix.
-     @param tensorWxc the MO Two-body energy gradient term.
-     @param molecule the molecule.
-     @param basis the molecular basis.
-     @param densityMatrixPointer the pointer to AO density matrix.
-     @param twoBodyDensityMatrix the MO two-body active density matrix.
-     @param activeMOs the active molecular orbitals.
-     @param molecularGrid the molecular grid.
-     @param fvxc exchange-correlation functional.
-     @param rs_omega range-separation parameter.
-     */
-    auto integrateVxcPDFT(CAOKohnShamMatrix&                  aoFockMatrix,
-                          CDense4DTensor&                     tensorWxc,
-                          const CMolecule&                    molecule,
-                          const CMolecularBasis&              basis,
-                          const double*                       densityMatrixPointer,
-                          const CDenseMatrix&                 twoBodyDensityMatrix,
-                          const CDenseMatrix&                 activeMOs,
-                          const CMolecularGrid&               molecularGrid,
-                          const CXCPairDensityFunctional&     fvxc,
-                          const double                        rs_omega) const -> void;
+    /// @brief Gets the numbers of basis functions and of grid points of the
+    /// largest boxes of this rank's share of the grid, as the
+    /// exchange-correlation part of response Fock matrices keeps them
+    /// (integrateFxcFock, integrateKxcFock, integrateKxcLxcFock).
+    /// @param molecule The molecule.
+    /// @param basis The molecular basis.
+    /// @param molecularGrid The molecular grid, with this rank's boxes.
+    /// @param fvxc The exchange-correlation functional, LDA, GGA or meta-GGA.
+    /// @param count The number of boxes to report.
+    /// @return The (functions, points) of the count boxes that keep the most
+    /// functions, in the order of getLargestBoxAOCountsForResponseFockXC (most
+    /// functions first; of boxes that keep as many, the one with more points
+    /// first); fewer where this rank has fewer boxes, none where the grid is
+    /// not partitioned into boxes.
+    auto getLargestBoxesForResponseFockXC(const CMolecule&       molecule,
+                                          const CMolecularBasis& basis,
+                                          const CMolecularGrid&  molecularGrid,
+                                          const CXCFunctional&   fvxc,
+                                          const int              count) const -> std::vector<std::pair<int, int>>;
 
     /**
      Computes GTOs values on grid points.

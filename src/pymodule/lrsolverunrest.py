@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -38,7 +38,7 @@ from .profiler import Profiler
 from .distributedarray import DistributedArray
 from .lrsolverbase import LinearResponseSolverBase
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           ri_sanity_check, dft_sanity_check, pe_sanity_check,
+                           dft_and_ri_sanity_check, pe_sanity_check,
                            solvation_model_sanity_check, gostshyp_sanity_check,
                            environment_compatibility_sanity_check)
 from .errorhandler import assert_msg_critical
@@ -50,7 +50,7 @@ from .resultsio import (clear_group_in_hdf5, write_rsp_full_solution_to_hdf5,
 
 class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
     """
-    Implements linear response solver.
+    Implements linear response solver for an unrestricted reference.
 
     # vlxtag: UHF, Polarizability, LR
     # vlxtag: UKS, Polarizability, LR
@@ -66,6 +66,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         - b_operator: The B operator.
         - b_components: Cartesian components of the B operator.
         - frequencies: The frequencies.
+        - property: The linear response property (polarizability), None for
+          none; set_lr_property sets the operators from it.
     """
 
     def compute(self, molecule, basis, scf_results, v_grad=None):
@@ -79,13 +81,13 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param v_grad:
-            The gradients on the right-hand side. If not provided, v_grad will
-            be computed for the B operator.
+            Not supported for an unrestricted reference; None computes the
+            right-hand sides for the B operator.
 
         :return:
-            A dictionary containing response functions, solutions and a
-            dictionary containing solutions and kappa values when called from
-            a non-linear response module.
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions and solutions; on the other ranks,
+            the solutions only. An empty dictionary if not converged.
         """
 
         if self.norm_thresh is None:
@@ -114,11 +116,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         if self.filename is not None and self.checkpoint_file is None:
             self.checkpoint_file = f'{self.filename}_rsp.h5'
 
-        # check RI setup
-        ri_sanity_check(self)
-
-        # check dft setup
-        dft_sanity_check(self, 'compute')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute')
 
         # check pe setup
         pe_sanity_check(self, molecule=molecule)
@@ -183,18 +182,13 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         # GOSTSHYP information
         self._init_gostshyp(molecule, basis, scf_results)
 
-        # TODO: enable PE
-        assert_msg_critical(
-            not self._pe, f'{type(self).__name__}: ' +
-            'not yet implemented for polarizable embedding')
-
         # right-hand side (gradient)
         if self.rank == mpi_master():
             self.has_external_rhs = (v_grad is not None)
         self.has_external_rhs = self.comm.bcast(self.has_external_rhs,
                                                 root=mpi_master())
 
-        # For now, 'has_external_rhs' is not supported for unrestricted case.
+        # an external right-hand side is not supported here
         assert_msg_critical(
             not self.has_external_rhs,
             f'{type(self).__name__}: ' + 'not implemented for external rhs')
@@ -215,7 +209,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                              scf_results,
                                              spin='beta')
 
-            # for unrestricted
+            # get_prop_grad includes the factor sqrt(2) of a restricted
+            # reference; one spin has none
             b_grad_alpha /= sqrt_2
             b_grad_beta /= sqrt_2
 
@@ -290,9 +285,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive (and also `self.has_external_rhs` for
-            # LR solver)
+            # A restart with additional frequencies is handled only without
+            # nonlinear and without an external right-hand side.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not (self.nonlinear or
@@ -365,21 +359,28 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
 
                     dist_grad.update(extra_dist_grad)
 
+                    # projected onto the complement of the subspace restored
+                    # from the checkpoint; nothing may be left when it already
+                    # contains the guesses
                     bger, bung = self._setup_trials(extra_dist_grad,
-                                                    extra_precond)
+                                                    extra_precond,
+                                                    self._dist_bger,
+                                                    self._dist_bung,
+                                                    allow_empty=True)
 
-                    profiler.set_timing_key('Preparation')
+                    if self._get_num_trial_vectors(bger, bung) > 0:
+                        profiler.set_timing_key('Preparation')
 
-                    self._e2n_half_size(bger,
-                                        bung,
-                                        molecule,
-                                        basis,
-                                        scf_results,
-                                        eri_dict,
-                                        dft_dict,
-                                        pe_dict,
-                                        profiler,
-                                        method_type='unrestricted')
+                        self._e2n_half_size(bger,
+                                            bung,
+                                            molecule,
+                                            basis,
+                                            scf_results,
+                                            eri_dict,
+                                            dft_dict,
+                                            pe_dict,
+                                            profiler,
+                                            method_type='unrestricted')
 
         # generate initial guess from scratch
         else:
@@ -564,11 +565,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
 
             profiler.stop_timer('Orthonorm.')
 
-            if self.rank == mpi_master():
-                n_new_trials = new_trials_ger.shape(1) + new_trials_ung.shape(1)
-            else:
-                n_new_trials = None
-            n_new_trials = self.comm.bcast(n_new_trials, root=mpi_master())
+            n_new_trials = self._get_num_trial_vectors(new_trials_ger,
+                                                       new_trials_ung)
 
             if iter_per_trial_in_hours is not None:
                 next_iter_in_hours = iter_per_trial_in_hours * n_new_trials
@@ -611,11 +609,14 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
 
         profiler.check_memory_usage('End of LR solver')
         profiler.print_memory_usage(self.ostream)
+        self._print_ri_memory_check()
 
         self._dist_bger = None
         self._dist_bung = None
         self._dist_e2bger = None
         self._dist_e2bung = None
+
+        self._release_freed_memory()
 
         # calculate response functions
         if not self.has_external_rhs:
@@ -632,7 +633,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                              scf_results,
                                              spin='beta')
 
-            # for unrestricted
+            # get_prop_grad includes the factor sqrt(2) of a restricted
+            # reference; one spin has none
             a_grad_alpha /= sqrt_2
             a_grad_beta /= sqrt_2
 
@@ -643,6 +645,8 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                             self.a_components, a_grad_alpha, a_grad_beta)
                     }
                     rsp_funcs = {}
+
+                    solutions_write_time = 0.0
 
                     # final h5 file for response solutions
                     if self.filename is not None:
@@ -673,21 +677,24 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
                                 -1.0) * (np.dot(v_op_a[aop][0], x_alpha) +
                                          np.dot(v_op_a[aop][1], x_beta))
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
                         # write solutions to h5 file
                         if (self.save_solutions and final_h5_fname is not None):
+                            write_t0 = tm.time()
                             write_rsp_full_solution_to_hdf5(
                                 final_h5_fname, x, op_w_ind, len(solutions))
+                            solutions_write_time += tm.time() - write_t0
 
                 if self.rank == mpi_master():
                     # print information about h5 file for response solutions
                     if (self.save_solutions and final_h5_fname is not None):
                         self.ostream.print_info(
                             'Response solution vectors written to file: ' +
-                            final_h5_fname)
+                            f'{final_h5_fname} ' +
+                            f'(took {solutions_write_time:.2f} sec).')
                         self.ostream.print_blank()
                         self.ostream.flush()
 
@@ -744,9 +751,9 @@ class LinearResponseUnrestrictedSolver(LinearResponseSolverBase):
         Constructs the preconditioners.
 
         :param orb_ene:
-            The orbital energies.
+            The alpha and beta orbital energies.
         :param nocc:
-            The number of doubly occupied orbitals.
+            The numbers of alpha and beta occupied orbitals.
         :param norb:
             The number of orbitals.
         :param w:

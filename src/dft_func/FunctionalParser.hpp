@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "XCFunctional.hpp"
-#include "XCPairDensityFunctional.hpp"
 
 namespace vxcfuncs {  // vxcfuncs namespace
 
@@ -56,13 +55,6 @@ std::vector<std::string> getAvailableFunctionals();
  @return the exchange-correlation functional object.
  */
 CXCFunctional getExchangeCorrelationFunctional(const std::string &xcLabel);
-
-/**
- Gets labels of available pair-density exchange-correlation functional components.
-
- @return a vector of labels of available exchange-correlation functional components.
- */
-std::vector<std::string> getAvailablePairDensityFunctionals();
 
 }  // namespace vxcfuncs
 

@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -37,6 +37,8 @@ import time
 import sys
 
 from .veloxchemlib import mpi_master
+from .riresponse import lend_ri
+from .rijkresponse import ri_jk_general_factors
 from .outputstream import OutputStream
 from .distributedarray import DistributedArray
 from .cppsolver import ComplexResponseSolver
@@ -77,7 +79,7 @@ class TpaFullDriver(TpaDriverBase):
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings for TPA
+        Updates response and method settings for TPA.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -89,6 +91,16 @@ class TpaFullDriver(TpaDriverBase):
             method_dict = {}
 
         super().update_settings(rsp_dict, method_dict)
+
+    def _get_nonlinear_fock_modes(self):
+        """
+        Gets the modes of the nonlinear Fock builds this driver makes.
+
+        :return:
+            A tuple of modes.
+        """
+
+        return ('tpa', 'tpa_ii')
 
     def _get_tpa_type(self):
         """
@@ -110,7 +122,7 @@ class TpaFullDriver(TpaDriverBase):
         :param wi:
             A list of the frequencies
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -120,12 +132,30 @@ class TpaFullDriver(TpaDriverBase):
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-, two- and three-time transformed compounded densities,
+            as distributed arrays, and the RI-JK factors of the two- and
+            three-time ones (None where they are not used, or away from the
+            master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
         distributed_density_3 = None
+
+        # The factors of the two orders which reach the Fock build, kept
+        # apart as lists of the occupied and the virtual right factor.
+        ri_jk_factors = None
+
+        if self.rank == mpi_master() and self._uses_ri_jk():
+            # The shared halves are kept with the right factors rather than
+            # formed again where they are used, so the two cannot be built from
+            # different orbitals.
+            ri_jk_factors = {
+                'left_occ': mo[:, :nocc],
+                'left_vir': mo[:, nocc:],
+                'second': ([], []),
+                'third': ([], []),
+            }
 
         one_third = 1.0 / 3.0
 
@@ -145,7 +175,7 @@ class TpaFullDriver(TpaDriverBase):
                 ky_ = -ky.conj().T  # kX['Nc'][('y', -w)].T
                 kz_ = -kz.conj().T  # kX['Nc'][('z', -w)].T
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 Dx = self.commut_mo_density(kx, nocc)
                 Dy = self.commut_mo_density(ky, nocc)
@@ -155,7 +185,7 @@ class TpaFullDriver(TpaDriverBase):
                 Dy_ = self.commut_mo_density(ky_, nocc)
                 Dz_ = self.commut_mo_density(kz_, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 # σ terms #
 
@@ -190,7 +220,7 @@ class TpaFullDriver(TpaDriverBase):
                 D_lamtau_yz = 6 * (self.commut(ky_, Dz) + self.commut(kz_, Dy))
                 D_lamtau_yz += 6 * (self.commut(ky, Dz_) + self.commut(kz, Dy_))
 
-                # Create first order three indexed Densities #
+                # create the first-order three-indexed densities
 
                 D_lam_sig_tau_x = (self.commut(kx_, one_third * D_sig_xx) +
                                    self.commut(ky_, one_third * D_sig_xy) +
@@ -215,6 +245,31 @@ class TpaFullDriver(TpaDriverBase):
                 D_lam_sig_tau_z += (self.commut(kx, one_third * D_lamtau_xz) +
                                     self.commut(ky, one_third * D_lamtau_yz) +
                                     self.commut(kz, one_third * D_lamtau_zz))
+
+                # The factors, taken before the transformation to the
+                # atomic orbitals and in the order the columns are laid out
+                # below. The two orders are collected apart because the array of
+                # each is cut with a stride of its own where there is a
+                # functional, and laid end to end where there is not, which is
+                # the order they are joined in at the call.
+                if ri_jk_factors is not None:
+                    for name, mat in (('second', D_sig_xx), ('second', D_sig_yy),
+                                      ('second', D_sig_zz), ('second', D_sig_xy),
+                                      ('second', D_sig_xz), ('second', D_sig_yz),
+                                      ('second', D_lamtau_xx),
+                                      ('second', D_lamtau_yy),
+                                      ('second', D_lamtau_zz),
+                                      ('second', D_lamtau_xy),
+                                      ('second', D_lamtau_xz),
+                                      ('second', D_lamtau_yz),
+                                      ('third', D_lam_sig_tau_x),
+                                      ('third', D_lam_sig_tau_y),
+                                      ('third', D_lam_sig_tau_z)):
+                        for part in (np.real, np.imag):
+                            ra, rb = ri_jk_general_factors(
+                                mo, nocc, part(mat))
+                            ri_jk_factors[name][0].append(ra)
+                            ri_jk_factors[name][1].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -330,19 +385,24 @@ class TpaFullDriver(TpaDriverBase):
             else:
                 distributed_density_3.append(dist_den_3_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2, distributed_density_3
+        return (distributed_density_1, distributed_density_2,
+                distributed_density_3, ri_jk_factors)
 
     def get_fock_dict(self, wi, density_list1, density_list2, density_list3,
                       F0_a, mo, molecule, ao_basis, eri_dict, dft_dict,
-                      profiler):
+                      ri_jk_factors, profiler):
         """
         Computes the compounded Fock matrices F^{σ},F^{λ+τ},F^{σλτ} used for the
         isotropic cubic response function
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
+        :param density_list3:
+            The three-time transformed compounded densities
         :param F0_a:
             The Fock matrix in MO basis
         :param mo:
@@ -355,9 +415,13 @@ class TpaFullDriver(TpaDriverBase):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order Fock-matrices
+            A dictionary of compounded first-order Fock matrices
         """
 
         if self.rank == mpi_master():
@@ -403,21 +467,51 @@ class TpaFullDriver(TpaDriverBase):
             time_start_fock = time.time()
 
             if self._dft:
+                # Two arrays, each cut with a stride of its own, so the
+                # factors go as the two sets they were collected as.
+                split = None
+
+                if ri_jk_factors is not None:
+                    split = {
+                        'second': (ri_jk_factors['left_occ'],
+                                   ri_jk_factors['second'][0],
+                                   ri_jk_factors['left_vir'],
+                                   ri_jk_factors['second'][1]),
+                        'third': (ri_jk_factors['left_occ'],
+                                  ri_jk_factors['third'][0],
+                                  ri_jk_factors['left_vir'],
+                                  ri_jk_factors['third'][1]),
+                    }
+
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real_and_imag', eri_dict,
                                                  dft_dict, density_list1,
                                                  density_list2, density_list3,
-                                                 'tpa', profiler)
+                                                 'tpa', profiler,
+                                                 dens_factors=split)
             else:
                 density_list_23 = DistributedArray(density_list2.data,
                                                    self.comm,
                                                    distribute=False)
                 density_list_23.append(density_list3, axis=1)
+
+                # One array of the two orders laid end to end, cut with one
+                # stride, so the factors are one set joined in the same order.
+                joined = None
+
+                if ri_jk_factors is not None:
+                    joined = (ri_jk_factors['left_occ'],
+                              ri_jk_factors['second'][0] +
+                              ri_jk_factors['third'][0],
+                              ri_jk_factors['left_vir'],
+                              ri_jk_factors['second'][1] +
+                              ri_jk_factors['third'][1])
+
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real_and_imag', eri_dict,
                                                  None, None, None,
                                                  density_list_23, 'tpa',
-                                                 profiler)
+                                                 profiler, dens_factors=joined)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -448,14 +542,14 @@ class TpaFullDriver(TpaDriverBase):
         :param Nx:
             A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from fock_dict
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[4] tensors for the isotropic cubic
+            A dictionary of compounded E[4] tensors for the isotropic cubic
             response function for TPA
         """
 
@@ -517,13 +611,13 @@ class TpaFullDriver(TpaDriverBase):
             ky_ = -ky.conj().T  # kX['Nc'][('y', -w)].T
             kz_ = -kz.conj().T  # kX['Nc'][('z', -w)].T
 
-            # computes all the compounded Φ_αβ, see article, where small phi
+            # computes all the compounded Φ_αβ (see the article printed by _print_reference), where small phi
             # here is defined as:
             #   φ(κa,κb,Fb,F0) = [κa,[κb,F0]+3Fb]
             #   Φ_αα^σ = φ(κα,κα,Fα,F0) + φ(κα,κα,Fα,F0) +
             #            Σ_{ρ}^{x,y,z}[φ(κρ,κρ,Fρ,F0)] (for α=β)
             #   Φ_αβ^σ = φ(κa,κa,Fb,F0) + φ(κb,κb,Fb,F0) (for α≠β)
-            # For the Φ_{αβ}^{λ+τ} component see article.
+            # For the Φ_{αβ}^{λ+τ} component, see the article printed by _print_reference.
 
             Pxx = self.phi(kx, kx, Fx, F0)
             Pyy = self.phi(ky, ky, Fy, F0)
@@ -562,9 +656,9 @@ class TpaFullDriver(TpaDriverBase):
                 self.phi(ky_, kz, Fz, F0) + self.phi(kz, ky_, Fy_, F0) +
                 self.phi(ky, kz_, Fz_, F0) + self.phi(kz_, ky, Fy, F0))
 
-            # Computess all the elements of the Fock vector formed from the
+            # Computes all the elements of the Fock vector formed from the
             # E[4] contraction as E[4]NxNyNz = [f_{is} // f_{si}], for the
-            # isotropic case, as derived in the article
+            # isotropic case (see the article printed by _print_reference)
             # The elements of f_{is} for each spatial component α is given by
             # an expression of the form
             # f_α = Σ_{β}^{x,y,z} [κ_{β}^{ω},Φ_{αβ}^{λ+τ}+f_{αβ}^{λ+τ}] +
@@ -633,23 +727,23 @@ class TpaFullDriver(TpaDriverBase):
         :param X:
             Dipole integrals
         :param fock_dict:
-            A dictonary containing all the Fock matricies
+            A dictionary containing all the Fock matrices
         :param Nx:
-            A dictonary containg all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The number of total orbitals
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-            A dictonary of Fock matrices from the subspace,second-order
-            response vectors and second-order response matrices
+            The second-order response vectors and their Fock matrices, from
+            the second complex response solver
         """
 
         # Get second-order gradients
@@ -657,7 +751,7 @@ class TpaFullDriver(TpaDriverBase):
 
         # Frequencies to compute
         if self.rank == mpi_master():
-            # note: use plain addition instead of sum
+            # plain addition instead of sum
             freq = tuple([0.0] + [x[0] + x[1] for x in zip(w, w)])
         else:
             freq = None
@@ -671,7 +765,7 @@ class TpaFullDriver(TpaDriverBase):
             'max_iter', 'eri_thresh', 'timing', 'memory_profiling',
             'batch_size', 'restart', 'xcfun', 'grid_level', 'potfile',
             'electric_field', 'program_end_time', '_debug', '_block_size_factor',
-            'ri_coulomb'
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         }
 
         for key in cpp_keywords:
@@ -682,10 +776,11 @@ class TpaFullDriver(TpaDriverBase):
             fpath = fpath.with_name(fpath.stem)
             N_total_drv.checkpoint_file = str(fpath) + '_tpa_2_full.h5'
 
-        # commutpute second-order response vectors
+        # compute second-order response vectors
 
-        N_total_results = N_total_drv.compute(molecule, ao_basis, scf_results,
-                                              xy_dict)
+        with lend_ri(self, N_total_drv):
+            N_total_results = N_total_drv.compute(
+                molecule, ao_basis, scf_results, xy_dict)
 
         self._is_converged = (self._is_converged and N_total_drv.is_converged)
 
@@ -706,9 +801,9 @@ class TpaFullDriver(TpaDriverBase):
         :param wi:
             A list of the frequencies
         :param Fock:
-            A dictonary containing all the Fock matricies
+            A dictionary containing all the Fock matrices
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param nocc:
             The number of occupied orbitals
@@ -716,7 +811,7 @@ class TpaFullDriver(TpaDriverBase):
             The number of total orbitals
 
         :return:
-            A dictonary of compounded gradient vectors
+            A dictionary of compounded gradient vectors
         """
 
         xy_dict = {}
@@ -900,7 +995,7 @@ class TpaFullDriver(TpaDriverBase):
         :param wi:
             A list of the frequencies
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param Nxy:
             A dict of the two index response vectors in distributed form
@@ -912,11 +1007,21 @@ class TpaFullDriver(TpaDriverBase):
             Number of orbitals
 
         :return:
-            A list of tranformed compounded densities
+            The one-time and two-time transformed compounded densities, as
+            distributed arrays, and the RI-JK factors of the two-time ones
+            (None where they are not used, or away from the master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
+
+        # The factors of the densities which reach the Fock build. Only the
+        # two-time perturbed ones are built from here, so this is the one set of
+        # the general shape and not the two of the pass before.
+        ri_jk_factors = None
+
+        if self.rank == mpi_master() and self._uses_ri_jk():
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for w in wi:
 
@@ -974,7 +1079,7 @@ class TpaFullDriver(TpaDriverBase):
                 ky_ = -ky.conj().T  # kX['Nc'][('y', -w)].T
                 kz_ = -kz.conj().T  # kX['Nc'][('z', -w)].T
 
-                # SIGMA contributiatons #
+                # SIGMA contributions #
                 Dc_x = self.commut_mo_density(kx_, nocc)
                 Dc_y = self.commut_mo_density(ky_, nocc)
                 Dc_z = self.commut_mo_density(kz_, nocc)
@@ -987,7 +1092,7 @@ class TpaFullDriver(TpaDriverBase):
                 D_sig_xz = self.commut_mo_density(k_sig_xz, nocc)
                 D_sig_yz = self.commut_mo_density(k_sig_yz, nocc)
 
-                # LAM + TAU contributiatons #
+                # LAM + TAU contributions #
                 Db_x = self.commut_mo_density(kx, nocc)
                 Db_y = self.commut_mo_density(ky, nocc)
                 Db_z = self.commut_mo_density(kz, nocc)
@@ -1055,6 +1160,18 @@ class TpaFullDriver(TpaDriverBase):
 
                 Dz += self.commut(kz, D_lamtau_zz)
                 Dz += self.commut(k_lamtau_zz, Db_z)
+
+                # The factors, taken before the transformation to the
+                # atomic orbitals and in the order the columns are laid out
+                # below. The first-order densities beside them are there for the
+                # quadrature alone and no Fock matrix is asked of them.
+                if ri_jk_factors is not None:
+                    for mat in (Dx, Dy, Dz):
+                        for part in (np.real, np.imag):
+                            ra, rb = ri_jk_general_factors(
+                                mo, nocc, part(mat))
+                            ri_jk_factors[1].append(ra)
+                            ri_jk_factors[3].append(rb)
 
                 # density transformation from MO to AO basis
 
@@ -1154,18 +1271,21 @@ class TpaFullDriver(TpaDriverBase):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_fock_dict_II(self, wi, density_list1, density_list2, mo, molecule,
-                         ao_basis, eri_dict, dft_dict, profiler):
+                         ao_basis, eri_dict, dft_dict, ri_jk_factors,
+                         profiler):
         """
         Computes the compounded second-order Fock matrices used for the
         isotropic cubic response function
 
         :param wi:
             A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+        :param density_list1:
+            The one-time transformed compounded densities
+        :param density_list2:
+            The two-time transformed compounded densities
         :param mo:
             A matrix containing the MO coefficients
         :param molecule:
@@ -1176,15 +1296,19 @@ class TpaFullDriver(TpaDriverBase):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities_II, or None.
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded second-order Fock-matrices
+            A dictionary of compounded second-order Fock matrices
         """
 
         if self.rank == mpi_master():
             self._print_fock_header()
 
-        # generate key-frequency paris
+        # generate key-frequency pairs
 
         key_freq_pairs = []
         for w in wi:
@@ -1215,16 +1339,15 @@ class TpaFullDriver(TpaDriverBase):
             time_start_fock = time.time()
 
             if self._dft:
-                dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
-                                                 'real_and_imag', eri_dict,
-                                                 dft_dict, density_list1,
-                                                 density_list2, None, 'tpa_ii',
-                                                 profiler)
+                dist_focks = self._comp_nlr_fock(
+                    mo, molecule, ao_basis, 'real_and_imag', eri_dict, dft_dict,
+                    density_list1, density_list2, None, 'tpa_ii', profiler,
+                    dens_factors=ri_jk_factors)
             else:
-                dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
-                                                 'real_and_imag', eri_dict,
-                                                 None, None, density_list2,
-                                                 None, 'tpa_ii', profiler)
+                dist_focks = self._comp_nlr_fock(
+                    mo, molecule, ao_basis, 'real_and_imag', eri_dict, None,
+                    None, density_list2, None, 'tpa_ii', profiler,
+                    dens_factors=ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -1255,16 +1378,16 @@ class TpaFullDriver(TpaDriverBase):
         :param Nxy:
             A dict of the two index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from fock_dict_two
+            A dictionary of transformed Fock matrices from fock_dict_two
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
+            A dictionary of compounded E[3] tensors for the isotropic cubic
             response function for TPA
         """
 
@@ -1454,11 +1577,11 @@ class TpaFullDriver(TpaDriverBase):
             A list that contains information about what γ components that are
             to be computed and which freqs
         :param X:
-            A dictonray with all the property integral matricies
+            A dictionary with all the property integral matrices
         :param Nx:
-            A dictonary with all the respone vectors in distributed form
+            A dictionary with all the response vectors in distributed form
         :param Nxy:
-            A dictonary containing all the two-index response vectors in
+            A dictionary containing all the two-index response vectors in
             distributed form
         :param da:
             The SCF density matrix in MO basis
@@ -1468,7 +1591,7 @@ class TpaFullDriver(TpaDriverBase):
             The total number of orbitals
 
         :return:
-            A dictonary of final X[2],A[2] contraction values
+            A dictionary of final X[2],A[2] contraction values
         """
 
         na_a3_nx_ny_dict = {}
@@ -1667,17 +1790,17 @@ class TpaFullDriver(TpaDriverBase):
     def get_t4(self, wi, e4_dict, Nx, track, da, nocc, norb):
         """
         Computes the contraction of the E[4] tensor with that of the S[4] and
-        R[4] tensors to return the contraction of T[4] as a dictonary of
+        R[4] tensors to return the contraction of T[4] as a dictionary of
         vectors. T[4]NxNyNz = (E^[4]-ω_1S^[4]-ω_1S^[4]-ω_3S^[4]-γiR^[4])
 
         :param wi:
             A list of all the freqs
         :param e4_dict:
-            A dictonary of all the E[4] contraction
+            A dictionary of all the E[4] contraction
         :param Nx:
-            A dictonray containng all the response vectors in distributed form
+            A dictionary containing all the response vectors in distributed form
         :param track:
-            A list containg information about all the γ components that are to
+            A list containing information about all the γ components that are to
             be computed
         :param da:
             The SCF density matrix in MO basis
@@ -1687,7 +1810,7 @@ class TpaFullDriver(TpaDriverBase):
             The total number of orbitals
 
         :return:
-            A dictonary of final T[4] contraction values
+            A dictionary of final T[4] contraction values
         """
 
         T4 = {}
@@ -1738,7 +1861,7 @@ class TpaFullDriver(TpaDriverBase):
             The number of total orbitals
 
         :return:
-            A dictonary of final S[4] contraction values
+            A dictionary of final S[4] contraction values
         """
 
         S4 = {}

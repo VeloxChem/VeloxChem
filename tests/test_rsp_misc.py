@@ -2,6 +2,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 from veloxchem.veloxchemlib import mpi_master
 from veloxchem.molecule import Molecule
@@ -15,7 +16,10 @@ from veloxchem.c6driver import C6Driver
 from veloxchem.lreigensolver import LinearResponseEigenSolver
 from veloxchem.tdaeigensolver import TdaEigenSolver
 from veloxchem.lrsolverunrest import LinearResponseUnrestrictedSolver
-from veloxchem.inputparser import (unparse_input, read_unparsed_input_from_hdf5)
+from veloxchem.quadraticresponsedriver import QuadraticResponseDriver
+from veloxchem.outputstream import OutputStream
+from veloxchem.inputparser import (unparse_input, read_unparsed_input_from_hdf5,
+                                   write_unparsed_input_to_hdf5)
 
 
 def _get_restricted_water():
@@ -48,31 +52,55 @@ def _get_unrestricted_water_cation():
     return molecule, basis
 
 
-def _run_restricted_scf(molecule, basis):
+def _run_restricted_scf(molecule, basis, *, ri):
 
     scf_drv = ScfRestrictedDriver()
+    scf_drv.ri = ri
     scf_drv.ostream.mute()
 
-    return scf_drv.compute(molecule, basis)
+    scf_results = scf_drv.compute(molecule, basis)
+
+    if scf_drv.rank == mpi_master():
+        if ri:
+            assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+            assert not scf_results['ri_fallback']
+
+    return scf_results
 
 
-def _run_unrestricted_scf(molecule, basis):
+def _run_unrestricted_scf(molecule, basis, *, ri):
 
     scf_drv = ScfUnrestrictedDriver()
+    scf_drv.ri = ri
     scf_drv.ostream.mute()
 
-    return scf_drv.compute(molecule, basis)
+    scf_results = scf_drv.compute(molecule, basis)
+
+    if scf_drv.rank == mpi_master():
+        if ri:
+            assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+            assert not scf_results['ri_fallback']
+
+    return scf_results
 
 
-def _run_restarted_restricted_scf(molecule, basis, filename):
+def _run_restarted_restricted_scf(molecule, basis, filename, *, ri):
 
     scf_drv = ScfRestrictedDriver()
+    scf_drv.ri = ri
     scf_drv.ostream.mute()
     scf_drv.filename = filename
     scf_drv.compute(molecule, basis)
     scf_drv.restart = True
 
-    return scf_drv.compute(molecule, basis)
+    scf_results = scf_drv.compute(molecule, basis)
+
+    if scf_drv.rank == mpi_master():
+        if ri:
+            assert scf_results['ri_jk'] or scf_results['ri_coulomb']
+            assert not scf_results['ri_fallback']
+
+    return scf_results
 
 
 def _configure_lr(driver, filename):
@@ -200,12 +228,13 @@ def _bcast_path_string(comm, path_string):
         (TdaEigenSolver, _configure_tda, _compare_eigen_results),
     ],
 )
+@pytest.mark.parametrize('ri', [False, True])
 def test_restricted_response_settings_roundtrip(tmp_path, solver_cls,
                                                 configure_solver,
-                                                compare_results):
+                                                compare_results, ri):
 
     molecule, basis = _get_restricted_water()
-    scf_results = _run_restricted_scf(molecule, basis)
+    scf_results = _run_restricted_scf(molecule, basis, ri=ri)
 
     driver = solver_cls()
     driver.ostream.mute()
@@ -301,10 +330,11 @@ def test_restricted_response_settings_roundtrip(tmp_path, solver_cls,
 
 
 @pytest.mark.solvers
-def test_unrestricted_response_settings_roundtrip(tmp_path):
+@pytest.mark.parametrize('ri', [False, True])
+def test_unrestricted_response_settings_roundtrip(tmp_path, ri):
 
     molecule, basis = _get_unrestricted_water_cation()
-    scf_results = _run_unrestricted_scf(molecule, basis)
+    scf_results = _run_unrestricted_scf(molecule, basis, ri=ri)
 
     driver = LinearResponseUnrestrictedSolver()
     driver.ostream.mute()
@@ -400,7 +430,8 @@ def test_unrestricted_response_settings_roundtrip(tmp_path):
 
 
 @pytest.mark.solvers
-def test_match_settings_rejects_restart_with_mismatched_settings(tmp_path):
+@pytest.mark.parametrize('ri', [False, True])
+def test_match_settings_rejects_restart_with_mismatched_settings(tmp_path, ri):
 
     molecule, basis = _get_restricted_water()
 
@@ -409,7 +440,10 @@ def test_match_settings_rejects_restart_with_mismatched_settings(tmp_path):
 
     filename = _bcast_path_string(reference_drv.comm,
                                   str(tmp_path / 'lr_match_settings'))
-    scf_results = _run_restarted_restricted_scf(molecule, basis, filename)
+    scf_results = _run_restarted_restricted_scf(molecule,
+                                                basis,
+                                                filename,
+                                                ri=ri)
     reference_scf_results = dict(scf_results)
     reference_scf_results['filename'] = filename
 
@@ -436,7 +470,8 @@ def test_match_settings_rejects_restart_with_mismatched_settings(tmp_path):
 
 
 @pytest.mark.solvers
-def test_match_settings_allows_restart_without_settings_groups(tmp_path):
+@pytest.mark.parametrize('ri', [False, True])
+def test_match_settings_allows_restart_without_settings_groups(tmp_path, ri):
 
     molecule, basis = _get_restricted_water()
 
@@ -445,7 +480,10 @@ def test_match_settings_allows_restart_without_settings_groups(tmp_path):
 
     filename = _bcast_path_string(reference_drv.comm,
                                   str(tmp_path / 'lr_backward_compatible'))
-    scf_results = _run_restarted_restricted_scf(molecule, basis, filename)
+    scf_results = _run_restarted_restricted_scf(molecule,
+                                                basis,
+                                                filename,
+                                                ri=ri)
     reference_scf_results = dict(scf_results)
     reference_scf_results['filename'] = filename
 
@@ -475,3 +513,97 @@ def test_match_settings_allows_restart_without_settings_groups(tmp_path):
     restarted_drv.compute(molecule, basis, restarted_scf_results)
 
     assert restarted_drv.restart is True
+
+
+@pytest.mark.solvers
+@pytest.mark.parametrize('ri', [False, True])
+def test_match_settings_allows_restart_with_ri_keys_in_checkpoint(
+        tmp_path, ri):
+
+    molecule, basis = _get_restricted_water()
+
+    reference_drv = LinearResponseSolver()
+    reference_drv.ostream.mute()
+
+    filename = _bcast_path_string(reference_drv.comm,
+                                  str(tmp_path / 'lr_ri_keys_in_checkpoint'))
+    scf_results = _run_restarted_restricted_scf(molecule,
+                                                basis,
+                                                filename,
+                                                ri=ri)
+    reference_scf_results = dict(scf_results)
+    reference_scf_results['filename'] = filename
+
+    _configure_lr(reference_drv, filename)
+    reference_drv.compute(molecule, basis, reference_scf_results)
+
+    checkpoint_file = _bcast_path_string(reference_drv.comm,
+                                         reference_drv.checkpoint_file)
+
+    # NOTE: ri_coulomb and ri_jk are not method keywords, so the checkpoint
+    # does not carry them. They are added here with the values set from ri
+    # for Hartree-Fock, as a checkpoint file written while they were listed
+    # carries them.
+    if reference_drv.rank == mpi_master():
+        method_input = read_unparsed_input_from_hdf5(
+            checkpoint_file, group_name='method_settings')
+        assert 'ri_coulomb' not in method_input
+        assert 'ri_jk' not in method_input
+        method_input['ri_coulomb'] = 'no'
+        method_input['ri_jk'] = 'yes' if ri else 'no'
+        write_unparsed_input_to_hdf5(checkpoint_file,
+                                     method_input,
+                                     group_name='method_settings')
+
+    reference_drv.comm.barrier()
+
+    restarted_drv = LinearResponseSolver()
+    restarted_drv.ostream.mute()
+    _configure_lr(restarted_drv, filename)
+    restarted_drv.checkpoint_file = checkpoint_file
+    restarted_drv.restart = True
+
+    # NOTE: compute calls match_settings once the SCF results are applied,
+    # and restart stays True only where the settings match.
+    restarted_scf_results = dict(scf_results)
+    restarted_scf_results['filename'] = filename
+    restarted_drv.compute(molecule, basis, restarted_scf_results)
+
+    assert restarted_drv.restart is True
+
+
+@pytest.mark.parametrize('driver_cls',
+                         [LinearResponseSolver, QuadraticResponseDriver])
+@pytest.mark.parametrize(
+    'method_dict, warned_key, expected_ri_coulomb, expected_ri_jk',
+    [
+        ({'ri_jk': 'no'}, 'ri_jk', False, True),
+        ({'ri': 'no', 'ri_coulomb': 'yes'}, 'ri_coulomb', False, False),
+        ({'ri': 'no'}, None, False, False),
+    ],
+)
+def test_ignored_ri_keys_warn(tmp_path, driver_cls, method_dict, warned_key,
+                              expected_ri_coulomb, expected_ri_jk):
+
+    comm = MPI.COMM_WORLD
+    output_file = _bcast_path_string(comm,
+                                     str(tmp_path / 'ignored_ri_keys.out'))
+
+    ostream = OutputStream.create_mpi_ostream(comm, output_file)
+    drv = driver_cls(comm, ostream)
+    drv.update_settings({}, method_dict)
+    ostream.close()
+
+    # NOTE: ri_coulomb and ri_jk follow ri and the functional (here
+    # Hartree-Fock), whatever the input gave.
+    assert drv.ri_coulomb == expected_ri_coulomb
+    assert drv.ri_jk == expected_ri_jk
+
+    if comm.Get_rank() == mpi_master():
+        output_text = Path(output_file).read_text()
+        if warned_key is None:
+            assert 'is ignored' not in output_text
+            assert 'are ignored' not in output_text
+        else:
+            assert (f'{driver_cls.__name__}: {warned_key} is ignored'
+                    in output_text)
