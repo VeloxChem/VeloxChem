@@ -254,6 +254,8 @@ from .oneeints import compute_overlap_integrals
 from .oneeints import compute_kinetic_energy_integrals
 from .oneeints import compute_nuclear_potential_integrals
 from .oneeints import compute_electric_dipole_integrals
+from .oneeints import compute_electric_field_integrals
+from .oneeints import compute_electric_field_values
 from .oneeints import compute_linear_momentum_integrals
 from .oneeints import compute_angular_momentum_integrals
 from .resultsio import read_molecule_and_basis, read_results
