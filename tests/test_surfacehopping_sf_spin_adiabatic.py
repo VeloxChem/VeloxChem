@@ -26,7 +26,8 @@ from veloxchem.surfacehoppingprovider import (BackendStateProvider,
                                               ElectronicStateResult)
 from veloxchem.surfacehoppingsettings import (AU_IN_FS, NM_IN_BOHR,
                                               SurfaceHoppingSettings)
-from veloxchem.veloxchemlib import bohr_in_angstrom, hartree_in_kjpermol
+from veloxchem.veloxchemlib import (bohr_in_angstrom, hartree_in_ev,
+                                    hartree_in_kjpermol)
 
 unit = pytest.importorskip('openmm.unit')
 
@@ -488,6 +489,42 @@ def test_t4_handover_of_the_active_singlet_conserves_the_total_energy(
     total = np.array([r['total_energy'] for r in records])
     # Leapfrog ripple only; without compensation the step would remain.
     assert np.ptp(total) < 0.1 * abs(step)
+
+
+def test_t4_a_carrier_that_turns_into_a_triplet_in_one_step_is_handed_over():
+    # Production trajectory 036, frames 2029 and 2030: the S0 carrier goes
+    # from <S^2> = 1.02 to 1.90 in one step and is no longer eligible.
+    ev = 1.0 / hartree_in_ev()
+    energies = np.array([0.0, 0.02203, 0.61055, 1.40064, 3.03533, 3.15017])
+    s2 = np.array([1.9038, 0.1178, 0.0545, 0.0665, 1.2322, 1.1890])
+    overlap = np.eye(6)
+    overlap[:2, :2] = [[0.8314, 0.5555], [0.5555, 0.8314]]
+    ladder = build_singlet_ladder(energies * ev, s2, 2, (0, 2), overlap)
+
+    assert ladder.carriers == (1, 2)
+    assert len(ladder.switches) == 1
+    switch = ladder.switches[0]
+    assert (switch['singlet'], switch['from_root'], switch['to_root']) == (
+        0, 0, 1)
+    assert switch['energy_step'] == pytest.approx(0.02203 * ev)
+    # Both components of the mixing count for the tracking confidence.
+    assert ladder.unit_overlap[0, 0] == pytest.approx(1.0, abs=1e-3)
+
+    # A singlet that is lost without mixing must still stop the tracker.
+    overlap[:2, :2] = [[0.99, 0.10], [0.10, 0.99]]
+    ladder = build_singlet_ladder(energies * ev, s2, 2, (0, 2), overlap)
+    assert ladder.unit_overlap[0, 0] == pytest.approx(0.10)
+
+    # A plain crossing is no handover: the overlap follows the singlet.
+    overlap[:2, :2] = [[0.10, 0.99], [0.99, 0.10]]
+    ladder = build_singlet_ladder(energies * ev, s2, 2, (0, 2), overlap)
+    assert ladder.carriers == (1, 2) and not ladder.switches
+
+    # A triplet-like root outside the partner window is no mixing partner.
+    overlap[:2, :2] = [[0.8314, 0.5555], [0.5555, 0.8314]]
+    energies[0] = -0.5
+    ladder = build_singlet_ladder(energies * ev, s2, 2, (0, 2), overlap)
+    assert ladder.carriers == (1, 2) and not ladder.switches
 
 
 def test_t4_hysteresis_prevents_repeated_handovers():

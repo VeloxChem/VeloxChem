@@ -324,21 +324,34 @@ def build_singlet_ladder(energies,
             'cross-geometry window overlap.')
 
     carriers, switches = [], []
+    squared = overlap[previous]**2
+    members = eligible.copy()
     for n in range(n_units):
         candidates = np.flatnonzero(eligible[n])
         if candidates.size == 0:
             candidates = np.array([int(np.argmax(shares[n]))])
-        # Overlap: which root of this unit continues the previous carrier?
-        continued = int(
-            candidates[np.argmax(overlap[previous[n], candidates])])
+        # Overlap: which root continues the previous carrier?  Triplet-like
+        # roots are traced too: the carrier may have lost its singlet weight
+        # within this step, and that loss is a handover as well.
+        traced = np.union1d(candidates, np.flatnonzero(weights < 0.5))
+        continued = int(traced[np.argmax(overlap[previous[n], traced])])
+        partners = _within_window(energies, candidates, continued, options)
+        if partners.size == 0:
+            # No partner nearby: not a singlet-triplet mixing.
+            continued = int(
+                candidates[np.argmax(overlap[previous[n], candidates])])
+            partners = _within_window(energies, candidates, continued,
+                                      options)
         # Spin: has another root taken over most of the unit?
-        distance = np.abs(energies[candidates] - energies[continued])
-        partners = candidates[
-            distance * hartree_in_ev() <= float(options.partner_window_ev)]
         best = int(partners[np.argmax(shares[n, partners])])
         carrier = continued
-        if shares[n, best] - shares[n, continued] > float(options.hysteresis):
+        if (continued not in candidates or shares[n, best] -
+                shares[n, continued] > float(options.hysteresis)):
             carrier = best
+            # The lost root still counts for the confidence if the new carrier
+            # holds a part of the previous one, i.e. if the two have mixed.
+            if squared[n, best] >= float(options.minimum_share):
+                members[n, continued] = True
             switches.append({
                 'singlet': n,
                 'from_root': continued,
@@ -353,8 +366,7 @@ def build_singlet_ladder(energies,
     carriers = tuple(carriers)
     _check_order(energies, carriers)
 
-    squared = overlap[previous]**2
-    unit_overlap = np.sqrt(np.clip(squared @ eligible.T.astype(float),
+    unit_overlap = np.sqrt(np.clip(squared @ members.T.astype(float),
                                    0.0, 1.0))
 
     return SingletLadder(weights=weights, shares=shares, state_s2=s2,
@@ -364,6 +376,15 @@ def build_singlet_ladder(energies,
                          switches=tuple(switches),
                          unit_overlap=unit_overlap,
                          survival=np.sqrt(np.sum(squared, axis=1)))
+
+
+def _within_window(energies, candidates, root, options):
+    """Candidates close enough in energy to be mixing partners of a root."""
+
+    distance = np.abs(energies[candidates] - energies[root])
+
+    return candidates[
+        distance * hartree_in_ev() <= float(options.partner_window_ev)]
 
 
 def _largest_share(shares, eligible):
