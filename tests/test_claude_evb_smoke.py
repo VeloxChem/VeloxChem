@@ -141,7 +141,7 @@ def test_smoke_fit():
 def test_smoke_reorg():
     """The lambda_r tool recovers lambda_r and dG0 (WP-A5).
 
-    tools/evb_reorg.py in the validation project, on EXO (lambda_r 290,
+    evb_wp_tools/evb_reorg.py in the validation project, on EXO (lambda_r 290,
     Delta -60) and ENZ (lambda_r 92, Delta 0), 1000 frames per window,
     seeds 0-4, no bootstrap. For equal curvature R1 (symmetric), R2 (both
     sides) and dG0 have exact answers lambda_r and Delta (WP-A1). The mean
@@ -220,7 +220,7 @@ def test_smoke_reorg_code():
 def test_smoke_reweight():
     """The reweighting tool recovers the PES dG0 from mismatched frames (WP-B2).
 
-    tools/evb_reweight.py in the validation project, on the T1 toy of
+    evb_wp_tools/evb_reweight.py in the validation project, on the T1 toy of
     MISMATCH_CASES: frames sampled from harmonic diabats other than the
     analysed PES pair, where the code's dGfep(1) is off by -28 kJ/mol.
     Route R (importance weights within each window, then BAR) at 1000

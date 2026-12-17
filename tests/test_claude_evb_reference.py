@@ -36,9 +36,9 @@ from scipy import integrate, optimize, signal, special, stats
 from veloxchem.veloxchemlib import (boltzmann_in_hartreeperkelvin,
                                     hartree_in_kjpermol)
 
-# The EVB validation project (plans, reports, tools/) lives outside the
+# The EVB validation project (plans, reports, evb_wp_tools/) lives outside the
 # repository, in a different place on each machine. EVB_VALIDATION_DIR
-# overrides the lookup; otherwise the first candidate that has a tools/
+# overrides the lookup; otherwise the first candidate that has an evb_wp_tools/
 # folder is used. A new machine gets a new candidate here.
 EVB_VALIDATION_ENV = 'EVB_VALIDATION_DIR'
 EVB_VALIDATION_CANDIDATES = (
@@ -56,18 +56,18 @@ def evb_validation_dir():
     override = os.environ.get(EVB_VALIDATION_ENV)
     candidates = (Path(override), ) if override else EVB_VALIDATION_CANDIDATES
     for folder in candidates:
-        if (folder / 'tools').is_dir():
+        if (folder / 'evb_wp_tools').is_dir():
             return folder
     raise FileNotFoundError(
         'EVB validation project not found; tried ' +
         ', '.join(str(c) for c in candidates) +
-        f'. Set {EVB_VALIDATION_ENV} to the folder that holds tools/.')
+        f'. Set {EVB_VALIDATION_ENV} to the folder that holds evb_wp_tools/.')
 
 
 def add_evb_tools_to_path():
     """Make the project's tools (evb_reorg, evb_reweight) importable."""
 
-    tools = str(evb_validation_dir() / 'tools')
+    tools = str(evb_validation_dir() / 'evb_wp_tools')
     if tools not in sys.path:
         sys.path.insert(0, tools)
 

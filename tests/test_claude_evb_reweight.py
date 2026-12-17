@@ -2,7 +2,7 @@
 
 Dev-only (test_claude_*): must not reach master. The tool lives outside
 VeloxChem, in the validation project: it is imported from
-<validation project>/tools/evb_reweight.py, so these tests need that
+<validation project>/evb_wp_tools/evb_reweight.py, so these tests need that
 folder (found by evb_validation_dir in test_claude_evb_reference). The toy models are MismatchedModel cases of
 test_claude_evb_reference (MISMATCH_CASES): window lambda samples a
 potential v_int that differs from the PES mapping potential the code
