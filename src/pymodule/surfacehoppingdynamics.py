@@ -386,8 +386,15 @@ class LandauZenerSurfaceHoppingDynamics:
         # transport precisely at a physical singlet-triplet crossing.  The
         # adapter has already emitted per-target warnings.  The strict,
         # historical policy retains its fail-closed cutoff unchanged.
+        # The singlet ladder of the spin_adiabatic policy is spin-selected by
+        # construction; its carriers get their own hard triplet limit.
+        ladder = metadata.get('singlet_ladder', None)
+        if ladder is not None:
+            self._refuse_triplet_carrier(
+                result, int(self.active_state), 'the active state')
         labels_transported = bool(
-            metadata.get('spin_labels_transported', False))
+            metadata.get('spin_labels_transported', False) or
+            ladder is not None)
         invalid = np.flatnonzero(deviations > tolerance)
         if invalid.size and not labels_transported:
             raw_targets = invalid.tolist()
@@ -841,6 +848,13 @@ class LandauZenerSurfaceHoppingDynamics:
 
             tracking = self.tracker.track(result.state_descriptors)
 
+            if (not tracking.is_reliable and
+                    self._singlet_ladder(result) is not None):
+                # The S0/S1 order comes from energy and spin, so character
+                # mixing at an avoided crossing is no reason to stop.  A lost
+                # overlap still is.
+                tracking = self.tracker.accept_mixed_assignment(tracking)
+
             if not tracking.is_reliable:
                 detail = '; '.join(tracking.warnings) or (
                     f'confidence {tracking.confidence:.3f} is below the '
@@ -1022,6 +1036,123 @@ class LandauZenerSurfaceHoppingDynamics:
         return path
 
     # ------------------------------------------------------------------
+    # spin-adiabatic singlet ladder (Serenity SF only)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _singlet_ladder(result):
+        """
+        :return:
+            The singlet-ladder record of an electronic result, or ``None``
+            for every backend and policy that does not provide one.
+        """
+
+        snapshot = getattr(result, 'snapshot', None)
+        metadata = getattr(snapshot, 'spin_metadata', None)
+
+        return (metadata.get('singlet_ladder', None)
+                if isinstance(metadata, dict) else None)
+
+    def _refuse_triplet_carrier(self, result, state, role):
+        """
+        Stops the trajectory when a singlet is carried by a triplet root.
+        """
+
+        ladder = self._singlet_ladder(result)
+        s2 = float(ladder['carrier_s2'][int(state)])
+        limit = float(ladder['options']['triplet_s2_limit'])
+
+        if s2 >= limit:
+            raise SurfaceHoppingError(
+                f'Serenity SF: {role} S{int(state)} would be propagated on '
+                f'Serenity root {ladder["carrier_roots"][int(state)]} with '
+                f'<S^2> = {s2:.6f} >= {limit:.2f}, which is a triplet. '
+                f'Window energies (Eh): {ladder["window_energies"]}; window '
+                f'<S^2>: {ladder["window_s2"]}; carriers: '
+                f'{ladder["carrier_roots"]}; shares: {ladder["shares"]}.')
+
+    def _push_gap_history(self, result):
+        """
+        Appends one frame to the Landau-Zener gap history.
+
+        When the gaps are built from carrier energies, a carrier handover is
+        a step in the gap.  The history of that state then restarts at this
+        frame, so that no fit window spans the step.
+        """
+
+        ladder = self._singlet_ladder(result)
+
+        if ladder is not None and ladder['options']['lz_energy'] == 'carrier':
+            for switch in ladder['switches']:
+                self.detector.reset_pairs_involving(int(switch['singlet']))
+
+        self.detector.push(
+            self.current_step, self.active_state,
+            result.landau_zener_state_energies(),
+            self.settings.candidate_states(self.active_state))
+
+    def _compensate_carrier_switch(self, record, result):
+        """
+        Conserves the total energy when the active singlet changes its root.
+
+        Where the active singlet mixes with the triplet component, its
+        character moves from one Serenity root to another one and the
+        potential energy changes by a finite step.  The step is an artefact
+        of the spin-contamination coupling; the kinetic energy is rescaled by
+        it, exactly as at a hop.  Handovers of inactive singlets change no
+        force and no potential energy and are only recorded.
+        """
+
+        ladder = self._singlet_ladder(result)
+        if ladder is None:
+            return
+
+        record['carrier_switches'] = [dict(item)
+                                      for item in ladder['switches']]
+        active = [item for item in ladder['switches']
+                  if int(item['singlet']) == int(self.active_state)]
+        record['active_carrier_switched'] = bool(active)
+        if not active:
+            return
+
+        step = float(active[0]['energy_step'])
+        indices = self.rescaling_atoms
+        state = self.context.getState(getPositions=True, getVelocities=True)
+        velocities = np.asarray(
+            state.getVelocities(asNumpy=True).value_in_unit(
+                unit.nanometer / unit.picosecond), dtype=float)
+        positions = np.asarray(
+            state.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            dtype=float)
+        rescaler = SurfaceHopMomentumRescaler(
+            mode='global_qm',
+            remove_translation=self.settings.remove_translation,
+            remove_rotation=self.settings.remove_rotation,
+            energy_tolerance=self.settings.hop_energy_tolerance)
+        rescaling = rescaler.rescale(
+            self.get_masses_in_au(indices), positions[indices] * NM_IN_BOHR,
+            velocities[indices] * NM_PER_PS_IN_AU_VELOCITY, step, None)
+
+        if not rescaling.accepted:
+            raise SurfaceHoppingError(
+                f'S{int(self.active_state)} changed its carrier from Serenity '
+                f'root {active[0]["from_root"]} to {active[0]["to_root"]} with '
+                f'an energy step of {step:+.6f} Eh that the kinetic energy '
+                f'cannot compensate: {rescaling.message}')
+
+        velocities[indices] = rescaling.velocities * AU_VELOCITY_IN_NM_PER_PS
+        self.context.setVelocities(velocities * unit.nanometer /
+                                   unit.picosecond)
+        record.update({
+            'carrier_switch_energy_step': step,
+            'carrier_switch_kinetic_before': float(rescaling.kinetic_before),
+            'carrier_switch_kinetic_after': float(rescaling.kinetic_after),
+            'carrier_switch_energy_residual': float(
+                rescaling.energy_residual),
+        })
+        self._update_endpoint_observables(record, result)
+
+    # ------------------------------------------------------------------
     # hopping
     # ------------------------------------------------------------------
 
@@ -1075,6 +1206,32 @@ class LandauZenerSurfaceHoppingDynamics:
         target_raw = target
         delta_energy = float(adiabatic_energies[target_raw] -
                              adiabatic_energies[source_raw])
+
+        ladder = self._singlet_ladder(result)
+        if ladder is not None:
+            self._refuse_triplet_carrier(result, target_raw, 'the hop target')
+            target_s2 = float(ladder['carrier_s2'][target_raw])
+            weight = 1.0 - 0.5 * target_s2
+            if weight < float(ladder['options']['singlet_weight_cut']):
+                kinetic = self._kinetic_energy_au(frame.velocities_nm_ps)
+                return {
+                    'accepted': False,
+                    'frustrated': False,
+                    'spin_rejected': True,
+                    'kinetic_before': kinetic,
+                    'kinetic_after': kinetic,
+                    'energy_residual': 0.0,
+                    'scaling_factor': None,
+                    'gamma': None,
+                    'delta_energy': delta_energy,
+                    'source_raw_state': source_raw,
+                    'target_raw_state': target_raw,
+                    'target_derivative_state_index':
+                        result.selector_for(target_raw),
+                    'message': (
+                        f'S{target_raw} is strongly spin-mixed at the event '
+                        f'(<S^2> = {target_s2:.6f}); the hop is refused'),
+                }
 
         indices = self.rescaling_atoms
         masses = self.get_masses_in_au(indices)
@@ -1253,10 +1410,7 @@ class LandauZenerSurfaceHoppingDynamics:
             result, tracking = self.evaluate_electronic_state(self.current_step)
 
             if not self._current_frame_in_detector:
-                self.detector.push(
-                    self.current_step, self.active_state,
-                    result.adiabatic_state_energies(),
-                    self.settings.candidate_states(self.active_state))
+                self._push_gap_history(result)
                 self._current_frame_in_detector = True
 
             # Initial snapshot output
@@ -1497,9 +1651,7 @@ class LandauZenerSurfaceHoppingDynamics:
             self.current_step)
 
         # 4. gap history and event detection; the central frame is n
-        self.detector.push(self.current_step, self.active_state,
-                           trial_result.adiabatic_state_energies(),
-                           self.settings.candidate_states(self.active_state))
+        self._push_gap_history(trial_result)
         self._current_frame_in_detector = True
 
         event, n_candidates = self.select_event(trial_tracking)
@@ -1509,6 +1661,7 @@ class LandauZenerSurfaceHoppingDynamics:
         if event is None:
             self.install_force(trial_result.active_gradient)
             self._record_force_state(record, trial_result, 'after_replay')
+            self._compensate_carrier_switch(record, trial_result)
             self._finish_step(record, checkpoint_file)
             self._abort_frame = None
             return trial_result, trial_tracking
@@ -1537,6 +1690,7 @@ class LandauZenerSurfaceHoppingDynamics:
             record['hop_outcome'] = 'rejected'
             self.install_force(trial_result.active_gradient)
             self._record_force_state(record, trial_result, 'after_replay')
+            self._compensate_carrier_switch(record, trial_result)
             self._finish_step(record, checkpoint_file)
             self._abort_frame = None
             return trial_result, trial_tracking
@@ -1570,23 +1724,23 @@ class LandauZenerSurfaceHoppingDynamics:
                 record['hop_outcome'] = 'frustrated'
             else:
                 self._n_hops_rejected += 1
-                record['hop_outcome'] = 'rescaling_rejected'
+                record['hop_outcome'] = (
+                    'spin_rejected' if outcome.get('spin_rejected', False)
+                    else 'rescaling_rejected')
             self.install_force(result.active_gradient)
             self.md.simulation.step(1)
             self.current_step = step + 1
 
             replay_result, replay_tracking = self.evaluate_electronic_state(
                 self.current_step)
-            self.detector.push(
-                self.current_step, self.active_state,
-                replay_result.adiabatic_state_energies(),
-                self.settings.candidate_states(self.active_state))
+            self._push_gap_history(replay_result)
             self._current_frame_in_detector = True
             self.detector.mark_processed(event)
             self.install_force(replay_result.active_gradient)
             self._replace_trial_electronic_record(record, replay_result,
                                                   replay_tracking)
             self._record_force_state(record, replay_result, 'after_replay')
+            self._compensate_carrier_switch(record, replay_result)
             self._finish_step(record, checkpoint_file)
 
             self._abort_frame = None
@@ -1642,15 +1796,14 @@ class LandauZenerSurfaceHoppingDynamics:
         replay_result, replay_tracking = self.evaluate_electronic_state(
             self.current_step)
 
-        self.detector.push(self.current_step, self.active_state,
-                           replay_result.adiabatic_state_energies(),
-                           self.settings.candidate_states(self.active_state))
+        self._push_gap_history(replay_result)
         self._current_frame_in_detector = True
 
         self.install_force(replay_result.active_gradient)
         self._replace_trial_electronic_record(record, replay_result,
                                               replay_tracking)
         self._record_force_state(record, replay_result, 'after_replay')
+        self._compensate_carrier_switch(record, replay_result)
         self._finish_step(record, checkpoint_file)
 
         self._abort_frame = None
@@ -2042,6 +2195,17 @@ class LandauZenerSurfaceHoppingDynamics:
         record.update(self._electronic_provenance(trial_result,
                                                   trial_tracking))
 
+        if self._singlet_ladder(trial_result) is not None:
+            history = self.detector.get_history_snapshot()
+            record['landau_zener_window'] = [
+                {'states': [int(value) for value in pair],
+                 'steps': [int(value) for value in
+                           history['step_history'][pair]],
+                 'gaps': [float(value) for value in gaps]}
+                for pair, gaps in sorted(history['gap_history'].items())
+                if int(pair[0]) == int(active_state)
+            ]
+
         return record
 
     def _finish_step(self, record, checkpoint_file):
@@ -2056,6 +2220,16 @@ class LandauZenerSurfaceHoppingDynamics:
 
         record['active_state_after'] = int(self.active_state)
 
+        if self.settings.record_phase_space:
+            state = self.context.getState(getPositions=True,
+                                          getVelocities=True)
+            record['positions_nm'] = np.asarray(
+                state.getPositions(asNumpy=True).value_in_unit(
+                    unit.nanometer), dtype=float).tolist()
+            record['velocities_nm_ps'] = np.asarray(
+                state.getVelocities(asNumpy=True).value_in_unit(
+                    unit.nanometer / unit.picosecond), dtype=float).tolist()
+
         self.diagnostics.append(record)
         self._write_diagnostics_record(record)
 
@@ -2068,6 +2242,14 @@ class LandauZenerSurfaceHoppingDynamics:
 
         if interval and self.current_step % interval == 0:
             self._write_checkpoint(checkpoint_file, best_effort=True)
+
+        archive = int(self.settings.checkpoint_archive_interval)
+
+        if (archive and checkpoint_file and
+                self.current_step % archive == 0):
+            self._write_checkpoint(
+                f'{checkpoint_file}.step_{int(self.current_step):08d}',
+                best_effort=True)
 
     def _format_step_output(self, record):
         """

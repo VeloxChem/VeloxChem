@@ -55,7 +55,7 @@ The module is deliberately free of VeloxChem driver imports so that trackers
 can be unit tested against synthetic descriptors.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import numpy as np
 
 try:
@@ -664,6 +664,36 @@ class BackendOverlapStateTracker(ElectronicStateTracker):
                               similarity_matrix=similarity,
                               ambiguity_ratio=ambiguity,
                               descriptor=descriptor)
+
+    def accept_mixed_assignment(self, result):
+        """
+        Accepts an assignment that failed only because two states mix.
+
+        At an avoided crossing the characters of two adiabatic states are
+        spread over both of them, so no one-to-one character assignment
+        exists.  A caller whose state order does *not* come from character
+        (an energy-ordered spin-adiabatic ladder) can continue there: the
+        best assignment is recorded as the character label and the ambiguity
+        stays in the warnings.  An overlap below the minimum is a loss of
+        continuity and is never accepted.
+
+        :param result:
+            The unreliable :class:`TrackingResult` of :func:`track`.
+
+        :return:
+            A reliable :class:`TrackingResult`, or ``result`` unchanged when
+            the overlap itself is too small.
+        """
+
+        if result.is_reliable or result.confidence < self.minimum_overlap:
+            return result
+
+        self._reference = {'tracked_to_raw': np.array(result.permutation,
+                                                      dtype=int)}
+
+        return replace(result, is_reliable=True, warnings=list(
+            result.warnings) + ['character mixing of adiabatic states '
+                                'accepted; the state order is unaffected'])
 
     def _failed(self, n_states, accepted, message):
         """

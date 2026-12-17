@@ -101,6 +101,9 @@ import numpy as np
 
 from .errorhandler import assert_msg_critical
 from .molecule import Molecule
+from .singletladder import (SingletLadderError, SingletLadderOptions,
+                            build_singlet_ladder)
+from .veloxchemlib import hartree_in_ev
 
 
 #: Revision of the normalized snapshot contract.  Any change of the meaning
@@ -1407,6 +1410,13 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
     requested explicitly.  This is standard-SF character tracking, not spin
     purification of the underlying roots.
 
+    ``manifold_tracking='spin_adiabatic'`` is the policy for Landau-Zener
+    surface hopping.  Raw target ``r`` is then the r-th *energy-ordered
+    physical singlet* at every geometry, as the Landau-Zener detector
+    requires, carried by one Serenity root (see :mod:`singletladder`).
+    Overlaps only continue the carrier among roots that share one singlet;
+    they never define the S0/S1 order and never move the active surface.
+
     Raw target ``r`` is the r-th persistent state of that manifold; its
     Serenity root number can change between geometries and is carried per
     snapshot in :attr:`ElectronicSnapshot.derivative_selectors`.
@@ -1436,7 +1446,12 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
         ``'instantaneous'`` explicitly requests the historical per-geometry
         spin classification.  ``'overlap_transport'`` uses the classification
         only at initialization and subsequently transports labels through the
-        full response-window overlap.
+        full response-window overlap.  ``'spin_adiabatic'`` rebuilds the
+        energy-ordered singlet ladder at every geometry; it requires
+        ``target_multiplicity=1``.
+    :param singlet_ladder:
+        :class:`SingletLadderOptions` (or a dictionary of its fields) of the
+        ``'spin_adiabatic'`` policy; ``None`` selects the defaults.
     :param scf_guess_transport:
         ``None`` selects ``'projected_previous'`` for a multiplicity-targeted
         ladder and historical ``'cold'`` behavior for the raw SF ladder.
@@ -1466,7 +1481,8 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                  target_multiplicity=None,
                  manifold_filter='nearest',
                  manifold_tracking=None,
-                 scf_guess_transport=None):
+                 scf_guess_transport=None,
+                 singlet_ladder=None):
 
         super().__init__(molecule_template, number_of_states)
 
@@ -1516,18 +1532,36 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                 'strict.')
             assert_msg_critical(
                 self.manifold_tracking in ('instantaneous',
-                                           'overlap_transport'),
-                'SerenitySFAdapter: manifold_tracking must be instantaneous '
-                'or overlap_transport.')
+                                           'overlap_transport',
+                                           'spin_adiabatic'),
+                'SerenitySFAdapter: manifold_tracking must be instantaneous, '
+                'overlap_transport or spin_adiabatic.')
+            assert_msg_critical(
+                self.manifold_tracking != 'spin_adiabatic' or
+                self.target_multiplicity == 1,
+                'SerenitySFAdapter: manifold_tracking=spin_adiabatic builds '
+                'the singlet ladder and requires target_multiplicity=1.')
             self.target_manifold = (
                 'singlet' if self.target_multiplicity == 1 else
                 f'multiplicity-{self.target_multiplicity}')
         else:
             assert_msg_critical(
                 self.manifold_tracking == 'instantaneous',
-                'SerenitySFAdapter: manifold_tracking=overlap_transport '
-                'requires target_multiplicity; the raw SF ladder already '
-                'has fixed root semantics.')
+                f'SerenitySFAdapter: manifold_tracking='
+                f'{self.manifold_tracking} requires target_multiplicity; the '
+                'raw SF ladder already has fixed root semantics.')
+
+        if self.manifold_tracking == 'spin_adiabatic':
+            if singlet_ladder is None:
+                singlet_ladder = SingletLadderOptions()
+            elif isinstance(singlet_ladder, dict):
+                singlet_ladder = SingletLadderOptions(**singlet_ladder)
+        else:
+            assert_msg_critical(
+                singlet_ladder is None,
+                'SerenitySFAdapter: singlet_ladder options apply only to '
+                'manifold_tracking=spin_adiabatic.')
+        self.singlet_ladder_options = singlet_ladder
 
         assert_msg_critical(
             0.0 <= self.gradient_identity_threshold <= 1.0,
@@ -1621,6 +1655,9 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
             # was selected by the safe constructor default.
             if self.manifold_tracking != 'instantaneous':
                 payload['manifold_tracking'] = self.manifold_tracking
+            if self.manifold_tracking == 'spin_adiabatic':
+                payload['singlet_ladder'] = (
+                    self.singlet_ladder_options.as_dict())
             # With 'nearest' the tolerance selects nothing and remains a
             # resumable runtime stop/warning policy.  With 'strict' it decides
             # which roots enter the target manifold and is result-affecting.
@@ -1724,6 +1761,9 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                 'reference_type': str(
                     getattr(self.scf_driver, 'rohf_type', None) or 'NONE'),
             })
+        if self.manifold_tracking == 'spin_adiabatic':
+            capabilities['singlet_ladder'] = (
+                self.singlet_ladder_options.as_dict())
 
         return capabilities
 
@@ -1810,14 +1850,24 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
         # historical policy deliberately keeps its original ordering and cost.
         if (previous_snapshot is not None and
                 self.target_multiplicity is not None and
-                self.manifold_tracking == 'overlap_transport'):
+                self.manifold_tracking in ('overlap_transport',
+                                           'spin_adiabatic')):
             _, window_overlap = self._transition_density_overlap(
                 previous_snapshot, controller,
                 current_roots=np.arange(omegas.size), return_full=True)
 
+        ladder = None
         if self.target_multiplicity is None:
             roots = np.arange(self.number_of_states)
             spin_metadata = self._spin_metadata(controller)
+        elif self.manifold_tracking == 'spin_adiabatic':
+            ladder, selection = self._select_singlet_ladder(
+                controller, reference_energy + omegas,
+                previous_snapshot=previous_snapshot,
+                window_overlap=window_overlap,
+                restart_payload=reference_guess_payload)
+            roots = np.asarray(ladder.carriers, dtype=int)
+            spin_metadata = self._spin_metadata(controller, roots, selection)
         else:
             if (reference_guess_payload is not None and
                     self.manifold_tracking == 'overlap_transport'):
@@ -1836,7 +1886,12 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
         target_energies = reference_energy + omegas
 
         if previous_snapshot is not None:
-            if window_overlap is not None:
+            if ladder is not None:
+                # Rows previous carriers, columns current singlet units: the
+                # continuity of a singlet does not break when its character
+                # is spread over two roots.
+                overlap = np.ascontiguousarray(ladder.unit_overlap)
+            elif window_overlap is not None:
                 previous_roots = np.asarray(
                     previous_snapshot.derivative_selectors, dtype=int) - 1
                 overlap = np.ascontiguousarray(
@@ -2009,6 +2064,20 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
 
         roots = np.asarray(current_snapshot.derivative_selectors,
                            dtype=int) - 1
+
+        if (getattr(self, 'manifold_tracking', 'instantaneous') ==
+                'spin_adiabatic'):
+            ladder = current_snapshot.spin_metadata['singlet_ladder']
+            _, window_overlap = self._transition_density_overlap(
+                previous_snapshot, current_payload['controller'], roots,
+                return_full=True)
+            return np.array(build_singlet_ladder(
+                ladder['window_energies'], ladder['window_s2'],
+                self.number_of_states,
+                previous_carriers=np.asarray(
+                    previous_snapshot.derivative_selectors, dtype=int) - 1,
+                window_overlap=window_overlap,
+                options=self.singlet_ladder_options).unit_overlap)
 
         return self._transition_density_overlap(
             previous_snapshot, current_payload['controller'], roots)
@@ -2278,6 +2347,19 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
         for warning in snapshot.warnings:
             lines.append(f'   WARNING: {warning}')
 
+        ladder = spin.get('singlet_ladder', None)
+        if ladder is not None:
+            lines += ['', ' Physical singlet ladder (spin_adiabatic)',
+                      '   state  carrier   <S^2>      carrier/Eh        '
+                      'ladder/Eh    shares of the window roots']
+            for n, root in enumerate(ladder['carrier_roots']):
+                lines.append(
+                    f'   S{n:<5d} {root:6d}  {ladder["carrier_s2"][n]:7.4f} '
+                    f'{ladder["carrier_energies"][n]:17.10f} '
+                    f'{ladder["ladder_energies"][n]:17.10f}  ' +
+                    ' '.join(f'{value:6.3f}' for value in
+                             ladder['shares'][n]))
+
         lines += ['', ' Target states passed to the dynamics',
                   '   target  label        Serenity root   total energy/Eh'
                   '        response/Eh']
@@ -2500,6 +2582,21 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                     ideal_s2).tolist()
                 spin['spin_labels_transported'] = True
                 spin['manifold_tracking'] = 'overlap_transport'
+            elif (selection is not None and
+                  selection.get('manifold_tracking') == 'spin_adiabatic'):
+                # Every target is a singlet of the ladder by construction.
+                # The nearest-spin diagnosis of its carrier root is kept
+                # separately; it classifies the root, not the state.
+                spin['instantaneous_state_multiplicities'] = list(
+                    spin['state_multiplicities'])
+                spin['instantaneous_s2_deviation'] = list(
+                    spin['s2_deviation'])
+                spin['state_multiplicities'] = [1 for _ in roots]
+                spin['s2_deviation'] = [
+                    float(value) for value in spin['state_s2']]
+                spin['manifold_tracking'] = 'spin_adiabatic'
+                if 'singlet_ladder' in selection:
+                    spin['singlet_ladder'] = selection['singlet_ladder']
 
             window = {
                 'serenity_roots': (index + 1).tolist(),
@@ -2518,7 +2615,9 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                     # Preserve the decision inputs and warnings, not merely
                     # its Boolean summary.  This is essential when a nearest-
                     # multiplicity root approaches the <S^2>=1 boundary.
-                    'manifold_selection': _json_compatible(selection),
+                    'manifold_selection': _json_compatible(
+                        {key: value for key, value in selection.items()
+                         if key != 'singlet_ladder'}),
                 })
             spin.update(window)
 
@@ -2562,6 +2661,29 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                 window_overlap=window_overlap)
             previous_roots = np.asarray(
                 snapshot.derivative_selectors, dtype=int) - 1
+            overlap = np.ascontiguousarray(
+                window_overlap[np.ix_(previous_roots, current_roots)])
+        elif (getattr(self, 'manifold_tracking', 'instantaneous') ==
+              'spin_adiabatic'):
+            # Same geometry, second response solution: the carriers are fixed
+            # by the snapshot, so they are only located in the new window.
+            current_count = np.asarray(
+                controller.getExcitationEnergies('isolated'),
+                dtype=float).size
+            _, window_overlap = self._transition_density_overlap(
+                snapshot, controller,
+                current_roots=np.arange(current_count), return_full=True)
+            previous_roots = np.asarray(
+                snapshot.derivative_selectors, dtype=int) - 1
+            current_roots = np.asarray(
+                solve_assignment(assignment_similarity(window_overlap)),
+                dtype=int)[previous_roots]
+            selection = {
+                'manifold_tracking': 'spin_adiabatic',
+                'manifold_roots': (current_roots + 1).tolist(),
+                'spin_ambiguous_roots': [],
+                'selection_robust': True,
+            }
             overlap = np.ascontiguousarray(
                 window_overlap[np.ix_(previous_roots, current_roots)])
         else:
@@ -2811,6 +2933,110 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
                 energies[transported[1]] - energies[transported[0]])
 
         return transported, selection
+
+    def _select_singlet_ladder(self, controller, window_energies,
+                               previous_snapshot=None, window_overlap=None,
+                               restart_payload=None):
+        """
+        Energy-ordered physical singlets of the ``spin_adiabatic`` policy.
+
+        After a process restart no previous response vectors exist.  The
+        checkpointed carriers are then kept, after checking that they still
+        carry their singlets at the checkpoint geometry; the provider's
+        target-energy guard proves that the rebuilt window is the same.
+
+        :return:
+            ``(ladder, selection)``: the :class:`SingletLadder` and its
+            JSON-compatible diagnostics.
+        """
+
+        options = self.singlet_ladder_options
+        metadata = self.response_driver.get_spinflip_metadata(controller)
+        state_s2 = np.asarray(metadata['state_s2'], dtype=float).reshape(-1)
+        previous_carriers = None
+        if previous_snapshot is not None:
+            previous_carriers = np.asarray(
+                previous_snapshot.derivative_selectors, dtype=int) - 1
+        elif restart_payload is not None:
+            previous_carriers = np.asarray(
+                restart_payload.get('derivative_selectors', ()),
+                dtype=int) - 1
+            # Identity overlap: same geometry, the carrier is the root itself.
+            window_overlap = np.eye(state_s2.size)
+
+        try:
+            ladder = build_singlet_ladder(
+                window_energies, state_s2, self.number_of_states,
+                previous_carriers=previous_carriers,
+                window_overlap=window_overlap, options=options)
+        except SingletLadderError as error:
+            raise BackendCapabilityError(f'SerenitySFAdapter: {error}')
+
+        if (restart_payload is not None and
+                not np.array_equal(ladder.carriers, previous_carriers)):
+            raise BackendCapabilityError(
+                'SerenitySFAdapter: the checkpointed singlet carriers '
+                f'{(previous_carriers + 1).tolist()} do not carry the '
+                'singlets of the rebuilt window (expected '
+                f'{[root + 1 for root in ladder.carriers]}).')
+
+        carriers = [int(root) + 1 for root in ladder.carriers]
+        switches = [dict(entry, from_root=entry['from_root'] + 1,
+                         to_root=entry['to_root'] + 1)
+                    for entry in ladder.switches]
+        lz_energies = (ladder.ladder_energies
+                       if options.lz_energy == 'ladder' else
+                       ladder.carrier_energies)
+        warnings = []
+        for entry in switches:
+            warnings.append(
+                f'S{entry["singlet"]} carrier handover from Serenity root '
+                f'{entry["from_root"]} to {entry["to_root"]} (shares '
+                f'{entry["from_share"]:.3f} -> {entry["to_share"]:.3f}, '
+                f'energy step {entry["energy_step"]:+.6f} Eh)')
+        for state, (root, s2) in enumerate(zip(carriers, ladder.carrier_s2)):
+            if 1.0 - 0.5 * float(s2) < options.singlet_weight_cut:
+                warnings.append(
+                    f'S{state} carrier (Serenity root {root}) is strongly '
+                    f'spin-mixed: <S^2> = {float(s2):.6f}')
+
+        selection = {
+            'manifold_tracking': 'spin_adiabatic',
+            'manifold_roots': carriers,
+            'manifold_labels': [f'S{n}' for n in range(len(carriers))],
+            'spin_ambiguous_roots': [
+                int(k) + 1 for k in np.flatnonzero(np.abs(state_s2 - 1.0) <
+                                                   float(getattr(
+                                                       self.gradient_driver,
+                                                       'spin_ambiguity_margin',
+                                                       0.25)))],
+            'selection_robust': True,
+            'warnings': warnings,
+            'singlet_ladder': _json_compatible({
+                'options': options.as_dict(),
+                'window_energies': np.asarray(window_energies, dtype=float),
+                'window_s2': state_s2,
+                'singlet_weights': ladder.weights,
+                'shares': ladder.shares,
+                'previous_carrier_roots': (
+                    None if previous_carriers is None else
+                    [int(root) + 1 for root in previous_carriers]),
+                'carrier_roots': carriers,
+                'carrier_energies': ladder.carrier_energies,
+                'carrier_s2': ladder.carrier_s2,
+                'ladder_energies': ladder.ladder_energies,
+                'lz_energies': lz_energies,
+                'switches': switches,
+                'unit_overlap': ladder.unit_overlap,
+                'survival': ladder.survival,
+            }),
+        }
+        if self.number_of_states >= 2:
+            selection['gap_s0_s1_ev'] = float(
+                (ladder.carrier_energies[1] - ladder.carrier_energies[0]) *
+                hartree_in_ev())
+
+        return ladder, selection
 
     def _select_restart_target_roots(self, controller, restart_payload):
         """Restores persistent target labels while rebuilding a checkpoint.

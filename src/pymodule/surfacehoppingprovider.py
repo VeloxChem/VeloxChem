@@ -309,6 +309,9 @@ class ElectronicStateResult:
     :param snapshot:
         Optional immutable :class:`ElectronicSnapshot` this result was built
         from, carrying backend, method, units, fingerprints and provenance.
+    :param landau_zener_energies:
+        Optional array with the energies the Landau-Zener gaps are built
+        from, in raw state order.  ``None`` selects ``state_energies``.
     """
 
     geometry: np.ndarray
@@ -328,6 +331,7 @@ class ElectronicStateResult:
     derivative_state_index: int = None
     state_selectors: tuple = None
     snapshot: object = None
+    landau_zener_energies: np.ndarray = None
 
     def __post_init__(self):
         """
@@ -396,6 +400,19 @@ class ElectronicStateResult:
         """Returns energies in the backend's native adiabatic root order."""
 
         return np.asarray(self.state_energies, dtype=float)
+
+    def landau_zener_state_energies(self):
+        """
+        :return:
+            The energies whose gaps the Landau-Zener detector monitors, in
+            raw state order.  They differ from the propagated energies only
+            for a backend that declares :attr:`landau_zener_energies`.
+        """
+
+        if self.landau_zener_energies is None:
+            return self.adiabatic_state_energies()
+
+        return np.asarray(self.landau_zener_energies, dtype=float)
 
     def raw_to_tracked_permutation(self):
         """
@@ -1939,7 +1956,12 @@ class BackendStateProvider(ElectronicStateProvider):
                                        dtype=float)),
             overlap_source=snapshot.overlap_source)
 
+        ladder = (snapshot.spin_metadata or {}).get('singlet_ladder', None)
+
         return ElectronicStateResult(
+            landau_zener_energies=(
+                None if ladder is None else
+                np.asarray(ladder['lz_energies'], dtype=float)),
             geometry=np.asarray(snapshot.geometry, dtype=float),
             ground_energy=float(snapshot.reference_energy),
             excitation_energies=response_energies,

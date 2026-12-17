@@ -260,6 +260,8 @@ from .wignersampling import WignerSamplingDriver
 from .landauzener import (LandauZenerEventDetector, LandauZenerEvent,
                           ThreePointGapFitter, FivePointGapFitter,
                           create_gap_fitter, landau_zener_probability)
+from .singletladder import (SingletLadder, SingletLadderError,
+                            SingletLadderOptions, build_singlet_ladder)
 from .surfacehoppingsettings import SurfaceHoppingSettings
 from .surfacehoppingtracker import (StateDescriptors, DescriptorStateTracker,
                                     OverlapStateTracker,

@@ -197,6 +197,13 @@ class SurfaceHoppingSettings:
         Path of the machine-readable per-step diagnostics file.
     :param checkpoint_file:
         Path of the restart checkpoint file.
+    :param checkpoint_archive_interval:
+        Number of steps between additional checkpoints that are never
+        overwritten (``<checkpoint_file>.step_<n>``); 0 writes none.  They
+        allow a restart from the middle of a trajectory.
+    :param record_phase_space:
+        Whether every diagnostics record stores the positions (nm) and
+        velocities (nm/ps) of the retained endpoint.
     :param trajectory_id:
         Identifier written into every diagnostics record.
     """
@@ -234,6 +241,8 @@ class SurfaceHoppingSettings:
     diagnostics_file: str = 'surface_hopping.jsonl'
     checkpoint_file: str = 'surface_hopping_checkpoint.npz'
     trajectory_id: str = 'traj0'
+    checkpoint_archive_interval: int = 0
+    record_phase_space: bool = False
 
     #: Names of settings whose change invalidates a checkpoint.
     FINGERPRINT_KEYS = ('surface_hopping_method', 'number_of_states',
@@ -437,6 +446,11 @@ class SurfaceHoppingSettings:
         assert_msg_critical(
             int(self.checkpoint_interval) >= 0,
             'SurfaceHoppingSettings: checkpoint_interval must be '
+            'non-negative.')
+
+        assert_msg_critical(
+            int(self.checkpoint_archive_interval) >= 0,
+            'SurfaceHoppingSettings: checkpoint_archive_interval must be '
             'non-negative.')
 
         self._validate_allowed_transitions()
