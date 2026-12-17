@@ -588,10 +588,69 @@ class ReactionMatcher:
         for n in nodes[1:]:
             other = graph.copy()
             other.nodes[n]['assist_id'] = -2
-            GM = self.get_graph_matcher(first, other)
+
+            # Searching the whole graph directly takes minutes on large molecules with many alike groups, mostly to
+            # show that no symmetry exists. Refined colors reject most of these cases at once and restrict the
+            # search to atoms of the same color. Every isomorphism keeps the colors, so no symmetry is missed.
+            first_colors, other_colors = self._refine_colors(first, other)
+            if Counter(first_colors.values()) != Counter(
+                    other_colors.values()):
+                return False
+
+            A = nx.Graph(first.edges)
+            B = nx.Graph(other.edges)
+            A.add_nodes_from(first.nodes)
+            B.add_nodes_from(other.nodes)
+            nx.set_node_attributes(A, first_colors, 'color')
+            nx.set_node_attributes(B, other_colors, 'color')
+
+            def node_match(a, b):
+                self._check_time()
+                return a['color'] == b['color']
+
+            GM = GraphMatcher(A, B, node_match=node_match)
             if not GM.is_isomorphic():
                 return False
         return True
+
+    def _refine_colors(self, A, B):
+        """
+        Refine the colors of the nodes of A and B together, starting from the attributes that the graph matcher
+        compares, until the colors are stable. The colors of A and B can be compared with each other.
+        Returns one dictionary from node to color for each graph.
+        """
+        graphs = (A, B)
+        colors = []
+        for graph in graphs:
+            labels = {}
+            for n, data in graph.nodes(data=True):
+                label = (data['elem'], data.get('assist_id', -1))
+                if self._reduce_hydrogen:
+                    label += (data.get('H_bond_count', 0), )
+                labels[n] = label
+            colors.append(labels)
+
+        # Each round splits color classes or leaves them unchanged, so a round without new classes is the last
+        n_colors = -1
+        while True:
+            self._check_time()
+            signatures = []
+            for graph, graph_colors in zip(graphs, colors):
+                signatures.append({
+                    n: (graph_colors[n],
+                        tuple(sorted(graph_colors[m] for m in graph[n])))
+                    for n in graph.nodes
+                })
+            all_signatures = sorted(
+                {s for graph_signatures in signatures
+                 for s in graph_signatures.values()})
+            ids = {s: i for i, s in enumerate(all_signatures)}
+            colors = [{n: ids[s]
+                       for n, s in graph_signatures.items()}
+                      for graph_signatures in signatures]
+            if len(ids) == n_colors:
+                return colors[0], colors[1]
+            n_colors = len(ids)
 
     def _get_neighbourhood_hashes(self, graph, depth):
         """
