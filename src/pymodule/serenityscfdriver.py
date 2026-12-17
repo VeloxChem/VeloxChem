@@ -316,6 +316,13 @@ def parse_serenity_lr_output(text):
 # ||[F,P]|| ~ 9e-9 (1e-10/1e-10/1e-9 did not converge in 52 cycles).
 SERENITY_ROHF_NESTING_TOLERANCE = 1.0e-6
 CUHF_SCF_THRESHOLDS = {'rmsd': 5.0e-9, 'diis': 2.0e-8}
+# A CUHF reference can satisfy Serenity's "any two of three" SCF rule through
+# |dE| and rmsd(P) while its first-order orbital gradient is still marginally
+# too large for the ROHF excited-state-gradient equations.  A same-geometry
+# polish makes the second-order energy test deliberately unreachable, forcing
+# both first-order tests (rmsd(P) and ||[F,P]||) to pass.  This is used only
+# after the explicit occupied-space nesting preflight has failed.
+CUHF_NESTING_POLISH_ENERGY_THRESHOLD = 1.0e-12
 
 
 def occupied_space_nesting(C_alpha, C_beta, S, occ_alpha, occ_beta):
@@ -956,6 +963,88 @@ class SerenityScfDriver:
             self._pending_scf_guess = None
 
         return self._scf_results
+
+    def _ensure_cuhf_gradient_compatible(self, molecule):
+        """Polishes a marginal CUHF reference before an ROHF gradient.
+
+        Serenity terminates an SCF after any two of ``|dE|``, ``rmsd(P)`` and
+        ``||[F,P]||`` meet their thresholds.  Its ROHF excited-state-gradient
+        implementation has an additional, first-order requirement: the
+        minority-spin occupied space must be nested in the majority-spin
+        occupied space to :data:`SERENITY_ROHF_NESTING_TOLERANCE`.  Very
+        rarely, an energy+rmsd termination leaves that nesting error just
+        above the gradient limit even with the tightened CUHF defaults.
+
+        The normal SCF path is not changed.  Only a reference that fails the
+        explicit nesting preflight is projected at the *same geometry* into a
+        fresh Serenity System and reconverged with an effectively disabled
+        energy test.  Serenity must then satisfy both first-order residual
+        tests.  The fresh System also preserves the geometry-cache invariant
+        used by the dynamics adapter.
+
+        :return:
+            ``True`` if a polish was required, otherwise ``False``.
+        """
+
+        if self.rohf_type != 'CUHF':
+            return False
+
+        initial = None if self._scf_results is None else self._scf_results.get(
+            'occupied_space_nesting')
+        if initial is None:
+            raise SerenityCalculationError(
+                'CUHF reference has no occupied-space nesting diagnostic; '
+                'the ROHF excited-state gradient cannot be preflighted.',
+                stage='scf')
+        initial = dict(initial)
+        if initial.get('within_serenity_rohf_tolerance', False):
+            return False
+
+        source_system = self._system
+        source_system_name = self._system_name
+        source_scf_revision = self._scf_revision
+        original_energy_threshold = self.scf_energy_threshold
+
+        try:
+            self.scf_energy_threshold = (
+                CUHF_NESTING_POLISH_ENERGY_THRESHOLD)
+            self._invalidate_cache()
+            self._ensure_system(molecule)
+            self._project_scf_guess_from(source_system, {
+                'source_system_name': source_system_name,
+                'source_scf_revision': int(source_scf_revision),
+                'recovery_reason': 'cuhf_rohf_nesting_preflight',
+                'initial_occupied_space_nesting': initial,
+            })
+            self._compute_energy_master(molecule)
+        finally:
+            # The polished System retains the thresholds with which it was
+            # actually converged.  Restoring the driver option here ensures
+            # the next fresh geometry takes the normal CUHF defaults.
+            self.scf_energy_threshold = original_energy_threshold
+
+        final = None if self._scf_results is None else self._scf_results.get(
+            'occupied_space_nesting')
+        final = None if final is None else dict(final)
+        recovery = {
+            'triggered': True,
+            'method': 'same_geometry_first_order_residual_polish',
+            'energy_threshold':
+                CUHF_NESTING_POLISH_ENERGY_THRESHOLD,
+            'initial_occupied_space_nesting': initial,
+            'final_occupied_space_nesting': final,
+        }
+        if self._scf_provenance is not None:
+            self._scf_provenance['cuhf_nesting_recovery'] = recovery
+
+        if (final is None or not final.get(
+                'within_serenity_rohf_tolerance', False)):
+            raise SerenityCalculationError(
+                'CUHF reference remains incompatible with Serenity ROHF '
+                'gradients after same-geometry residual polishing.',
+                stage='scf', details=recovery)
+
+        return True
 
     @staticmethod
     def _last_scf_cycle(output):

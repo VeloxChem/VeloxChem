@@ -2502,6 +2502,12 @@ class SerenitySFAdapter(ElectronicBackendAdapter):
         # a reused SCF is not attributed to this task.
         self.scf_driver.last_serenity_output.clear()
         self.scf_driver._compute_energy_master(molecule)
+        # A CUHF SCF may satisfy Serenity's any-two-of-three convergence rule
+        # while its occupied spaces are marginally outside the stricter ROHF
+        # excited-state-gradient nesting contract.  Preflight and, only when
+        # required, perform a same-geometry first-order-residual polish before
+        # paying for the SF response and Z-vector solves.
+        self.scf_driver._ensure_cuhf_gradient_compatible(molecule)
         mode = self.scf_driver._current_scf_mode
 
         task = driver._run_excited_gradient_task(mode)
