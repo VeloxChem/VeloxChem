@@ -219,6 +219,30 @@ class TestReactionMatcher:
         assert breaking_bonds == {(1, 99)}
         assert forming_bonds == {(42, 99), (36, 101)}
 
+    def test_gold_complex(self):
+        # 157-atom gold-catalyzed intermediate. The reactant and product are
+        # nearly isomorphic (2 breaking + 2 forming bonds) but heavily
+        # reordered, and contain many alike groups, which used to make the
+        # symmetry check of the assist-id search take minutes.
+        data_path = Path(__file__).parent / 'data'
+        rea = Molecule.read_xyz_file(str(data_path / 'reamatcher_au_rea.xyz'))
+        pro = Molecule.read_xyz_file(str(data_path / 'reamatcher_au_int.xyz'))
+
+        breaking_bonds, forming_bonds = self.run_graph_matcher(
+            rea=[rea],
+            pro=[pro],
+        )
+        assert breaking_bonds == {(110, 117), (126, 127)}
+        # Atoms 125 (C=O) and 126 (C-O-H) are the two resonance-equivalent
+        # oxygens of a carboxyl group on C124, and atoms 150, 151 and 152 are
+        # the equivalent oxygens of the sulfonate group on S149, which takes
+        # the proton. Each choice gives a minimal mapping.
+        carboxyl_bonds = [(117, 125), (117, 126)]
+        sulfonate_bonds = [(127, 150), (127, 151), (127, 152)]
+        assert forming_bonds in [{a, b}
+                                 for a in carboxyl_bonds
+                                 for b in sulfonate_bonds]
+
     def test_hydrogen_reduction(self):
         # SN2 on decyl chloride, large enough for the hydrogens to be reduced into their parent atoms
         rea = Molecule.read_smiles('CCCCCCCCCCCl.[OH-]')
