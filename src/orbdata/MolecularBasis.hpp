@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -39,6 +39,8 @@
 #include <vector>
 
 #include "AtomBasis.hpp"
+#include "AtomBasisGroup.hpp"
+#include "AtomBasisPairGroup.hpp"
 #include "Molecule.hpp"
 #include "AtomCorePotential.hpp"
 
@@ -100,9 +102,34 @@ class CMolecularBasis
     /// @return The molecular basis for selected atoms.
     auto slice(const std::vector<int> &atoms) const -> CMolecularBasis;
 
+    /// @brief Gets vector of atom basis groups, one per unique atom basis in
+    /// molecular basis. Groups refer to atom bases owned by this molecular
+    /// basis and are invalidated by any modification of it.
+    /// @return The vector of atom basis groups.
+    auto basis_groups() const -> std::vector<CAtomBasisGroup>;
+
+    /// @brief Gets vector of atom basis pair groups for unique pairs of atom
+    /// bases in molecular basis. Groups refer to atom bases owned by this
+    /// molecular basis and are invalidated by any modification of it.
+    /// @return The vector of atom basis pair groups.
+    auto basis_pair_groups() const -> std::vector<CAtomBasisPairGroup>;
+
+    /// @brief Gets vector of atom basis pair groups pairing atom bases of this
+    /// molecular basis on bra side with atom bases of other molecular basis on
+    /// ket side. Groups refer to atom bases owned by both molecular bases, which
+    /// must outlive the groups and invalidate them when modified.
+    /// @param other The molecular basis on ket side.
+    /// @return The vector of atom basis pair groups.
+    auto basis_pair_groups(const CMolecularBasis &other) const -> std::vector<CAtomBasisPairGroup>;
+
     /// @brief Gets vector of unique atom bases.
     /// @return The vector of atom bases.
-    auto basis_sets() const -> std::vector<CAtomBasis>;
+    auto basis_sets() const -> const std::vector<CAtomBasis> &;
+
+    /// @brief Gets unique atom basis with specific index.
+    /// @param index The index of unique atom basis.
+    /// @return The constant reference to atom basis.
+    auto basis_set(const int index) const -> const CAtomBasis &;
 
     /// @brief Gets vector of indices for atom bases.
     /// @return The vector of indices for atom bases.
@@ -195,6 +222,10 @@ class CMolecularBasis
     /// @return The vector of atomic indices.
     auto atomic_indices(const std::vector<int> &atoms, const int angular_momentum, const size_t npgtos) const -> std::vector<int>;
 
+    /// @brief Determines number of basis functions in molecular basis.
+    /// @return The number of basis functions.
+    auto number_of_basis_functions() const -> size_t;
+
     /// @brief Determines number of basis functions with specific angular
     /// momentum in molecular basis.
     /// @param angular_momentum The angular momentum of basis functions.
@@ -264,7 +295,8 @@ class CMolecularBasis
     /// @return The number of primitive atomic orbitals.
     auto dimensions_of_primitive_basis() const -> size_t;
 
-    /// @brief Gets name of molecular basis.
+    /// @brief Gets name of molecular basis, dummy atoms (Bq) not counted and
+    /// ghost atoms (Bq_O) counted.
     /// @return the name of molecular basis.
     std::string get_label() const;
 
@@ -283,8 +315,10 @@ class CMolecularBasis
     /// @return The vector of basis function indices.
     auto index_map(const std::vector<int> &atoms, const int angular_momentum, const size_t npgtos) const -> std::vector<size_t>;
 
-    /// @brief Gets main atom basis label in molecular basis.
-    /// @return The main atom basis label.
+    /// @brief Gets main atom basis label in molecular basis, the label on the
+    /// most atoms, dummy atoms (Bq) not counted and ghost atoms (Bq_O) counted.
+    /// @return The main atom basis label, or an empty string if there are only
+    /// dummy atoms.
     auto main_basis_label() const -> std::string;
 
     /// @brief Creates string representation map of basis functions.
@@ -304,7 +338,8 @@ class CMolecularBasis
     /// @brief The vector of atom basis sets indices.
     std::vector<int> _indices;
 
-    /// @brief Gets atom basis labels frequency map.
+    /// @brief Gets atom basis labels frequency map, dummy atoms (Bq) not
+    /// counted and ghost atoms (Bq_O) counted.
     /// @return The labels frequency map.
     auto _labels_frequency_map() const -> std::unordered_map<std::string, int>;
 };

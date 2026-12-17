@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -39,7 +39,7 @@ from .profiler import Profiler
 from .distributedarray import DistributedArray
 from .cppsolverbase import ComplexResponseSolverBase
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           ri_sanity_check, dft_sanity_check, pe_sanity_check,
+                           dft_and_ri_sanity_check, pe_sanity_check,
                            solvation_model_sanity_check, gostshyp_sanity_check,
                            environment_compatibility_sanity_check)
 from .errorhandler import assert_msg_critical
@@ -52,7 +52,8 @@ from .resultsio import (clear_group_in_hdf5, write_rsp_full_solution_to_hdf5,
 
 class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
     """
-    Implements the complex linear response solver.
+    Implements the complex linear response solver for an unrestricted
+    reference.
 
     # vlxtag: UHF, Absorption, CPP
     # vlxtag: UKS, Absorption, CPP
@@ -63,6 +64,20 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
     def _get_precond(self, orb_ene, nocc, norb, w, d):
         """
         Constructs the preconditioners.
+
+        :param orb_ene:
+            The alpha and beta orbital energies.
+        :param nocc:
+            The numbers of alpha and beta occupied orbitals.
+        :param norb:
+            The number of orbitals.
+        :param w:
+            The frequency.
+        :param d:
+            The damping parameter.
+
+        :return:
+            The distributed preconditioners, four columns.
         """
 
         orb_ene_a, orb_ene_b = orb_ene
@@ -133,6 +148,22 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         """
         Solves for the response vector iteratively while checking the residuals
         for convergence.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param v_grad:
+            Not supported for an unrestricted reference; None computes the
+            right-hand sides for the B operator.
+
+        :return:
+            On the master rank, a dictionary of the operators, components,
+            frequencies, response functions, solutions and molecular mass; on
+            the other ranks, the solutions only. An empty dictionary if not
+            converged.
         """
 
         # take care of quadrupole components
@@ -184,10 +215,9 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         if self.filename is not None and self.checkpoint_file is None:
             self.checkpoint_file = f'{self.filename}_rsp.h5'
 
-        # check RI setup
-        ri_sanity_check(self)
-        # check dft setup
-        dft_sanity_check(self, 'compute')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute')
+
         # check pe setup
         pe_sanity_check(self, molecule=molecule)
         # check solvation model setup
@@ -246,17 +276,13 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         # GOSTSHYP information
         self._init_gostshyp(molecule, basis, scf_results)
 
-        # TODO: enable PE
-        assert_msg_critical(
-            not self._pe, f'{type(self).__name__}: ' +
-            'not yet implemented for polarizable embedding')
-
         # right-hand side (gradient)
         if self.rank == mpi_master():
             self.nonlinear = (v_grad is not None)
         self.nonlinear = self.comm.bcast(self.nonlinear, root=mpi_master())
 
-        # For now, 'nonlinear' is not supported for unrestricted case.
+        # nonlinear response (an external right-hand side) is not supported
+        # here
         assert_msg_critical(
             not self.nonlinear,
             f'{type(self).__name__}: ' + 'not implemented for nonlinear')
@@ -277,7 +303,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                      scf_results,
                                                      spin='beta')
 
-            # for unrestricted
+            # get_complex_prop_grad includes the factor sqrt(2) of a
+            # restricted reference; one spin has none
             b_grad_alpha /= sqrt_2
             b_grad_beta /= sqrt_2
 
@@ -380,8 +407,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
 
             checkpoint_frequencies = self._read_frequencies_from_checkpoint()
 
-            # Note that we only handle the restart with additional frequencies when
-            # `self.nonlinear` is inactive
+            # A restart with additional frequencies is handled only without
+            # nonlinear.
 
             # print warning if frequencies is not present in the restart file
             if checkpoint_frequencies is None and not self.nonlinear:
@@ -471,21 +498,28 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                         extra_dist_rhs[key] = DistributedArray(
                             rhs_mat, self.comm)
 
+                    # projected onto the complement of the subspace restored
+                    # from the checkpoint; nothing may be left when it already
+                    # contains the guesses
                     bger, bung = self._setup_trials(extra_dist_rhs,
-                                                    extra_precond)
+                                                    extra_precond,
+                                                    self._dist_bger,
+                                                    self._dist_bung,
+                                                    allow_empty=True)
 
-                    profiler.set_timing_key('Preparation')
+                    if self._get_num_trial_vectors(bger, bung) > 0:
+                        profiler.set_timing_key('Preparation')
 
-                    self._e2n_half_size(bger,
-                                        bung,
-                                        molecule,
-                                        basis,
-                                        scf_results,
-                                        eri_dict,
-                                        dft_dict,
-                                        pe_dict,
-                                        profiler,
-                                        method_type='unrestricted')
+                        self._e2n_half_size(bger,
+                                            bung,
+                                            molecule,
+                                            basis,
+                                            scf_results,
+                                            eri_dict,
+                                            dft_dict,
+                                            pe_dict,
+                                            profiler,
+                                            method_type='unrestricted')
 
         # generate initial guess from scratch
         else:
@@ -632,11 +666,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
 
             profiler.stop_timer('Orthonorm.')
 
-            if self.rank == mpi_master():
-                n_new_trials = new_trials_ger.shape(1) + new_trials_ung.shape(1)
-            else:
-                n_new_trials = None
-            n_new_trials = self.comm.bcast(n_new_trials, root=mpi_master())
+            n_new_trials = self._get_num_trial_vectors(new_trials_ger,
+                                                       new_trials_ung)
 
             if iter_per_trial_in_hours is not None:
                 next_iter_in_hours = iter_per_trial_in_hours * n_new_trials
@@ -680,6 +711,7 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
 
         profiler.check_memory_usage('End of CPP solver')
         profiler.print_memory_usage(self.ostream)
+        self._print_ri_memory_check()
 
         self._dist_bger = None
         self._dist_bung = None
@@ -688,6 +720,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
 
         self._dist_fock_ger = None
         self._dist_fock_ung = None
+
+        self._release_freed_memory()
 
         # calculate response functions
         if not self.nonlinear:
@@ -704,7 +738,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                      scf_results,
                                                      spin='beta')
 
-            # for unrestricted
+            # get_complex_prop_grad includes the factor sqrt(2) of a
+            # restricted reference; one spin has none
             a_grad_alpha /= sqrt_2
             a_grad_beta /= sqrt_2
 
@@ -715,6 +750,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                             self.a_components, a_grad_alpha, a_grad_beta)
                     }
                     rsp_funcs = {}
+
+                    solutions_write_time = 0.0
 
                     # final h5 file for response solutions
                     if self.filename is not None:
@@ -745,21 +782,24 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                        w)] = -(np.dot(va[aop][0], x_alpha) +
                                                np.dot(va[aop][1], x_beta))
 
-                            # Note: flip sign for imaginary a_operator
+                            # flip sign for imaginary a_operator
                             if self.is_imag(self.a_operator):
                                 rsp_funcs[(aop, bop, w)] *= -1.0
 
                         # write solutions to h5 file
                         if (self.save_solutions and final_h5_fname is not None):
+                            write_t0 = tm.time()
                             write_rsp_full_solution_to_hdf5(
                                 final_h5_fname, x, op_w_ind, len(solutions))
+                            solutions_write_time += tm.time() - write_t0
 
                 if self.rank == mpi_master():
                     # print information about h5 file for response solutions
                     if (self.save_solutions and final_h5_fname is not None):
                         self.ostream.print_info(
                             'Response solution vectors written to file: ' +
-                            final_h5_fname)
+                            f'{final_h5_fname} ' +
+                            f'(took {solutions_write_time:.2f} sec).')
                         self.ostream.print_blank()
                         self.ostream.flush()
 
@@ -769,6 +809,7 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                         'b_operator': self.b_operator,
                         'b_components': self.b_components,
                         'frequencies': np.array(self.frequencies),
+                        'damping': self.damping,
                         'response_functions': rsp_funcs,
                         'solutions': solutions,
                         'molecular_mass_amu': float(sum(molecule.get_masses())),
@@ -819,6 +860,36 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
         """
         Solves one reduced unrestricted CPP linear system and forms the
         corresponding solution, residual, and projected property.
+
+        :param op:
+            The operator component.
+        :param w:
+            The frequency.
+        :param n_ger:
+            The number of gerade trial vectors.
+        :param n_ung:
+            The number of ungerade trial vectors.
+        :param e2gg:
+            The projected E[2] of the gerade trial vectors.
+        :param e2uu:
+            The projected E[2] of the ungerade trial vectors.
+        :param s2ug:
+            The projected S[2] between ungerade and gerade trial vectors.
+        :param dist_grad:
+            The distributed right-hand sides, keyed by (operator component,
+            frequency).
+        :param v_grad:
+            The full right-hand sides on the master rank, for the property.
+        :param nocc_a:
+            The number of alpha occupied orbitals.
+        :param nocc_b:
+            The number of beta occupied orbitals.
+        :param norb:
+            The number of orbitals.
+
+        :return:
+            A dictionary of the solution, the residual, the property (master
+            rank) and the Fock matrix (with nonlinear).
         """
 
         grad_rg = dist_grad[(op, w)].get_column(0)
@@ -956,8 +1027,32 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                    molecule, basis, scf_results, eri_dict,
                                    dft_dict, pe_dict, profiler):
         """
-        Collapses the reduced space to a basis built from the largest
-        unconverged solution vectors and rebuilds associated sigma data.
+        Collapses the reduced space to a basis built from the unconverged
+        solution vectors with the largest residual norms and rebuilds
+        associated sigma data.
+
+        :param active_keys:
+            The (operator component, frequency) keys of the unconverged
+            solutions.
+        :param solutions:
+            The current solutions, keyed by (operator component, frequency).
+        :param residual_norms:
+            The relative residual norms, keyed by (operator component,
+            frequency).
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param eri_dict:
+            The dictionary containing ERI information.
+        :param dft_dict:
+            The dictionary containing DFT information.
+        :param pe_dict:
+            The dictionary containing PE information.
+        :param profiler:
+            The profiler.
         """
 
         ranked_keys = sorted(active_keys,
@@ -1019,7 +1114,26 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                    w,
                                    normalize_densities=True):
         """
-        Gets CPP property densities.
+        Gets CPP property densities (detachment and attachment parts of the
+        absorption or ECD at one frequency).
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param scf_results:
+            The dictionary of tensors from converged SCF wavefunction.
+        :param cpp_results:
+            The CPP results, from compute or read from an h5 file.
+        :param w:
+            The frequency.
+        :param normalize_densities:
+            The flag for dividing both densities by |Tr(D S)| of the
+            detachment density D.
+
+        :return:
+            The detachment and attachment property densities on the master
+            rank, None on the other ranks.
         """
 
         assert_msg_critical(self.property in ['absorption', 'ecd'],
@@ -1073,7 +1187,8 @@ class ComplexResponseUnrestrictedSolver(ComplexResponseSolverBase):
                                                  scf_results,
                                                  spin='beta')
 
-        # for unrestricted
+        # get_complex_prop_grad includes the factor sqrt(2) of a restricted
+        # reference; one spin has none
         sqrt_2 = np.sqrt(2.0)
         a_grad_alpha /= sqrt_2
         a_grad_beta /= sqrt_2

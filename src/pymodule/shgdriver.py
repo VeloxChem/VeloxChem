@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -37,24 +37,27 @@ import time
 import sys
 
 from .oneeints import compute_electric_dipole_integrals
+from .riresponse import lend_ri
+from .rijkresponse import initialize_ri_jk
 from .veloxchemlib import mpi_master, hartree_in_wavenumber
 from .profiler import Profiler
-from .outputstream import OutputStream
+from .outputstream import OutputStream, format_float
 from .cppsolver import ComplexResponseSolver
 from .linearsolver import LinearSolver
 from .nonlinearsolver import NonlinearSolver
 from .distributedarray import DistributedArray
 from .firstorderprop import FirstOrderProperties
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           ri_sanity_check, dft_sanity_check,
+                           dft_and_ri_sanity_check,
                            nonlinear_response_environment_sanity_check)
+from .errorhandler import assert_msg_critical
 from .checkpoint import (check_distributed_focks, read_distributed_focks,
                          write_distributed_focks)
 
 
 class ShgDriver(NonlinearSolver):
     """
-    Implements a quadratic response driver for SHG calculations
+    Implements a quadratic response driver for SHG calculations.
 
     # vlxtag: RHF, SHG, QR
     # vlxtag: RKS, SHG, QR
@@ -67,15 +70,10 @@ class ShgDriver(NonlinearSolver):
     Instance variables
         - is_converged: The flag for convergence.
         - frequencies: The frequencies.
-        - comp: The list of all the gamma tensor components
         - damping: The damping parameter.
         - conv_thresh: The convergence threshold for the solver.
         - max_iter: The maximum number of solver iterations.
-        - a_operator: The A operator.
-        - b_operator: The B operator.
-        - c_operator: The C operator.
-        - a_components: Cartesian components of the A operator.
-        - b_components: Cartesian components of the B operator.
+        - shg_type: 'full' or 'reduced' SHG calculation.
     """
 
     def __init__(self, comm=None, ostream=None):
@@ -97,14 +95,7 @@ class ShgDriver(NonlinearSolver):
 
         # cpp settings
         self.frequencies = (0,)
-        self.comp = None
         self.damping = 1000.0 / hartree_in_wavenumber()
-
-        self.a_operator = 'dipole'
-        self.b_operator = 'dipole'
-        self.c_operator = 'dipole'
-        self.a_components = 'xyz'
-        self.b_components = 'xyz'
 
         self.shg_type = 'full'
 
@@ -112,15 +103,12 @@ class ShgDriver(NonlinearSolver):
         self._input_keywords['response'].update({
             'frequencies': ('seq_range', 'frequencies'),
             'damping': ('float', 'damping parameter'),
-            'a_operator': ('str_lower', 'A operator'),
-            'b_operator': ('str_lower', 'B operator'),
-            'c_operator': ('str_lower', 'C operator'),
             'shg_type': ('str_lower', 'full or reduced SHG calculation'),
         })
 
     def update_settings(self, rsp_dict, method_dict=None):
         """
-        Updates response and method settings in SHG driver
+        Updates response and method settings in SHG driver.
 
         :param rsp_dict:
             The dictionary of response input.
@@ -133,6 +121,17 @@ class ShgDriver(NonlinearSolver):
 
         super().update_settings(rsp_dict, method_dict)
 
+    def _get_nonlinear_fock_modes(self):
+        """
+        Gets the modes of the nonlinear Fock builds this driver makes, which
+        shg_type chooses.
+
+        :return:
+            A tuple of modes.
+        """
+
+        return ('shg_red',) if self.shg_type == 'reduced' else ('shg',)
+
     def compute(self, molecule, ao_basis, scf_results):
         """
         Computes the isotropic quadratic response function for second-harmonic
@@ -140,14 +139,22 @@ class ShgDriver(NonlinearSolver):
 
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
 
         :return:
-              A dictonary containing the E[3], X[2], A[2] contractions
+            A dictionary of the dipole moment ('dipole'), the beta vector for
+            each frequency ('beta') and its projection on the dipole moment
+            ('beta_bar'), on the master rank; None on the other ranks.
         """
+
+        # sanity check
+        assert_msg_critical(
+            self.shg_type in ('full', 'reduced'),
+            f'{type(self).__name__}: shg_type must be full or reduced, not ' +
+            f'{self.shg_type}')
 
         if self.norm_thresh is None:
             self.norm_thresh = self.conv_thresh * 1.0e-6
@@ -167,11 +174,8 @@ class ShgDriver(NonlinearSolver):
         if self.filename is not None and self.checkpoint_file is None:
             self.checkpoint_file = f'{self.filename}_rsp.h5'
 
-        # check RI setup
-        ri_sanity_check(self)
-
-        # check dft setup
-        dft_sanity_check(self, 'compute', 'nonlinear')
+        # check DFT and RI setup
+        dft_and_ri_sanity_check(self, 'compute', 'nonlinear')
 
         profiler = Profiler({
             'timing': self.timing,
@@ -205,20 +209,23 @@ class ShgDriver(NonlinearSolver):
         if self.rank == mpi_master():
             mu_dipole_mats = compute_electric_dipole_integrals(
                 molecule, ao_basis)
-            # Note: nonliear response uses r instead of mu for dipole operator
+            # Nonlinear response uses r instead of mu as the dipole operator
             dipole_mats = (mu_dipole_mats[0] * (-1.0),
                            mu_dipole_mats[1] * (-1.0),
                            mu_dipole_mats[2] * (-1.0))
         else:
             dipole_mats = tuple()
 
+        # SHG is a dipole property, as THG and TPA are: the operators are
+        # fixed, and the X[2] and A[2] terms below use the dipole integrals.
+        operator = 'dipole'
+        component = 'xyz'
+
         linear_solver = LinearSolver(self.comm, self.ostream)
-        a_grad = linear_solver.get_complex_prop_grad(self.a_operator,
-                                                     self.a_components,
+        a_grad = linear_solver.get_complex_prop_grad(operator, component,
                                                      molecule, ao_basis,
                                                      scf_results)
-        b_grad = linear_solver.get_complex_prop_grad(self.b_operator,
-                                                     self.b_components,
+        b_grad = linear_solver.get_complex_prop_grad(operator, component,
                                                      molecule, ao_basis,
                                                      scf_results)
 
@@ -228,20 +235,18 @@ class ShgDriver(NonlinearSolver):
             a_grad = list(a_grad)
             for ind in range(len(a_grad)):
                 a_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
-                if self.a_operator == 'dipole':
+                # Nonlinear response uses r instead of mu as the dipole operator
+                if operator == 'dipole':
                     a_grad[ind] *= -1.0
 
             b_grad = list(b_grad)
             for ind in range(len(b_grad)):
                 b_grad[ind] *= inv_sqrt_2
-                # Note: nonliear response uses r instead of mu for dipole operator
-                if self.b_operator == 'dipole':
+                # Nonlinear response uses r instead of mu as the dipole operator
+                if operator == 'dipole':
                     b_grad[ind] *= -1.0
 
-        # Storing the dipole integral matrices used for the X[3],X[2],A[3] and
-        # A[2] contractions in MO basis
-        # note: use plain addition instead of sum
+        # The A frequencies, 2w (plain addition instead of sum)
         wa = [x[0] + x[1] for x in zip(self.frequencies, self.frequencies)]
 
         freqpairs = [wl for wl in zip(self.frequencies, self.frequencies)]
@@ -258,6 +263,8 @@ class ShgDriver(NonlinearSolver):
             AB.update(A)
             AB.update(B)
 
+            # The dipole integral matrices in MO basis, used for the X[2] and
+            # A[2] contractions
             X = {
                 'x': 2 * self.ao2mo(mo, dipole_mats[0]),
                 'y': 2 * self.ao2mo(mo, dipole_mats[1]),
@@ -265,9 +272,23 @@ class ShgDriver(NonlinearSolver):
             }
         else:
             X = None
-            self.comp = None
 
         # Computing the first-order response vectors (3 per frequency)
+
+        # Set before the RI-JK B vectors or the RI-J integrals are set up:
+        # their budget keeps back the smallest batch of the nonlinear Fock
+        # builds.
+        self._set_ri_reserve_floor(molecule, ao_basis, scf_results)
+
+        # The RI-JK B vectors are formed before the solvers this driver drives
+        # are made and lent to each of them (riresponse.lend_ri), rather than
+        # formed by each. The integral setup in compute_quad_components uses
+        # them again.
+        #
+        # NOTE: not gated on _uses_ri_jk(), for the reason given in
+        # NonlinearSolver._init_eri.
+        if self.ri_jk and not self._ri_fallback:
+            initialize_ri_jk(self, molecule, ao_basis)
 
         N_drv = ComplexResponseSolver(self.comm, self.ostream)
 
@@ -276,7 +297,8 @@ class ShgDriver(NonlinearSolver):
             'conv_thresh', 'max_iter', 'eri_thresh', 'timing',
             'memory_profiling', 'batch_size', 'restart', 'xcfun', 'grid_level',
             'potfile', 'electric_field', 'program_end_time', '_debug',
-            '_block_size_factor', 'ri_coulomb'
+            '_block_size_factor',
+            'ri_auxiliary_basis', 'xc_screening_threshold'
         ]
 
         for key in cpp_keywords:
@@ -287,7 +309,8 @@ class ShgDriver(NonlinearSolver):
             fpath = fpath.with_name(fpath.stem)
             N_drv.checkpoint_file = str(fpath) + '_shg.h5'
 
-        N_results = N_drv.compute(molecule, ao_basis, scf_results, AB)
+        with lend_ri(self, N_drv):
+            N_results = N_drv.compute(molecule, ao_basis, scf_results, AB)
 
         self._is_converged = N_drv.is_converged
 
@@ -299,10 +322,16 @@ class ShgDriver(NonlinearSolver):
         # Compute the isotropic parallel beta vector
 
         beta = self.compute_quad_components(Focks, freqpairs, X, d_a_mo, Nx,
-                                            self.comp, scf_results, molecule,
-                                            ao_basis, profiler)
+                                            scf_results, molecule, ao_basis,
+                                            profiler)
 
         profiler.end(self.ostream)
+
+        # The RI memory check of this driver's own Fock builds; the solvers
+        # it drives print their own.
+        self._print_ri_memory_check()
+
+        self._release_freed_memory()
 
         # Compute dipole vector
         scf_prop = FirstOrderProperties(self.comm, self.ostream)
@@ -390,32 +419,36 @@ class ShgDriver(NonlinearSolver):
         else:
             return None
 
-    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx, track,
+    def compute_quad_components(self, Focks, freqpairs, X, d_a_mo, Nx,
                                 scf_results, molecule, ao_basis, profiler):
         """
-        Computes all the relevent terms to compute the isotropic quadratic
+        Computes all the relevant terms to compute the isotropic quadratic
         response function used for SHG.
 
-        :param w:
-            A list of all the frequencies
+        :param Focks:
+            The Fock matrices of the first-order response vectors, from the
+            complex response solver.
+        :param freqpairs:
+            A list of all the frequency pairs
         :param X:
-            A dictonary of matricies containing all the dipole integrals
+            A dictionary of matrices containing all the dipole integrals
         :param d_a_mo:
             The SCF density in MO basis
         :param Nx:
-            A dictonary containing all the response vectors in distributed
+            A dictionary containing all the response vectors in distributed
             form.
         :param scf_results:
             The dictionary of tensors from converged SCF wavefunction.
         :param molecule:
             The molecule.
-        :param basis:
+        :param ao_basis:
             The AO basis.
         :param profiler:
             The profiler.
 
         :return:
-            A dictionary containing all the relevent terms for SHG
+            A dictionary of the beta vector (x, y and z components) for each
+            frequency, on the master rank.
         """
 
         if self.rank == mpi_master():
@@ -431,20 +464,30 @@ class ShgDriver(NonlinearSolver):
 
         nocc = molecule.number_of_alpha_occupied_orbitals(ao_basis)
 
-        eri_dict = self._init_eri(molecule, ao_basis)
+        eri_dict = self._init_eri(molecule, ao_basis, reuse_ri_jk=True)
 
         dft_dict = self._init_dft(molecule, scf_results)
 
         # computing all compounded first-order densities
-        first_order_dens, second_order_dens = self.get_densities(
-            freqpairs, Nx, mo, nocc, norb)
+        (first_order_dens, second_order_dens,
+         ri_jk_factors) = self.get_densities(freqpairs, Nx, mo, nocc, norb)
 
         profiler.check_memory_usage('Densities')
 
-        #  computing the compounded first-order Fock matrices
+        fock_profiler = Profiler({
+            'timing': self.timing,
+            'profiling': self.profiling,
+            'memory_profiling': self.memory_profiling,
+            'memory_tracing': self.memory_tracing,
+        })
+
+        # computing the compounded first-order Fock matrices
         fock_dict = self.get_fock_dict(freqpairs, first_order_dens,
                                        second_order_dens, F0, mo, molecule,
-                                       ao_basis, eri_dict, dft_dict, profiler)
+                                       ao_basis, eri_dict, dft_dict,
+                                       ri_jk_factors, fock_profiler)
+
+        fock_profiler.end(self.ostream)
 
         profiler.check_memory_usage('Focks')
 
@@ -534,7 +577,7 @@ class ShgDriver(NonlinearSolver):
         :param freqpairs:
             A list of the frequency pairs
         :param Nx:
-            A dictonary with all the first-order response vectors in
+            A dictionary with all the first-order response vectors in
             distributed form
         :param mo:
             A matrix containing the MO coefficients
@@ -544,14 +587,24 @@ class ShgDriver(NonlinearSolver):
             Number of orbitals
 
         :return:
-            first_order_dens:
-             A list of first-order one-time tranformed compounded densities
-            second_order_dens:
-             A list of first-order two-time tranformed compounded densities
+            The first-order one-time and two-time transformed compounded
+            densities as distributed arrays, and the RI-JK factors of the
+            two-time ones (None where they are not used, or away from the
+            master rank).
         """
 
         distributed_density_1 = None
         distributed_density_2 = None
+
+        # The factors of the sigma and lambda densities, collected beside them.
+        # These densities are block diagonal in the
+        # orbitals, each a sum of commutators of a first-order response matrix
+        # with a first-order density, which is the four-factor shape of
+        # rijkresponse (left_a, rights_a, left_b, rights_b).
+        ri_jk_factors = None
+
+        if self.rank == mpi_master() and self._uses_ri_jk():
+            ri_jk_factors = (mo[:, :nocc], [], mo[:, nocc:], [])
 
         for (wb, wc) in freqpairs:
 
@@ -565,13 +618,13 @@ class ShgDriver(NonlinearSolver):
                 k_y = self.complex_lrvec2mat(ny, nocc, norb)
                 k_z = self.complex_lrvec2mat(nz, nocc, norb)
 
-                # create the first order single indexed densiteies #
+                # create the first-order single-indexed densities
 
                 D_x = self.commut_mo_density(k_x, nocc)
                 D_y = self.commut_mo_density(k_y, nocc)
                 D_z = self.commut_mo_density(k_z, nocc)
 
-                # create the first order two indexed densities #
+                # create the first-order two-indexed densities
 
                 D_sig_x = 4 * self.commut(k_x, D_x)
                 D_sig_x += 2 * (self.commut(k_x, D_x) + self.commut(k_y, D_y) +
@@ -588,6 +641,24 @@ class ShgDriver(NonlinearSolver):
                 D_lam_xy = self.commut(k_x, D_y) + self.commut(k_y, D_x)
                 D_lam_xz = self.commut(k_x, D_z) + self.commut(k_z, D_x)
                 D_lam_yz = self.commut(k_y, D_z) + self.commut(k_z, D_y)
+
+                # The factors, before the transformation to the atomic orbitals
+                # throws the block structure away. The columns below are the
+                # real parts alone for the reduced way and the real and the
+                # imaginary part of each for the full one; the factors follow
+                # the same choice of shg_type, in the same order.
+                if ri_jk_factors is not None:
+                    mo_occ = mo[:, :nocc]
+                    mo_vir = mo[:, nocc:]
+                    parts = ((np.real,) if self.shg_type == 'reduced'
+                             else (np.real, np.imag))
+                    for dmat in (D_sig_x, D_sig_y, D_sig_z, D_lam_xy, D_lam_xz,
+                                 D_lam_yz):
+                        for part in parts:
+                            ri_jk_factors[1].append(
+                                np.matmul(mo_occ, part(dmat[:nocc, :nocc]).T))
+                            ri_jk_factors[3].append(
+                                np.matmul(mo_vir, part(dmat[nocc:, nocc:]).T))
 
                 # density transformation from MO to AO basis
 
@@ -659,7 +730,7 @@ class ShgDriver(NonlinearSolver):
             else:
                 distributed_density_2.append(dist_den_2_freq, axis=1)
 
-        return distributed_density_1, distributed_density_2
+        return distributed_density_1, distributed_density_2, ri_jk_factors
 
     def get_fock_dict(self,
                       wi,
@@ -671,15 +742,18 @@ class ShgDriver(NonlinearSolver):
                       ao_basis,
                       eri_dict,
                       dft_dict=None,
+                      ri_jk_factors=None,
                       profiler=None):
         """
         Computes the compounded Fock matrices used for the
         isotropic quadratic response function used for SHG
 
         :param wi:
-            A list of the frequencies
-        :param density_list:
-            A list of tranformed compounded densities
+            A list of the frequency pairs
+        :param first_order_dens:
+            The first-order one-time transformed compounded densities
+        :param second_order_dens:
+            The first-order two-time transformed compounded densities
         :param F0:
             The Fock matrix in MO basis
         :param mo:
@@ -692,10 +766,15 @@ class ShgDriver(NonlinearSolver):
             The dictionary containing ERI information
         :param dft_dict:
             The dictionary containing DFT information
+        :param ri_jk_factors:
+            The RI-JK factors from get_densities, or None.
+        :param profiler:
+            The profiler.
 
         :return:
-            A dictonary of compounded first-order two-time Fock-matrices. For
-            SHG there are 6 real and 6 imaginary Fock matrices.
+            A dictionary of compounded first-order two-time Fock matrices: six
+            per frequency (sigma x, y, z and lambda xy, xz, yz), complex for
+            the full SHG and real for the reduced one.
         """
 
         if self.rank == mpi_master():
@@ -744,13 +823,14 @@ class ShgDriver(NonlinearSolver):
                                                  eri_dict, dft_dict,
                                                  first_order_dens,
                                                  second_order_dens, None,
-                                                 'shg_red', profiler)
+                                                 'shg_red', profiler,
+                                                 ri_jk_factors)
             elif self.shg_type == 'full':
                 dist_focks = self._comp_nlr_fock(mo, molecule, ao_basis,
                                                  'real_and_imag', eri_dict,
                                                  dft_dict, first_order_dens,
                                                  second_order_dens, None, 'shg',
-                                                 profiler)
+                                                 profiler, ri_jk_factors)
 
             self._print_fock_time(time.time() - time_start_fock)
 
@@ -775,21 +855,22 @@ class ShgDriver(NonlinearSolver):
         Contracts E[3]
 
         :param wi:
-            A list of freqs
-        :param kX:
-            A dict of the single index response matricies
+            A list of the frequency pairs
+        :param Nx:
+            A dict of the single index response vectors in distributed form
         :param fo:
-            A dictonary of transformed Fock matricies from fock_dict
+            A dictionary of transformed Fock matrices from get_fock_dict
         :param fo2:
-            A dictonarty of transfromed Fock matricies from subspace of response solver
+            A dictionary of transformed Fock matrices of the first-order
+            response vectors, from the complex response solver
         :param nocc:
             The number of occupied orbitals
         :param norb:
             The total number of orbitals
 
         :return:
-            A dictonary of compounded E[3] tensors for the isotropic cubic
-            response function for SHG
+            A dictionary of the E[3] contractions of the isotropic quadratic
+            response function for SHG, on the master rank
         """
 
         e3vec = {}
@@ -894,6 +975,7 @@ class ShgDriver(NonlinearSolver):
             The width for the output
         """
 
-        w_str = '{:<12s}{:12.4f}{:19.8f}{:19.8f}j'.format(
-            label, freq, value.real, value.imag)
+        w_str = '{:<12s}{:12.4f}'.format(label, freq)
+        w_str += format_float(value.real, 19, 8)
+        w_str += format_float(value.imag, 19, 8) + 'j'
         self.ostream.print_header(w_str.ljust(width))

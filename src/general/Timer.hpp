@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -96,6 +96,14 @@ class CTimer
      @return the elapsed time as a string.
      */
     std::string getElapsedTime() const;
+
+    /**
+     Gets elapsed time accumulated over completed start/stop intervals, in
+     seconds.
+
+     @return the elapsed time in seconds.
+     */
+    double getElapsedSeconds() const;
 };
 
 #endif /* Timer_hpp */

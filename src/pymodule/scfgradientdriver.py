@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -33,14 +33,17 @@
 from mpi4py import MPI
 from copy import deepcopy
 import numpy as np
+import psutil
 import time
 import math
 
 from .veloxchemlib import FockGeom1000Driver
 from .veloxchemlib import XCMolecularGradient
 from .veloxchemlib import T4CScreener
-from .veloxchemlib import RIFockGradDriver
-from .veloxchemlib import mpi_master, mat_t
+from .veloxchemlib import SimdRIJGradientDriver
+from .veloxchemlib import SimdRIJKGradientDriver
+from .veloxchemlib import PackedMatrix
+from .veloxchemlib import mpi_master, mat_t, release_free_memory
 from .veloxchemlib import make_matrix
 from .veloxchemlib import parse_xc_func
 from .veloxchemlib import bohr_in_angstrom, hartree_in_kjpermol
@@ -54,9 +57,12 @@ from .oneeints import compute_overlap_gradient
 from .oneeints import compute_nuclear_potential_gradient
 from .oneeints import compute_point_charge_gradient
 from .oneeints import compute_ecp_gradient
+from .environment import get_available_memory, get_ri_free_memory
 from .errorhandler import assert_msg_critical
+from .profiler import Profiler
 from .sanitychecks import (molecule_sanity_check, scf_results_sanity_check,
-                           dft_sanity_check)
+                           get_ri_auxiliary_basis,
+                           dft_and_ri_sanity_check)
 
 
 class ScfGradientDriver(GradientDriver):
@@ -67,9 +73,24 @@ class ScfGradientDriver(GradientDriver):
         The SCF driver.
 
     Instance variables
+        - scf_driver: The SCF driver.
         - flag: The driver flag.
         - delta_h: The displacement for finite difference.
+        - eri_thresh: The ERI screening threshold, taken from the SCF driver.
+        - timing: The flag for printing timing information.
+        - memory_profiling: The flag for memory profiling.
         - dispersion: The flag for calculating D4 dispersion correction.
+        - xc_screening_threshold: The value a basis function must reach over a
+          grid box to be kept for it.
+        - ri_gradient_mpi_budget: The memory per rank, in GB, for the panels
+          and half-transformed vectors of the distributed RI-JK gradient.
+          None takes a quarter of the memory available to each rank on the
+          node, at least 0.25 GiB, and the smallest of all ranks.
+        - ri_gradient_memory_budget: The memory per rank, in GB, that the
+          RI-J or RI-JK gradient may hold beside the B vectors of the SCF's
+          RI driver; above it the gradient is formed from the four-center
+          integrals. None takes the free memory less a reserve for the node
+          and for each rank; a value is taken as it is.
     """
 
     def __init__(self, scf_drv):
@@ -84,9 +105,29 @@ class ScfGradientDriver(GradientDriver):
 
         self.eri_thresh = scf_drv.eri_thresh
         self.timing = scf_drv.timing
+        self.memory_profiling = scf_drv.memory_profiling
         self._debug = scf_drv._debug
 
+        self.xc_screening_threshold = scf_drv.xc_screening_threshold
+
         self._block_size_factor = 4
+
+        # memory budgets per rank in GB (see the class docstring); None
+        # derives them from the memory available
+        self.ri_gradient_mpi_budget = None
+
+        # ri_memory_budget of the SCF does not bound this one: the B vectors
+        # it bounds are already held when the gradient measures free memory
+        self.ri_gradient_memory_budget = None
+
+        # whether the RI gradient fell back to the four-center integrals for
+        # memory (decided for every gradient), and the prediction that memory
+        # profiling compares the peak with
+        self._ri_fallback = False
+        self._ri_memory_check = None
+
+        self._profiler = Profiler()
+        self._peak_was_reset = False
 
         self._xcfun_ldstaging = scf_drv._xcfun_ldstaging
 
@@ -95,7 +136,7 @@ class ScfGradientDriver(GradientDriver):
 
     def read_settings(self, checkpoint_file):
         """
-        Reads opt settings from checkpoint file.
+        Reads the gradient and SCF settings from a checkpoint file.
 
         :param checkpoint_file:
             The checkpoint file to read settings from.
@@ -117,11 +158,6 @@ class ScfGradientDriver(GradientDriver):
             For backward compatibility.
         """
 
-        # TODO: enable RI-JK
-        assert_msg_critical(
-            not self.scf_driver.ri_jk,
-            f'{type(self).__name__}.compute: RI-JK is not yet supported')
-
         assert_msg_critical(
             self.scf_driver.electric_field is None,
             f'{type(self).__name__}.compute: electric_field is not supported')
@@ -136,7 +172,7 @@ class ScfGradientDriver(GradientDriver):
         # that the DFT state is up to date before the setup header is printed
         molecule_sanity_check(molecule)
         scf_results_sanity_check(self, scf_results)
-        dft_sanity_check(self, 'compute')
+        dft_and_ri_sanity_check(self, 'compute')
 
         start_time = time.time()
         self.print_header()
@@ -145,11 +181,33 @@ class ScfGradientDriver(GradientDriver):
             self.compute_numerical(molecule, basis, scf_results)
 
         else:
+            # The RI gradient reads the RI driver the SCF formed. A deep copy
+            # of an SCF driver has none until it runs the SCF, and release_ri
+            # removes it.
+            why = ('it was released after the SCF (release_ri)'
+                   if self.scf_driver._ri_released else
+                   'a copy of one which has not run the SCF')
+            assert_msg_critical(
+                not (self.scf_driver._uses_ri_jk() or
+                     self.scf_driver._uses_ri_coulomb()) or
+                self.scf_driver._ri_drv is not None,
+                f'{type(self).__name__}: the SCF driver holds no RI driver ' +
+                f'({why}); run the SCF with this driver before the gradient')
+
             if self.rank == mpi_master():
                 scf_type = scf_results['scf_type']
             else:
                 scf_type = None
             scf_type = self.comm.bcast(scf_type, root=mpi_master())
+
+            # reset the peak, so that the profile shows the gradient's peak and
+            # not the SCF's
+            self._peak_was_reset = (self.memory_profiling and
+                                    Profiler.reset_peak_memory())
+
+            self._profiler = Profiler({
+                'memory_profiling': self.memory_profiling,
+            })
 
             if scf_type == 'restricted':
                 self.compute_analytical_restricted(molecule, basis, scf_results)
@@ -163,6 +221,12 @@ class ScfGradientDriver(GradientDriver):
                     False,
                     'ScfGradientDriver: Not implemented for restricted open-shell'
                 )
+
+            self._profiler.end(self.ostream, comm=self.comm)
+
+            self._print_ri_memory_check()
+
+            self._profiler = Profiler()
 
         # print gradient
         self.print_geometry(molecule)
@@ -272,6 +336,474 @@ class ScfGradientDriver(GradientDriver):
 
         return gradient
 
+    def _distributed_ri_jk_gradient(self, molecule, basis, aux_basis, drv,
+                                    density, coefficients, coefficients_beta,
+                                    exchange_scaling_factor, natoms,
+                                    open_shell=False, need_omega=False,
+                                    erf_k_coef=0.0, omega=0.0):
+        """
+        Computes this rank's share of the SIMD RI-JK gradient over several
+        ranks. Every rank must call this.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param aux_basis:
+            The RI-JK auxiliary basis set.
+        :param drv:
+            The SIMD RI-JK gradient driver.
+        :param density:
+            The density matrix, packed: of one spin for a closed shell, the
+            total density for an open shell.
+        :param coefficients:
+            The occupied molecular orbitals (alpha for an open shell), packed.
+        :param coefficients_beta:
+            The occupied beta molecular orbitals, packed; empty for a closed
+            shell.
+        :param exchange_scaling_factor:
+            The fraction of exact exchange.
+        :param natoms:
+            The number of atoms.
+        :param open_shell:
+            Whether the SCF is unrestricted.
+        :param need_omega:
+            Whether the functional is range separated.
+        :param erf_k_coef:
+            The coefficient of the attenuated exchange.
+        :param omega:
+            The range-separation parameter.
+
+        :return:
+            The gradient of this rank's share, which the caller reduces.
+        """
+
+        # NOTE: use the auxiliary atoms the SCF dealt to this rank, not a share
+        # worked out here: this rank holds the B vectors of those atoms only.
+        # An empty list means none; such a rank contributes zeros but must
+        # still take part in every reduction.
+        aux_atoms = list(self.scf_driver._ri_aux_atoms)
+
+        metric = self.scf_driver._ri_drv.get_metric()
+
+        fit, omega_plain = self._distributed_fit(
+            drv, molecule, basis, aux_basis,
+            self.scf_driver._ri_drv.get_bq_vectors(), metric, density,
+            coefficients, coefficients_beta, aux_atoms,
+            exchange_scaling_factor, open_shell, with_coulomb=True)
+
+        if not need_omega:
+            return drv.mpi_compute_share(molecule, basis, aux_basis, fit,
+                                         density, coefficients,
+                                         coefficients_beta, omega_plain,
+                                         exchange_scaling_factor,
+                                         list(range(natoms)), aux_atoms)
+
+        # The attenuated operator has its own B vectors and metric and runs
+        # the same phases. It has no Coulomb term (with_coulomb=False).
+
+        assert_msg_critical(
+            self.scf_driver._ri_drv.get_omega() == omega,
+            f'{type(self).__name__}: the RI-JK driver holds B vectors of a ' +
+            'different range-separation parameter')
+
+        fit_erf, omega_erf = self._distributed_fit(
+            drv, molecule, basis, aux_basis,
+            self.scf_driver._ri_drv.get_bq_vectors_erf(),
+            self.scf_driver._ri_drv.get_metric_erf(), density, coefficients,
+            coefficients_beta, aux_atoms, erf_k_coef, open_shell,
+            with_coulomb=False)
+
+        return drv.mpi_compute_share_rs(molecule, basis, aux_basis, fit, fit_erf,
+                                        density, coefficients, coefficients_beta,
+                                        omega_plain, omega_erf,
+                                        exchange_scaling_factor, erf_k_coef,
+                                        omega, list(range(natoms)), aux_atoms)
+
+    def _get_ri_gradient_budget(self):
+        """
+        Gets the memory the distributed RI-JK gradient may hold for its panels
+        and half-transformed vectors, per rank. Every rank must call this.
+
+        :return:
+            The memory budget in bytes.
+        """
+
+        if self.ri_gradient_mpi_budget is not None:
+            return int(self.ri_gradient_mpi_budget * 1.0e9)
+
+        # the memory available to this process, which a batch system can
+        # limit to less than the node has
+        available = get_available_memory()
+
+        # The ranks of one node see the same available memory; it is divided
+        # between them, counted by host name as in get_ri_free_memory.
+        import platform
+        here = platform.node()
+        on_this_node = max(self.comm.allgather(here).count(here), 1)
+
+        per_rank = available / on_this_node
+
+        # A quarter of a rank's share: the budget bounds the panel and the
+        # half-transformed vectors, and the fitted densities this rank owns are
+        # held beside them, uncounted. The floor of 0.25 GiB keeps the panels
+        # from becoming so small that the phase is many small reductions.
+        budget = int(max(0.25 * per_rank, 0.25 * 1024**3))
+
+        # NOTE: every rank must use the smallest budget of all ranks. The panels
+        # are cut from it and every rank reduces every panel; different budgets
+        # give reductions of different sizes.
+        return min(self.comm.allgather(budget))
+
+    def _get_ri_gradient_memory_budget(self, basis, nspins):
+        """
+        Gets the memory the RI-J or RI-JK gradient of a rank may hold beside what
+        the SCF's RI driver holds, in bytes. Every rank must call this.
+
+        :param basis:
+            The AO basis set.
+        :param nspins:
+            The number of spins, one for a closed shell and two for an open one.
+
+        :return:
+            The memory budget in bytes.
+        """
+
+        if self.ri_gradient_memory_budget is not None:
+            return int(self.ri_gradient_memory_budget * 1.0e9)
+
+        return get_ri_free_memory(
+            self.comm, self._get_ri_gradient_rank_reserve(basis, nspins))
+
+    def _get_ri_gradient_rank_reserve(self, basis, nspins):
+        """
+        Gets the memory a rank keeps back from the RI gradient for what the rest
+        of the gradient holds beside it, in bytes.
+
+        :param basis:
+            The AO basis set.
+        :param nspins:
+            The number of spins, one for a closed shell and two for an open one.
+
+        :return:
+            The reserve in bytes, or zero where ri_gradient_memory_budget is set,
+            which is then the budget as it stands.
+        """
+
+        if self.ri_gradient_memory_budget is not None:
+            return 0
+
+        # What the gradient holds beside the RI term scales with the square of
+        # the basis: the density and energy-weighted density of each spin, their
+        # copies for the four-center path, the screener, and the matrices of the
+        # caller. That is under ten matrices per spin; twelve are reserved, with
+        # the floor of 512 MiB the SCF uses. The XC term runs after the RI term
+        # has freed its memory, so it needs no reserve.
+        nao = basis.get_dimensions_of_basis()
+
+        return max(12 * nspins * nao * nao * 8, 512 * 1024**2)
+
+    def _choose_ri_gradient(self, molecule, basis, fock_type, need_omega,
+                            norbitals, local_atoms):
+        """
+        Chooses how the two-electron gradient is formed: with the SIMD RI-J or
+        RI-JK gradient driver where the SCF used one and its peak fits in the
+        budget, and from the four-center integrals otherwise. Every rank must
+        call this.
+
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param fock_type:
+            The type of the Fock matrix, 'j' for a functional with no exact
+            exchange.
+        :param need_omega:
+            Whether the functional is range separated.
+        :param norbitals:
+            The occupied orbitals of each spin: one number for a closed shell
+            and two for an open one.
+        :param local_atoms:
+            The atoms of the auxiliary basis this rank sweeps for RI-J.
+
+        :return:
+            'RI-J', 'RI-JK', or None for the four-center integrals.
+        """
+
+        self._ri_fallback = False
+        self._ri_memory_check = None
+
+        if fock_type == 'j':
+            label = 'RI-J'
+            asked = self.scf_driver.ri_coulomb
+            used = self.scf_driver._uses_ri_coulomb()
+        else:
+            label = 'RI-JK'
+            asked = self.scf_driver.ri_jk
+            used = self.scf_driver._uses_ri_jk()
+
+        # The gradient follows the energy: an SCF that fell back to the
+        # four-center integrals has no RI driver, and an RI gradient would not
+        # be the gradient of its energy.
+        if asked and not used:
+            self.ostream.print_info(
+                f'The SCF formed its Fock matrices without {label}, so the ' +
+                'gradient is formed from the four-center integrals.')
+            self.ostream.print_blank()
+            self.ostream.flush()
+
+        if not used:
+            return None
+
+        aux_basis = MolecularBasis.read(
+            molecule,
+            get_ri_auxiliary_basis(self.scf_driver.ri_auxiliary_basis,
+                                   label),
+            ostream=None,
+            auxiliary_basis=True)
+
+        nspins = len(norbitals)
+
+        budget = min(
+            self.comm.allgather(
+                self._get_ri_gradient_memory_budget(basis, nspins)))
+
+        # The peak of this rank: RI-J sweeps the auxiliary atoms in
+        # local_atoms, RI-JK those whose B vectors this rank holds. Only the
+        # master forms the two-center term.
+        if label == 'RI-J':
+            peak = SimdRIJGradientDriver(self.scf_driver.eri_thresh).peak_memory(
+                molecule, basis, aux_basis, list(local_atoms),
+                self.rank == mpi_master())
+        else:
+            distributed = (self.nodes > 1)
+            panel_budget = (self._get_ri_gradient_budget()
+                            if distributed else 0)
+            peak = SimdRIJKGradientDriver(
+                self.scf_driver.eri_thresh).peak_memory(
+                    molecule, basis, aux_basis,
+                    list(self.scf_driver._ri_aux_atoms), list(norbitals),
+                    need_omega, distributed, panel_budget,
+                    (not distributed) or self.rank == mpi_master())
+
+        # NOTE: all ranks must take the same decision, as they add shares of
+        # one gradient. The largest peak is compared with the smallest budget.
+        peaks = self.comm.allgather(peak)
+
+        # force_ri of the SCF applies to its gradient as well
+        force_ri = self.scf_driver.force_ri
+
+        self._ri_fallback = (max(peaks) > budget) and not force_ri
+
+        where = ('available' if self.nodes == 1 else 'on the largest rank')
+
+        if (max(peaks) > budget) and force_ri:
+            self.ostream.print_warning(
+                f'{label} gradient would need roughly ' +
+                f'{Profiler.memory_to_string(max(peaks))} of ' +
+                f'{Profiler.memory_to_string(budget)} {where}; force_ri is ' +
+                f'set on the SCF, so the {label} gradient is used.')
+            self.ostream.print_blank()
+            self.ostream.flush()
+
+        if self._ri_fallback:
+            self.ostream.print_warning(
+                f'{label} gradient would need roughly ' +
+                f'{Profiler.memory_to_string(max(peaks))} of ' +
+                f'{Profiler.memory_to_string(budget)} {where}, so the ' +
+                'gradient is formed from the four-center integrals.')
+            self.ostream.print_blank()
+            self.ostream.flush()
+            return None
+
+        self.ostream.print_info(
+            f'Using the SIMD resolution of the identity ({label}) gradient.')
+        self.ostream.print_blank()
+        self.ostream.flush()
+
+        if self.nodes == 1:
+            needs = (f'{label} gradient needs roughly ' +
+                     f'{Profiler.memory_to_string(max(peaks))} of ' +
+                     f'{Profiler.memory_to_string(budget)} available.')
+        else:
+            needs = (f'{label} gradient needs roughly ' +
+                     f'{Profiler.memory_to_string(sum(peaks))} over ' +
+                     f'{self.nodes:d} ranks, ' +
+                     f'{Profiler.memory_to_string(max(peaks))} of ' +
+                     f'{Profiler.memory_to_string(budget)} on the largest ' +
+                     'rank.')
+
+        self.ostream.print_info(needs)
+        self.ostream.print_blank()
+        self.ostream.flush()
+
+        # the resident memory before the RI term, with which memory profiling
+        # compares the peak after it
+        if self.memory_profiling:
+            self._ri_memory_check = [
+                label,
+                max(peaks),
+                self._get_ri_gradient_rank_reserve(basis, nspins),
+                psutil.Process().memory_info().rss,
+                None,
+            ]
+
+        return label
+
+    def _mark_ri_memory_peak(self):
+        """
+        Records, with memory profiling, what the peak of this rank grew by over
+        the RI term of the gradient, which has just finished.
+        """
+
+        if self._ri_memory_check is not None:
+            check = self._ri_memory_check
+            # At least zero: the resident memory before and the high-water
+            # mark after are different counters, and a growth near zero can
+            # come out negative.
+            check[4] = max(Profiler.get_peak_memory() - check[3], 0)
+
+    def _print_ri_memory_check(self):
+        """
+        Prints, with memory profiling, the memory the RI gradient was predicted
+        to need against what each rank's peak grew by over it. Every rank must
+        call this.
+        """
+
+        if (not self.memory_profiling) or (self._ri_memory_check is None):
+            return
+
+        # a peak that could not be reset may be the SCF's
+        if not self._peak_was_reset:
+            return
+
+        label, predicted, reserve, rss_before, grown = self._ri_memory_check
+
+        # The growth over the RI term, not the peak: what a rank held before
+        # it was not free when the budget was taken.
+        grown_all = self.comm.allgather(grown)
+        largest = max(grown_all)
+
+        where = ('' if self.nodes == 1 else
+                 f' on rank {grown_all.index(largest):d}, the largest of ' +
+                 f'{self.nodes:d}')
+
+        self.ostream.print_info(
+            f'{label} gradient was predicted to need roughly ' +
+            f'{Profiler.memory_to_string(predicted)}, with ' +
+            f'{Profiler.memory_to_string(reserve)} reserved for the rest of ' +
+            'the gradient.')
+        self.ostream.print_info(
+            'Peak memory grew by ' +
+            f'{Profiler.memory_to_string(largest)} over the {label} ' +
+            f'gradient{where}.')
+        self.ostream.print_blank()
+        self.ostream.flush()
+
+    def _distributed_fit(self, drv, molecule, basis, aux_basis, bq_vectors,
+                         metric, density, coefficients, coefficients_beta,
+                         aux_atoms, exchange_scaling_factor, open_shell,
+                         with_coulomb):
+        """
+        Runs the distributed phases for one operator and returns its share of the
+        fitted densities together with its two-index fitted density. Every rank
+        must call this.
+
+        The Fock build needs only the B vectors of each rank. The gradient
+        needs the fitting coefficients in the basis of the integrals, and the
+        transposed factor of the metric that carries them there spans the whole
+        auxiliary basis, so the ranks form their part of that product and add
+        it, a panel at a time.
+
+        :param drv:
+            The SIMD RI-JK gradient driver.
+        :param molecule:
+            The molecule.
+        :param basis:
+            The AO basis set.
+        :param aux_basis:
+            The RI-JK auxiliary basis set.
+        :param bq_vectors:
+            The B vectors of this rank's auxiliary atoms.
+        :param metric:
+            The metric the B vectors were fitted in.
+        :param density:
+            The density matrix, packed.
+        :param coefficients:
+            The occupied molecular orbitals (alpha for an open shell), packed.
+        :param coefficients_beta:
+            The occupied beta molecular orbitals, packed; empty for a closed
+            shell.
+        :param aux_atoms:
+            The auxiliary atoms of this rank.
+        :param exchange_scaling_factor:
+            The exchange factor of this operator.
+        :param open_shell:
+            Whether the SCF is unrestricted.
+        :param with_coulomb:
+            Whether the operator carries a Coulomb term. The attenuated one does
+            not: it enters the Fock matrix through the exchange alone.
+
+        :return:
+            The share and Omega, the latter on the master rank and empty elsewhere.
+        """
+
+        fit = drv.mpi_local_densities(molecule, basis, aux_basis, bq_vectors,
+                                      density, coefficients, coefficients_beta,
+                                      aux_atoms, self._get_ri_gradient_budget())
+
+        # the right-hand side of the fitting, which must be complete before the
+        # transposed factor is applied to it
+        if with_coulomb:
+            local = np.array(fit.fitting(), dtype=np.float64)
+            total = np.zeros_like(local)
+            self.comm.Allreduce(local, total, op=MPI.SUM)
+            drv.mpi_set_fitting(fit, metric, total)
+        else:
+            drv.mpi_clear_fitting(fit)
+
+        # The transposed factor on the fitted densities, one panel of matrix
+        # elements at a time. Every rank forms the panel for all auxiliary
+        # functions; the ranks add the panels, and each keeps the rows it owns
+        # and takes its rows of the Gram matrix from the whole panel.
+
+        # One pass per spin, each with its own panels, as the spins occupy
+        # different numbers of orbitals. Both spins add into the same Gram rows.
+        spins = [False, True] if open_shell else [False]
+
+        for beta in spins:
+            for ipanel in range(fit.panels(beta)):
+                # reduced in place, as the partial is not needed afterwards
+                panel = np.ascontiguousarray(
+                    drv.mpi_panel_partial(fit, metric, ipanel, beta))
+                self.comm.Allreduce(MPI.IN_PLACE, panel, op=MPI.SUM)
+                drv.mpi_panel_absorb(fit, ipanel, panel, beta)
+
+                # Freed before the next panel is formed. Rebinding the name would
+                # free it only after the next panel exists, three panels where
+                # peak_memory counts two.
+                del panel
+
+        # The ranks hold disjoint rows of the Gram matrix; each writes its rows
+        # into a matrix of zeros, and the sum is the whole matrix.
+        naux = fit.naux
+        gram = np.zeros((naux, naux))
+        functions = list(fit.functions())
+        if functions:
+            gram[np.array(functions), :] = fit.gram_rows()
+        self.comm.Allreduce(MPI.IN_PLACE, gram, op=MPI.SUM)
+
+        # NOTE: only the master forms Omega, the two-center term. Every rank
+        # has the whole Gram matrix and could form it, but the reduction would
+        # then add it once per rank. The other ranks pass an empty matrix.
+        if self.rank == mpi_master():
+            omega_matrix = drv.mpi_omega(fit, np.ascontiguousarray(gram),
+                                         exchange_scaling_factor, open_shell)
+        else:
+            omega_matrix = PackedMatrix()
+
+        return fit, omega_matrix
+
     def _init_grad_timing(self):
         """
         Creates the timing accumulator for analytical gradients.
@@ -352,40 +884,17 @@ class ScfGradientDriver(GradientDriver):
             'omega': omega,
         }
 
-    def _add_embedding_gradient(self, molecule, basis, density_matrix,
-                                grad_timing):
+    def _add_embedding_gradient(self):
         """
-        Adds the polarizable embedding contribution to the gradient.
-
-        :param molecule:
-            The molecule.
-        :param basis:
-            The AO basis set.
-        :param density_matrix:
-            The total density matrix.
-        :param grad_timing:
-            The timing dictionary to update.
+        Stops with an error for the fika embedding, whose gradient is not
+        available.
         """
-
-        t0 = time.time()
 
         if self.scf_driver._pe:
-            from .embedding import PolarizableEmbeddingGrad
-
-            # pass along emb object from scf, or make a new one? -> for ind dipoles.
-            self._embedding_drv = PolarizableEmbeddingGrad(
-                molecule=molecule,
-                ao_basis=basis,
-                options=self.scf_driver.embedding,
-                comm=self.comm)
-
-            pe_grad = self._embedding_drv.compute_pe_contributions(
-                density_matrix=density_matrix)
-
-            if self.rank == mpi_master():
-                self.gradient += pe_grad
-
-            grad_timing['PE_grad'] += time.time() - t0
+            assert_msg_critical(
+                False,
+                'ScfGradientDriver: gradients with the fika embedding are ' +
+                'not available yet')
 
     def _add_cpcm_gradient(self, molecule, basis, density_matrix, grad_timing):
         """
@@ -551,7 +1060,7 @@ class ScfGradientDriver(GradientDriver):
 
                         vdw_grad[a] += -g * n_ij
 
-                # convert gradient to atomic unit
+                # convert gradient to atomic units
                 vdw_grad /= (hartree_in_kjpermol() * 10.0 / bohr_in_angstrom())
 
                 self.gradient += vdw_grad
@@ -581,9 +1090,13 @@ class ScfGradientDriver(GradientDriver):
         else:
             D = None
             W = None
+            mo_occ = None
 
+        # every rank needs the occupied orbitals: _choose_ri_gradient reads
+        # their number and the RI-JK gradient the orbitals
         D = self.comm.bcast(D, root=mpi_master())
         W = self.comm.bcast(W, root=mpi_master())
+        mo_occ = self.comm.bcast(mo_occ, root=mpi_master())
 
         natoms = molecule.number_of_atoms()
 
@@ -594,6 +1107,8 @@ class ScfGradientDriver(GradientDriver):
         self.gradient += self._compute_onee_gradient(molecule, basis, 2.0 * D,
                                                      2.0 * W, local_atoms,
                                                      grad_timing)
+
+        self._profiler.check_memory_usage('One-electron gradient')
 
         # ERI contribution to gradient
 
@@ -624,39 +1139,120 @@ class ScfGradientDriver(GradientDriver):
 
         thresh_int = int(-math.log10(self.eri_thresh))
 
-        if self.scf_driver.ri_coulomb:
-            assert_msg_critical(
-                basis.get_label().lower().startswith('def2-'),
-                'ScfGradientDriver: Invalid basis set for RI-J')
+        ri_label = self._choose_ri_gradient(molecule, basis, fock_type,
+                                            need_omega, [mo_occ.shape[1]],
+                                            local_atoms)
 
-            self.ostream.print_info(
-                'Using the resolution of the identity (RI) approximation.')
-            self.ostream.print_blank()
-            self.ostream.flush()
-
-            if self.rank == mpi_master():
-                basis_ri_j = MolecularBasis.read(
-                    molecule, self.scf_driver.ri_auxiliary_basis)
-            else:
-                basis_ri_j = None
-            basis_ri_j = self.comm.bcast(basis_ri_j, root=mpi_master())
-
-            ri_gvec = self.scf_driver._ri_drv.compute_bq_vector(
-                den_mat_for_fock)
-
-            ri_grad_drv = RIFockGradDriver()
+        if ri_label == 'RI-J':
+            basis_ri_j = MolecularBasis.read(
+                molecule,
+                get_ri_auxiliary_basis(self.scf_driver.ri_auxiliary_basis,
+                                       'RI-J'),
+                auxiliary_basis=True)
 
             t0 = time.time()
 
-            for iatom in local_atoms:
-                atomgrad = ri_grad_drv.direct_compute(screener, basis,
-                                                      basis_ri_j, molecule,
-                                                      ri_gvec, den_mat_for_fock,
-                                                      iatom, thresh_int)
+            # The fitting coefficients of the converged density, formed as in
+            # the Fock build with the SCF's RI driver: each rank sums the
+            # right-hand side over its parts, the ranks add the sums, and every
+            # rank solves.
+            nao = D.shape[0]
 
-                # Note: RI gradient already contains factor of 2 for
-                # closed-shell
-                self.gradient[iatom, :] += np.array(atomgrad.coordinates())
+            packed_density = PackedMatrix(nao, nao, mat_t.symmetric)
+            packed_density.from_numpy(np.ascontiguousarray(D))
+
+            mine = self.scf_driver._ri_drv.owned_parts()
+
+            local = np.array(self.scf_driver._ri_drv.compute_gamma(packed_density, mine),
+                             dtype=np.float64)
+
+            total = np.zeros_like(local)
+            self.comm.Allreduce(local, total, op=MPI.SUM)
+
+            gamma = self.scf_driver._ri_drv.solve_fitting(total)
+
+            ri_j_grad_drv = SimdRIJGradientDriver(self.scf_driver.eri_thresh)
+
+            # The ranks divide the atoms of the auxiliary basis, and each forms
+            # all rows of a partial gradient, which the final reduction adds.
+            # (The four-center path divides the rows instead; a rank owning rows
+            # of the three-center term would still sweep the whole auxiliary
+            # basis.)
+            # NOTE: only the master forms the two-center term. Every rank has
+            # all fitting coefficients and could form it, but the reduction
+            # would then add it once per rank.
+            all_atoms = list(range(natoms))
+
+            atomgrad = ri_j_grad_drv.compute(molecule, basis, basis_ri_j, gamma,
+                                             packed_density, all_atoms,
+                                             list(local_atoms),
+                                             self.rank == mpi_master())
+
+            self.gradient += atomgrad.to_numpy()
+
+            grad_timing['Fock_grad'] += time.time() - t0
+
+        elif ri_label == 'RI-JK':
+
+            basis_ri_jk = MolecularBasis.read(
+                molecule,
+                get_ri_auxiliary_basis(self.scf_driver.ri_auxiliary_basis,
+                                       'RI-JK'),
+                auxiliary_basis=True)
+
+            nao = D.shape[0]
+
+            den_mat_for_ri = PackedMatrix(nao, nao, mat_t.symmetric)
+            den_mat_for_ri.from_numpy(np.ascontiguousarray(D))
+
+            orbitals_for_ri = PackedMatrix(nao, mo_occ.shape[1], mat_t.general)
+            orbitals_for_ri.from_numpy(np.ascontiguousarray(mo_occ))
+
+            ri_jk_grad_drv = SimdRIJKGradientDriver(self.scf_driver.eri_thresh)
+
+            t0 = time.time()
+
+            # The result is the whole two-electron term of a closed shell
+            # (Gamma with the derivative of the three-center integrals, less
+            # Omega with the derivative of the metric), factors included.
+            # NOTE: the distributed branch must come first. The serial entries
+            # take the B vectors as those of every atom; with several ranks each
+            # holds only its share, and the gradient is wrong without an error.
+            if self.nodes > 1:
+                atomgrad = self._distributed_ri_jk_gradient(
+                    molecule, basis, basis_ri_jk, ri_jk_grad_drv, den_mat_for_ri,
+                    orbitals_for_ri, PackedMatrix(), exchange_scaling_factor,
+                    natoms, open_shell=False, need_omega=need_omega,
+                    erf_k_coef=erf_k_coef, omega=omega)
+
+            elif need_omega:
+                # The range-separated entry takes both sets of B vectors and
+                # metrics, as the attenuated exchange is fitted in its own
+                # metric. The Coulomb term is fitted in the plain metric only.
+                assert_msg_critical(
+                    self.scf_driver._ri_drv.get_omega() == omega,
+                    f'{type(self).__name__}: the RI-JK driver holds B vectors ' +
+                    'of a different range-separation parameter')
+
+                atomgrad = ri_jk_grad_drv.compute_rs(
+                    molecule, basis, basis_ri_jk,
+                    self.scf_driver._ri_drv.get_bq_vectors(),
+                    self.scf_driver._ri_drv.get_bq_vectors_erf(),
+                    self.scf_driver._ri_drv.get_metric(),
+                    self.scf_driver._ri_drv.get_metric_erf(), den_mat_for_ri,
+                    orbitals_for_ri, exchange_scaling_factor, erf_k_coef, omega)
+            else:
+                atomgrad = ri_jk_grad_drv.compute(
+                    molecule, basis, basis_ri_jk,
+                    self.scf_driver._ri_drv.get_bq_vectors(),
+                    self.scf_driver._ri_drv.get_metric(), den_mat_for_ri,
+                    orbitals_for_ri, exchange_scaling_factor)
+
+            self.gradient += atomgrad.to_numpy()
+
+            # The driver keeps a square matrix of the basis per thread; deleted
+            # here, they are not held through the XC term.
+            del ri_jk_grad_drv
 
             grad_timing['Fock_grad'] += time.time() - t0
 
@@ -695,22 +1291,37 @@ class ScfGradientDriver(GradientDriver):
 
                 grad_timing['Fock_grad'] += time.time() - t0
 
+        self._mark_ri_memory_peak()
+
+        # The allocator keeps the buffers the two-electron term freed (per
+        # thread, and with RI the derivative blocks and panels). Returned here,
+        # they are not counted as memory in use by the next SCF of an
+        # optimization, which would take a smaller RI budget.
+        release_free_memory()
+
+        self._profiler.check_memory_usage('Two-electron gradient')
+
         # XC contribution to gradient
 
         t0 = time.time()
 
         if use_dft:
             grad_drv = XCMolecularGradient()
+
+            if self.xc_screening_threshold is not None:
+                grad_drv.set_screening_threshold(self.xc_screening_threshold)
+
             self.gradient += grad_drv.integrate_vxc_gradient(
                 molecule, basis, [D], self.scf_driver._mol_grid, xcfun_label)
 
             grad_timing['XC_grad'] += time.time() - t0
 
-        # Embedding contribution to the gradient
+            self._profiler.check_memory_usage('XC gradient')
 
-        self._add_embedding_gradient(molecule, basis, 2.0 * D, grad_timing)
+        # stops with an error for the fika embedding
+        self._add_embedding_gradient()
 
-        # CPCM contribution to gradient
+        # CPCM and GOSTSHYP contributions to gradient
 
         self._add_cpcm_gradient(molecule, basis, 2.0 * D, grad_timing)
 
@@ -771,11 +1382,17 @@ class ScfGradientDriver(GradientDriver):
             Db = None
             Wa = None
             Wb = None
+            mo_occ_a = None
+            mo_occ_b = None
 
+        # every rank needs the occupied orbitals of both spins, as in
+        # compute_analytical_restricted
         Da = self.comm.bcast(Da, root=mpi_master())
         Db = self.comm.bcast(Db, root=mpi_master())
         Wa = self.comm.bcast(Wa, root=mpi_master())
         Wb = self.comm.bcast(Wb, root=mpi_master())
+        mo_occ_a = self.comm.bcast(mo_occ_a, root=mpi_master())
+        mo_occ_b = self.comm.bcast(mo_occ_b, root=mpi_master())
 
         natoms = molecule.number_of_atoms()
 
@@ -786,6 +1403,8 @@ class ScfGradientDriver(GradientDriver):
         self.gradient += self._compute_onee_gradient(molecule, basis, Da + Db,
                                                      Wa + Wb, local_atoms,
                                                      grad_timing)
+
+        self._profiler.check_memory_usage('One-electron gradient')
 
         # ERI contribution to gradient
 
@@ -828,38 +1447,116 @@ class ScfGradientDriver(GradientDriver):
 
         thresh_int = int(-math.log10(self.eri_thresh))
 
-        if self.scf_driver.ri_coulomb:
-            assert_msg_critical(
-                basis.get_label().lower().startswith('def2-'),
-                'ScfGradientDriver: Invalid basis set for RI-J')
+        norbitals = [mo_occ_a.shape[1], mo_occ_b.shape[1]]
 
-            self.ostream.print_info(
-                'Using the resolution of the identity (RI) approximation.')
-            self.ostream.print_blank()
-            self.ostream.flush()
+        ri_label = self._choose_ri_gradient(molecule, basis, fock_type,
+                                            need_omega, norbitals, local_atoms)
 
-            if self.rank == mpi_master():
-                basis_ri_j = MolecularBasis.read(
-                    molecule, self.scf_driver.ri_auxiliary_basis)
-            else:
-                basis_ri_j = None
-            basis_ri_j = self.comm.bcast(basis_ri_j, root=mpi_master())
+        if ri_label == 'RI-JK':
 
-            ri_gvec = self.scf_driver._ri_drv.compute_bq_vector(Dab_for_fock)
+            basis_ri_jk = MolecularBasis.read(
+                molecule,
+                get_ri_auxiliary_basis(self.scf_driver.ri_auxiliary_basis,
+                                       'RI-JK'),
+                auxiliary_basis=True)
 
-            ri_grad_drv = RIFockGradDriver()
+            nao = Da.shape[0]
+
+            # The total density, for the Coulomb term. The closed shell entries
+            # take the density of one spin and include the factors of two.
+            den_mat_for_ri = PackedMatrix(nao, nao, mat_t.symmetric)
+            den_mat_for_ri.from_numpy(np.ascontiguousarray(Da + Db))
+
+            orbitals_a = PackedMatrix(nao, mo_occ_a.shape[1], mat_t.general)
+            orbitals_a.from_numpy(np.ascontiguousarray(mo_occ_a))
+
+            orbitals_b = PackedMatrix(nao, mo_occ_b.shape[1], mat_t.general)
+            orbitals_b.from_numpy(np.ascontiguousarray(mo_occ_b))
+
+            ri_jk_grad_drv = SimdRIJKGradientDriver(self.scf_driver.eri_thresh)
 
             t0 = time.time()
 
-            for iatom in local_atoms:
-                atomgrad = ri_grad_drv.direct_compute(screener, basis,
-                                                      basis_ri_j, molecule,
-                                                      ri_gvec, Dab_for_fock,
-                                                      iatom, thresh_int)
-                # Note: RI gradient already contains factor of 2 for
-                # closed-shell, so for unrestricted factor becomes 0.25
-                self.gradient[iatom, :] += 0.25 * np.array(
-                    atomgrad.coordinates())
+            # The result is the whole two-electron term of an open shell, both
+            # spins included. The distributed branch comes first, as in
+            # compute_analytical_restricted.
+            if self.nodes > 1:
+                atomgrad = self._distributed_ri_jk_gradient(
+                    molecule, basis, basis_ri_jk, ri_jk_grad_drv, den_mat_for_ri,
+                    orbitals_a, orbitals_b, exchange_scaling_factor, natoms,
+                    open_shell=True, need_omega=need_omega,
+                    erf_k_coef=erf_k_coef, omega=omega)
+
+            elif need_omega:
+                assert_msg_critical(
+                    self.scf_driver._ri_drv.get_omega() == omega,
+                    f'{type(self).__name__}: the RI-JK driver holds B vectors ' +
+                    'of a different range-separation parameter')
+
+                # The open shell range-separated entry has no overload without
+                # atom lists: all atoms are passed as the atoms and as the
+                # auxiliary atoms, as one rank holds the B vectors of every atom.
+                all_atoms = list(range(molecule.number_of_atoms()))
+                atomgrad = ri_jk_grad_drv.compute_open_shell_rs(
+                    molecule, basis, basis_ri_jk,
+                    self.scf_driver._ri_drv.get_bq_vectors(),
+                    self.scf_driver._ri_drv.get_bq_vectors_erf(),
+                    self.scf_driver._ri_drv.get_metric(),
+                    self.scf_driver._ri_drv.get_metric_erf(), den_mat_for_ri,
+                    orbitals_a, orbitals_b, exchange_scaling_factor, erf_k_coef,
+                    omega, all_atoms, all_atoms)
+            else:
+                atomgrad = ri_jk_grad_drv.compute_open_shell(
+                    molecule, basis, basis_ri_jk,
+                    self.scf_driver._ri_drv.get_bq_vectors(),
+                    self.scf_driver._ri_drv.get_metric(), den_mat_for_ri,
+                    orbitals_a, orbitals_b, exchange_scaling_factor)
+
+            self.gradient += atomgrad.to_numpy()
+
+            # The driver keeps a square matrix of the basis per thread; deleted
+            # here, they are not held through the XC term.
+            del ri_jk_grad_drv
+
+            grad_timing['Fock_grad'] += time.time() - t0
+
+        elif ri_label == 'RI-J':
+            basis_ri_j = MolecularBasis.read(
+                molecule,
+                get_ri_auxiliary_basis(self.scf_driver.ri_auxiliary_basis,
+                                       'RI-J'),
+                auxiliary_basis=True)
+
+            t0 = time.time()
+
+            # The total density is fitted once: both spins see the Coulomb
+            # matrix of the total density.
+            nao = Da.shape[0]
+
+            packed_density = PackedMatrix(nao, nao, mat_t.symmetric)
+            packed_density.from_numpy(np.ascontiguousarray(Da + Db))
+
+            mine = self.scf_driver._ri_drv.owned_parts()
+
+            local = np.array(self.scf_driver._ri_drv.compute_gamma(packed_density, mine),
+                             dtype=np.float64)
+
+            total = np.zeros_like(local)
+            self.comm.Allreduce(local, total, op=MPI.SUM)
+
+            gamma = self.scf_driver._ri_drv.solve_fitting(total)
+
+            ri_j_grad_drv = SimdRIJGradientDriver(self.scf_driver.eri_thresh)
+
+            # The ranks divide the auxiliary atoms, and only the master forms
+            # the two-center term, as in compute_analytical_restricted.
+            all_atoms = list(range(molecule.number_of_atoms()))
+
+            atomgrad = ri_j_grad_drv.compute_open_shell(
+                molecule, basis, basis_ri_j, gamma, packed_density, all_atoms,
+                list(local_atoms), self.rank == mpi_master())
+
+            self.gradient += atomgrad.to_numpy()
 
             grad_timing['Fock_grad'] += time.time() - t0
 
@@ -911,23 +1608,38 @@ class ScfGradientDriver(GradientDriver):
 
                 grad_timing['Fock_grad'] += time.time() - t0
 
+        self._mark_ri_memory_peak()
+
+        # The allocator keeps the buffers the two-electron term freed (per
+        # thread, and with RI the derivative blocks and panels). Returned here,
+        # they are not counted as memory in use by the next SCF of an
+        # optimization, which would take a smaller RI budget.
+        release_free_memory()
+
+        self._profiler.check_memory_usage('Two-electron gradient')
+
         # XC contribution to gradient
 
         t0 = time.time()
 
         if use_dft:
             grad_drv = XCMolecularGradient()
+
+            if self.xc_screening_threshold is not None:
+                grad_drv.set_screening_threshold(self.xc_screening_threshold)
+
             self.gradient += grad_drv.integrate_vxc_gradient(
                 molecule, basis, [Da, Db], self.scf_driver._mol_grid,
                 xcfun_label)
 
             grad_timing['XC_grad'] += time.time() - t0
 
-        # Embedding contribution to the gradient
+            self._profiler.check_memory_usage('XC gradient')
 
-        self._add_embedding_gradient(molecule, basis, Da + Db, grad_timing)
+        # stops with an error for the fika embedding
+        self._add_embedding_gradient()
 
-        # CPCM contribution to gradient
+        # CPCM and GOSTSHYP contributions to gradient
 
         self._add_cpcm_gradient(molecule, basis, Da + Db, grad_timing)
 

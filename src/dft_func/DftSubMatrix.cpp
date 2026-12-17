@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -157,6 +157,31 @@ distributeSubMatrixToKohnSham(CAOKohnShamMatrix& aoKohnShamMatrix, const CDenseM
 }
 
 auto
+distributeSubMatrixToKohnSham(double* values, const int naos, const CDenseMatrix& subMatrix, const std::vector<int>& aoIndices) -> void
+{
+    const auto aocount = static_cast<int>(aoIndices.size());
+
+    if (aocount <= naos)
+    {
+        for (int row = 0; row < subMatrix.getNumberOfRows(); row++)
+        {
+            auto row_orig = aoIndices[row];
+
+            auto ksmat_row_orig = values + row_orig * naos;
+
+            auto submat_row = subMatrix.row(row);
+
+            for (int col = 0; col < subMatrix.getNumberOfColumns(); col++)
+            {
+                auto col_orig = aoIndices[col];
+
+                ksmat_row_orig[col_orig] += submat_row[col];
+            }
+        }
+    }
+}
+
+auto
 distributeSubMatrixToKohnSham(CAOKohnShamMatrix&               aoKohnShamMatrix,
                               const CDenseMatrix&              subMatrix_a,
                               const CDenseMatrix&              subMatrix_b,
@@ -257,30 +282,6 @@ distributeSubMatrixToDenseMatrix(CDenseMatrix&           matrix,
 
                 mat_row_orig[col_orig] += submat_row[col];
             }
-        }
-    }
-}
-
-auto
-distributeSubmatrixTo4DTensor(CDense4DTensor& fullTensor, const CDenseMatrix& subMatrix, const std::vector<int>& aoIndices) -> void
-{
-    const auto aocount = static_cast<int>(aoIndices.size());
-
-    auto w_full = fullTensor.values();
-
-    auto w_small = subMatrix.values();
-
-    auto nAct3 = subMatrix.getNumberOfColumns();
-
-    for (int i = 0; i < aocount; i++)
-    {
-        auto irow = nAct3 * i;
-
-        auto irow_full = nAct3 * aoIndices[i];
-
-        for (int jkl = 0; jkl < nAct3; jkl++)
-        {
-            w_full[irow_full + jkl] += w_small[irow + jkl];
         }
     }
 }

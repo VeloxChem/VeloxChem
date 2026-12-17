@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -52,31 +52,56 @@ except ImportError:
 
 class TdaEigenSolverBase(LinearSolver):
     """
-    Thin shared scaffold for restricted and unrestricted TDA eigensolvers.
+    Implements the parts of the TDA eigensolver shared by the restricted and
+    unrestricted references.
 
     :param comm:
-        The MPI communicator.
+        The MPI communicator, None for MPI.COMM_WORLD.
     :param ostream:
-        The output stream.
+        The output stream, None for stdout on the master rank.
 
     Instance variables
         - nstates: The number of excited states to be determined.
+        - num_extra_roots: The number of roots refined above nstates.
+        - extra_root_cluster_thresh: The largest gap (in Hartree) between
+          neighbouring Ritz values that extends the refined roots.
+        - max_extra_cluster_roots: The largest number of roots added by that
+          extension.
+        - initial_guess_multiplier: The number of initial guesses per state.
+        - guess_scaling_threshold: The number of states above which the
+          initial guesses grow by one per state.
+        - max_subspace_dim: The maximum Davidson reduced-space dimension.
+        - collapse_nvec: The number of Davidson vectors kept after collapse.
         - core_excitation: The flag for computing core-excited states.
         - num_core_orbitals: The number of core-orbitals involved in
           the core-excited states.
-        - solver: The eigenvalues solver.
+        - solver: The Davidson solver (BlockDavidsonSolver), set by compute.
         - nto: The flag for natural transition orbital analysis.
         - nto_pairs: The number of NTO pairs in NTO analysis.
+        - nto_cubes: The flag for writing NTO cube files.
         - detach_attach: The flag for detachment/attachment density analysis.
+        - detach_attach_cubes: The flag for writing detachment/attachment
+          density cube files.
         - cube_origin: The origin of cubic grid points.
         - cube_stepsize: The step size of cubic grid points in X, Y and Z
           directions.
         - cube_points: The number of cubic grid points in X, Y and Z directions.
     """
 
+    # The reference is reported as unstable when the lowest TDA excitation
+    # energy is below minus this value (in Hartree). Numerical errors in this
+    # energy are far smaller. For H2, twisted ethylene and the triplet of
+    # noradrenaline with B3LYP/def2-SVP, near a zero excitation energy,
+    # switching between RI-JK and four-center integrals or between grid levels
+    # 2 and 6 moved it by at most 2.1e-5, and tightening the SCF threshold from
+    # 1e-6 to 1e-10 did not move it. For C, O and B atoms and the OH radical,
+    # whose orbital Hessians have modes that are zero by symmetry, the lowest
+    # TDA excitation energy stayed at 6e-3 or above.
+    _reference_instability_thresh = 1.0e-3
+
     def __init__(self, comm=None, ostream=None):
         """
-        Initializes TDA excited states computation drived to default setup.
+        Initializes TDA excited states computation driver to default setup.
         """
 
         if comm is None:
@@ -93,6 +118,11 @@ class TdaEigenSolverBase(LinearSolver):
         # excited states information
         self.nstates = 3
 
+        # roots refined above nstates (see LinearSolver._get_num_refined_roots)
+        self.num_extra_roots = 2
+        self.extra_root_cluster_thresh = 1.0e-3
+        self.max_extra_cluster_roots = 2
+
         self.initial_guess_multiplier = 3
         self.guess_scaling_threshold = 10
         self.max_subspace_dim = None
@@ -103,6 +133,10 @@ class TdaEigenSolverBase(LinearSolver):
 
         # solver setup
         self.solver = None
+
+        # the lowest excitation energy found by _check_reference_stability,
+        # or None
+        self._reference_instability = None
 
         # NTO and detachment/attachment density
         self.nto = False
@@ -172,11 +206,10 @@ class TdaEigenSolverBase(LinearSolver):
 
     def _check_convergence(self):
         """
-        Checks convergence of excitation energies and set convergence flag on
-        all processes within MPI communicator.
-
-        :param iteration:
-            The current excited states solver iteration.
+        Checks convergence of excitation energies and sets convergence flag on
+        all processes within MPI communicator. Convergence is judged from the
+        residual norms that BlockDavidsonSolver keeps; unlike
+        LinearSolver._check_convergence, no residual norms are passed.
         """
 
         self._is_converged = False
@@ -186,6 +219,39 @@ class TdaEigenSolverBase(LinearSolver):
 
         self._is_converged = self.comm.bcast(self._is_converged,
                                              root=mpi_master())
+
+    def _check_reference_stability(self):
+        """
+        Warns, once per calculation, when the lowest TDA excitation energy is
+        clearly negative, which means that the SCF reference is not a minimum
+        of the energy. Called on the master rank after the reduced-space
+        solution.
+
+        The TDA matrix A is the average of the electronic Hessians for real and
+        for imaginary orbital rotations, so a negative eigenvalue of A means
+        that one of them has a negative eigenvalue. The converse does not hold:
+        an unstable reference can have only positive TDA excitation energies.
+        The lowest Ritz value of the Davidson solver is an upper bound to the
+        lowest eigenvalue of A and does not increase over the iterations.
+        """
+
+        if self._reference_instability is not None:
+            return
+
+        eigvals, rnorms_not_used = self.solver.get_eigenvalues()
+        lowest = eigvals[0]
+
+        if lowest >= -self._reference_instability_thresh:
+            return
+
+        self._reference_instability = lowest
+
+        self.ostream.print_warning(
+            f'The lowest TDA excitation energy is at most {lowest:.2e} a.u.')
+        self.ostream.print_warning(
+            'Check whether the SCF solution is a true minimum.')
+        self.ostream.print_blank()
+        self.ostream.flush()
 
     def _comp_onee_integrals(self, molecule, basis):
         """
@@ -197,7 +263,8 @@ class TdaEigenSolverBase(LinearSolver):
             The AO basis set.
 
         :return:
-            The one-electron integrals.
+            The one-electron integrals on the master rank, an empty dictionary
+            on the other ranks.
         """
 
         dipole_mats = compute_electric_dipole_integrals(molecule, basis,
@@ -253,7 +320,7 @@ class TdaEigenSolverBase(LinearSolver):
         exec_str += ' * Reduced Space: '
         exec_str += (str(self.solver.reduced_space_size())).rjust(4)
         rmax, rmin = self.solver.max_min_residual_norms()
-        exec_str += ' * Residues (Max,Min): {:.2e} and {:.2e}'.format(
+        exec_str += ' * Residuals (Max,Min): {:.2e} and {:.2e}'.format(
             rmax, rmin)
         self.ostream.print_header(exec_str)
         self.ostream.print_blank()
@@ -307,6 +374,13 @@ class TdaEigenSolverBase(LinearSolver):
         for key, val in vars(self).items():
             if isinstance(val, (MPI.Intracomm, OutputStream)):
                 continue
+            # The RI drivers and B vectors are not copied: the SIMD RI
+            # drivers cannot be copied in Python, and every calculation forms
+            # its own at its start (rijkresponse.initialize_ri_jk,
+            # rijresponse.initialize_ri_j). The copy keeps them as
+            # constructed, neither lent nor borrowing.
+            if key in self._ri_not_copied:
+                continue
             setattr(new_rsp_drv, key, deepcopy(val))
 
         return new_rsp_drv
@@ -318,7 +392,7 @@ class TdaEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray absorption spectrum from the response calculation.
+        Plots the X-ray absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -349,7 +423,7 @@ class TdaEigenSolverBase(LinearSolver):
                                       hartree_in_ev()),
                     ax=None):
         """
-        Plot the UV-Vis absorption spectrum from the response calculation.
+        Plots the UV-Vis absorption spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing the linear response results.
@@ -380,7 +454,7 @@ class TdaEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the X-ray CD spectrum from the response calculation.
+        Plots the X-ray CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -411,7 +485,7 @@ class TdaEigenSolverBase(LinearSolver):
                                    hartree_in_ev()),
                  ax=None):
         """
-        Plot the CD spectrum from the response calculation.
+        Plots the CD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -442,7 +516,7 @@ class TdaEigenSolverBase(LinearSolver):
                                hartree_in_ev()),
              plot_type="electronic"):
         """
-        Plot the absorption or ECD spectrum from the response calculation.
+        Plots the absorption or ECD spectrum from the response calculation.
 
         :param rsp_results:
             The dictionary containing linear response results.
@@ -451,8 +525,8 @@ class TdaEigenSolverBase(LinearSolver):
         :param broadening_value:
             The broadening value in eV.
         :param plot_type:
-            The type of plot to generate. 'uv', 'xas', 'ecd', 'xcd', or
-            'electronic'.
+            The type of plot to generate: 'uv' (or 'uv-vis', 'uv_vis'),
+            'xas', 'ecd', 'xcd', or 'electronic' (absorption and CD).
         """
 
         assert_msg_critical('matplotlib' in sys.modules,

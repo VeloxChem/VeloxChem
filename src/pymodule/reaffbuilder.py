@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -102,6 +102,9 @@ class ReactionForceFieldBuilder:
         # reference force constant of a reactive pair is reported as
         # unrepresentative. See _build_reactive_bond_registry.
         self.fc_ref_spread_warning: float = 0.5
+
+        self._reaction_matcher_assist_min_depth = None
+        self._reaction_matcher_max_time = None
 
     def _sub_ostream(self, silent):
         # Output stream to hand to a sub-driver. Never leave it to the driver
@@ -778,6 +781,10 @@ class ReactionForceFieldBuilder:
         # Turn the reactand and product into graphs
 
         rm = ReactionMatcher(ostream=self.ostream)
+        if self._reaction_matcher_assist_min_depth is not None:
+            rm._assist_min_depth = int(self._reaction_matcher_assist_min_depth)
+        if self._reaction_matcher_max_time is not None:
+            rm.max_time = float(self._reaction_matcher_max_time)
         total_mapping, breaking_bonds, forming_bonds = rm.get_mapping(
             reactant,
             product,

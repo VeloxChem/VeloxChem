@@ -5,7 +5,7 @@
 //
 //  SPDX-License-Identifier: BSD-3-Clause
 //
-//  Copyright 2018-2025 VeloxChem developers
+//  Copyright VeloxChem developers
 //
 //  Redistribution and use in source and binary forms, with or without modification,
 //  are permitted provided that the following conditions are met:
@@ -57,6 +57,20 @@ class CXCMolecularHessian
      Creates an XC integrator object.
      */
     CXCMolecularHessian();
+
+    /// @brief Sets the value a basis function has to reach over a box of the grid to
+    /// be kept for it.
+    /// @param threshold The threshold.
+    auto setScreeningThresholdForGTOValues(const double threshold) -> void
+    {
+        _screeningThresholdForGTOValues = threshold;
+    }
+
+    /// @brief Gets the value a basis function has to reach to be kept.
+    auto getScreeningThresholdForGTOValues() const -> double
+    {
+        return _screeningThresholdForGTOValues;
+    }
 
     /**
      Integrates exchnage-correlation functional contribution to molecular

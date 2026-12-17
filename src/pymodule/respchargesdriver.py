@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -107,6 +107,14 @@ class RespChargesDriver(EspChargesDriver):
         self.xcfun = None
         self.grid_level = None
         self.solvation_model = None
+        # `None` keeps the default of the SCF driver
+        # (see _set_additional_scf_settings)
+        self.ri = None
+        self.force_ri = None
+        self.ri_auxiliary_basis = None
+        self.dispersion = None
+        self.cpcm_epsilon = None
+        self.smd_solvent = None
 
         # conformers
         self.xyz_file = None
@@ -171,6 +179,15 @@ class RespChargesDriver(EspChargesDriver):
                 'xcfun': ('str_upper', 'exchange-correlation functional'),
                 'grid_level': ('int', 'accuracy level of DFT grid (1-8)'),
                 'solvation_model': ('str', 'solvation model'),
+                'ri': ('bool', 'use RI approximation'),
+                'force_ri': ('bool', 'use RI whatever memory it needs, and '
+                             'RI-JK whatever the number of atoms, without '
+                             'falling back to four-center integrals'),
+                'ri_auxiliary_basis': ('str', 'RI auxiliary basis set'),
+                'dispersion': ('bool', 'use D4 dispersion correction'),
+                'cpcm_epsilon':
+                    ('float', 'dielectric constant of solvent (C-PCM)'),
+                'smd_solvent': ('str', 'solvent name for SMD model'),
             },
         }
 
@@ -447,14 +464,13 @@ class RespChargesDriver(EspChargesDriver):
 
         connectivity = np.full((n_atoms, n_atoms), False, dtype='bool')
 
-        # connect atoms with distances close to sum of covalent radii with
-        # tolerance of 0.4 Angstrom
+        # connect atoms closer than the sum of their covalent radii plus
+        # 0.4 Angstrom (J. Comput. Chem., 1991, 12, 891-898)
         tolerance = 0.4 / bohr_in_angstrom()
         for i in range(n_atoms):
             for j in range(i + 1, n_atoms):
                 r_ij = np.linalg.norm(coords[i] - coords[j])
-                if abs(r_ij - covalent_radii[i] -
-                       covalent_radii[j]) < tolerance:
+                if r_ij < covalent_radii[i] + covalent_radii[j] + tolerance:
                     connectivity[i, j] = True
                     connectivity[j, i] = True
 

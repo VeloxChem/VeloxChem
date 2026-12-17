@@ -5,7 +5,7 @@
 #
 #  SPDX-License-Identifier: BSD-3-Clause
 #
-#  Copyright 2018-2025 VeloxChem developers
+#  Copyright VeloxChem developers
 #
 #  Redistribution and use in source and binary forms, with or without modification,
 #  are permitted provided that the following conditions are met:
@@ -76,6 +76,11 @@ def _Molecule_smiles_to_xyz(smiles_str,
     """
     Converts SMILES string to xyz string.
 
+    The molecule is embedded up to 10 times, until the bonds found from the
+    atom distances (Molecule.get_connectivity_matrix) are the bonds of the
+    SMILES string. If no geometry passes, a warning is printed and the last
+    geometry is returned.
+
     :param smiles_str:
         The SMILES string.
     :param optimize:
@@ -96,12 +101,32 @@ def _Molecule_smiles_to_xyz(smiles_str,
 
         mol_bare = Chem.MolFromSmiles(smiles_str)
         mol_full = Chem.AddHs(mol_bare)
+        bonds_from_smiles = Chem.GetAdjacencyMatrix(mol_full)
 
         use_random_coords = (mol_full.GetNumConformers() == 0)
-        AllChem.EmbedMolecule(mol_full, useRandomCoords=use_random_coords)
 
-        if optimize:
-            AllChem.UFFOptimizeMolecule(mol_full)
+        # NOTE: an embedded and UFF-optimized geometry can have atom distances
+        # that do not match the bonds of the SMILES string.
+        # Check whether get_connectivity_matrix finds the bonds of the SMILES
+        # string; re-embed if not
+        max_attempts = 10
+        for _ in range(max_attempts):
+            AllChem.EmbedMolecule(mol_full, useRandomCoords=use_random_coords)
+
+            if optimize:
+                AllChem.UFFOptimizeMolecule(mol_full)
+
+            bonds_from_geometry = Molecule.read_xyz_string(
+                Chem.MolToXYZBlock(mol_full)).get_connectivity_matrix()
+            if np.array_equal(bonds_from_geometry, bonds_from_smiles):
+                break
+        else:
+            warn_msg = '* Warning * Molecule.smiles_to_xyz: '
+            warn_msg += f'In {max_attempts} generated geometries of '
+            warn_msg += f'{smiles_str}, the bonds found from the atom '
+            warn_msg += 'distances differ from the bonds of the SMILES string. '
+            warn_msg += 'The last geometry is returned; check it before use.\n'
+            print(warn_msg)
 
         if hydrogen:
             if reorder_hydrogens:
@@ -140,6 +165,12 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
     """
     Reads molecule from SMILES string.
 
+    The generated coordinates of each component are aligned with its
+    principal axes of inertia, the axis of the smallest moment along x and of
+    the largest along z. The default view of py3Dmol, used by show, looks
+    along the z axis with x horizontal, and then shows the longest extent of
+    the molecule across the view and a planar molecule face on.
+
     :param smiles_str:
         The SMILES string.
     :param reorder_hydrogens:
@@ -160,6 +191,11 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
         ]
         sub_mols = [Molecule.read_xyz_string(xyz) for xyz in sub_xyzs]
 
+        # each component is aligned on its own; the loop below only translates
+        # the components, placing them side by side along x
+        for sub_mol in sub_mols:
+            sub_mol._align_principal_axes()
+
         mol = sub_mols[0]
         for sub_mol in sub_mols[1:]:
             center_a = mol.center_of_mass_in_bohr()
@@ -168,10 +204,19 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
             center_b = sub_mol.center_of_mass_in_bohr()
             coords_b = sub_mol.get_coordinates_in_bohr()
 
+            # widen the gap along x beyond the bond distance of
+            # get_connectivity_matrix (1.3 times the sum of the covalent radii)
+            # for the largest radius on each side, so that no bond is found
+            # between components
+            largest_bond_in_bohr = 1.3 * (
+                np.max(mol.covalent_radii_to_numpy()) +
+                np.max(sub_mol.covalent_radii_to_numpy()))
+            gap_in_bohr = max(10.0, largest_bond_in_bohr + 1.0)
+
             translate = center_a - center_b
             translate[0] += np.max(coords_a[:, 0]) - center_a[0]
             translate[0] += center_b[0] - np.min(coords_b[:, 0])
-            translate[0] += 10.0  # add a space of 10 Bohr
+            translate[0] += gap_in_bohr
 
             for idx in range(coords_b.shape[0]):
                 sub_mol.set_atom_coordinates(idx, coords_b[idx] + translate)
@@ -183,6 +228,7 @@ def _Molecule_read_smiles(smiles_str, reorder_hydrogens=False):
                                      optimize=True,
                                      reorder_hydrogens=reorder_hydrogens)
         mol = Molecule.read_xyz_string(xyz)
+        mol._align_principal_axes()
 
     mol_chg = Molecule.smiles_formal_charge(smiles_str)
     mol.set_charge(mol_chg)
@@ -604,17 +650,40 @@ def _Molecule_get_effective_nuclear_charges(self, basis):
     return elem_ids
 
 
-def _Molecule_get_connectivity_matrix(self, factor=1.3, H2_factor=1.8):
+def _Molecule_get_connectivity_matrix(self,
+                                      factor=1.3,
+                                      H2_factor=1.8,
+                                      custom_factors=None):
     """
     Gets connectivity matrix.
 
     :param factor:
-        Scaling factor for the covalent radii to account for the bond
-        threshold.
+        Multiplier for the sum of the covalent radii for ordinary pairs.
+        Defaults to 1.30. Br-I and I-I use 1.20, and H-H uses H2_factor.
+    :param H2_factor:
+        Multiplier for H-H pairs. Defaults to 1.8.
+    :param custom_factors:
+        Optional mapping from pairs of element symbols, such as ('Br', 'I'),
+        to factors. Symbols are case-insensitive. Each entry sets the factor
+        in both directions and overrides any earlier value, including H2_factor.
 
     :return:
         The connectivity matrix as a numpy array of integers.
     """
+
+    pair_factors = {
+        ('H', 'H'): H2_factor,
+        ('Br', 'I'): 1.20,
+        ('I', 'Br'): 1.20,
+        ('I', 'I'): 1.20,
+    }
+
+    if custom_factors is not None:
+        for (first, second), pair_factor in custom_factors.items():
+            first_label = first.capitalize()
+            second_label = second.capitalize()
+            pair_factors[first_label, second_label] = pair_factor
+            pair_factors[second_label, first_label] = pair_factor
 
     coords_in_au = self.get_coordinates_in_bohr()
     covalent_radii_in_au = self.covalent_radii_to_numpy()
@@ -627,12 +696,7 @@ def _Molecule_get_connectivity_matrix(self, factor=1.3, H2_factor=1.8):
         for j in range(i + 1, natoms):
             distance = np.linalg.norm(coords_in_au[j] - coords_in_au[i])
             threshold = (covalent_radii_in_au[i] + covalent_radii_in_au[j])
-
-            # Special case for H2 molecule
-            if labels[i] == 'H' and labels[j] == 'H':
-                threshold *= H2_factor
-            else:
-                threshold *= factor
+            threshold *= pair_factors.get((labels[i], labels[j]), factor)
 
             if distance <= threshold:
                 connectivity_matrix[i, j] = 1
@@ -1717,7 +1781,7 @@ def _Molecule_moments_of_inertia(self, principal_axes=False):
     Ivals, Ivecs = np.linalg.eigh(Imom)
 
     if principal_axes:
-        # Note: Eigenvectors are in the rows after transpose
+        # eigenvectors are in the rows after the transpose
         return Ivals, Ivecs.T
     else:
         return Ivals
@@ -1751,6 +1815,41 @@ def _Molecule_is_linear(self):
         return True
     elif Rotational_DoF == 3:
         return False
+
+
+def _Molecule_align_principal_axes(self):
+    """
+    Moves the center of mass to the origin and rotates the molecule so that
+    its principal axes of inertia, in the order of increasing moment, lie
+    along x, y and z.
+
+    The axis of the smallest moment runs along the longest extent of the
+    molecule and the axis of the largest moment along the shortest one. A
+    linear molecule therefore lies on the x axis, a planar molecule in the xy
+    plane, and an atom sits at the origin.
+    """
+
+    coords = self.get_coordinates_in_bohr()
+    center_of_mass = self.center_of_mass_in_bohr()
+
+    # rows of Ivecs are the principal axes in the order of increasing moment;
+    # within a degenerate moment (linear, symmetric and spherical tops, an
+    # atom) numpy.linalg.eigh still returns orthonormal axes
+    Ivals, Ivecs = self.moments_of_inertia(principal_axes=True)
+
+    # NOTE: the z axis is built as the cross product of x and y, not taken
+    # from Ivecs. The sign of each eigenvector is arbitrary, and a matrix of
+    # determinant -1 would reflect the molecule and turn a chiral molecule
+    # into its enantiomer.
+    x_axis = Ivecs[0]
+    y_axis = Ivecs[1]
+    z_axis = np.cross(x_axis, y_axis)
+    rotation_mat = np.array([x_axis, y_axis, z_axis])
+
+    new_coords = np.matmul(coords - center_of_mass, rotation_mat.T)
+
+    for i in range(self.number_of_atoms()):
+        self.set_atom_coordinates(i, new_coords[i])
 
 
 def _Molecule_get_aufbau_alpha_occupation(self, n_mo, basis=None):
@@ -1979,6 +2078,58 @@ def _Molecule_partition_atoms(self, comm):
     return list(list_atoms[rank::nnodes])
 
 
+def _Molecule_partition_atoms_by_weight(self, comm, weights):
+    """
+    Partitions atoms over an MPI communicator by the work each of them carries
+    rather than by their number.
+
+    :param comm:
+        The MPI communicator.
+    :param weights:
+        The work of each atom, of one value per atom of the molecule. Any unit
+        will do, as only the ratios between them are used.
+
+    :return:
+        The list of atom indices for the current MPI rank.
+    """
+
+    # Dealing the atoms round robin balances their number, not their work: an
+    # atom in the middle of a molecule keeps far more values after screening
+    # than one at the edge. The atoms are handed out heaviest first, each to the
+    # rank with the least load so far (the longest-processing-time rule).
+
+    nnodes = comm.Get_size()
+
+    assert_msg_critical(
+        len(weights) == self.number_of_atoms(),
+        'Molecule.partition_atoms_by_weight: expecting one weight per atom')
+
+    if comm.Get_rank() == mpi_master():
+        order = sorted(range(len(weights)),
+                       key=lambda atom: (-weights[atom], atom))
+
+        loads = [0.0] * nnodes
+        shares = [[] for _ in range(nnodes)]
+
+        for atom in order:
+            if weights[atom] <= 0.0:
+                continue
+            lightest = min(range(nnodes), key=lambda rank: (loads[rank], rank))
+            shares[lightest].append(atom)
+            loads[lightest] += weights[atom]
+
+        # the weights decide which rank holds an atom; the atoms of a rank are
+        # given back in the order of the molecule
+
+        shares = [sorted(share) for share in shares]
+    else:
+        shares = None
+
+    shares = comm.bcast(shares, root=mpi_master())
+
+    return shares[comm.Get_rank()]
+
+
 def _Molecule_is_water_molecule(self):
     """
     Checks if a molecule is a water molecule.
@@ -2045,81 +2196,113 @@ def _Molecule_contains_water_molecule(self):
 
 
 @staticmethod
-def _Molecule_read_name(mol_name, verbose=False):
+def _Molecule_read_name(mol_name, verbose=True, timeout=10):
     """
     Reads molecule from its name as a string using PubChem data.
 
     :param mol_name:
         The molecule name string.
     :param verbose:
-        The information printout level.
+        If True, prints the PubChem record that the name was resolved to, a
+        reminder to check it, and the PubChem reference.
+    :param timeout:
+        Timeout in seconds for the PubChem request.
 
     :return:
-        The molecule.
+        The molecule, or None if the PubChem search was not successful (the
+        reason is printed).
     """
 
-    smiles_str = Molecule.name_to_smiles(mol_name, verbose=verbose)
+    smiles_str = Molecule.name_to_smiles(mol_name,
+                                         verbose=verbose,
+                                         timeout=timeout)
+    if smiles_str is None:
+        return None
+
     mol = Molecule.read_smiles(smiles_str)
 
     return mol
 
 
 @staticmethod
-def _Molecule_name_to_smiles(mol_name, verbose=False):
+def _Molecule_name_to_smiles(mol_name, verbose=True, timeout=10):
     """
     Returns SMILES-string for a given molecule name using PubChem data.
 
     :param mol_name:
         The molecule name string.
     :param verbose:
-        The information printout level.
+        If True, prints the PubChem record that the name was resolved to, a
+        reminder to check it, and the PubChem reference.
+    :param timeout:
+        Timeout in seconds for the PubChem request.
 
     :return smiles_str:
-        The SMILES-string of the molecule
+        The SMILES-string of the molecule, or None if the PubChem search was
+        not successful (the reason is printed).
     """
 
-    smiles_str, title, cid = get_data_from_name(mol_name, verbose=verbose)
+    pubchem_data = get_data_from_name(mol_name,
+                                      verbose=verbose,
+                                      timeout=timeout)
+    if pubchem_data is None:
+        return None
+
+    smiles_str, title, cid = pubchem_data
 
     return smiles_str
 
 
 @staticmethod
-def _Molecule_name_to_xyz(mol_name):
+def _Molecule_name_to_xyz(mol_name, timeout=30):
     """
     Returns xyz-string for the first conformer
     of a given molecule name using Pubchem data.
 
     :param mol_name:
         The molecule name string.
+    :param timeout:
+        Timeout in seconds for the PubChem request.
 
     :return xyz:
-        xyz-string of molecule
+        xyz-string of molecule, or None if the PubChem search was not
+        successful (the reason is printed).
     """
 
-    conformerID_list = get_all_conformer_IDs(mol_name)
+    conformerID_list = get_all_conformer_IDs(mol_name, timeout=timeout)
+    if conformerID_list is None:
+        return None
+
     conformer_ID = conformerID_list[0]
-    xyz = get_conformer_data(conformer_ID)
+    xyz = get_conformer_data(conformer_ID, timeout=timeout)
 
     return xyz
 
 
 @staticmethod
-def _Molecule_get_all_conformer_data(mol_name):
+def _Molecule_get_all_conformer_data(mol_name, timeout=30):
     """
     Gets coordinates for all the conformers of a given compound
     Data from PubChem.
 
     :param mol_name:
         The molecule name string.
+    :param timeout:
+        Timeout in seconds for the PubChem request.
 
     :return all_conformer_info:
-        The coordinates for all of the conformers of the molecule.
+        The coordinates for all of the conformers of the molecule, or None if
+        the PubChem search was not successful (the reason is printed).
     """
 
-    conformerID_list = get_all_conformer_IDs(mol_name)
+    conformerID_list = get_all_conformer_IDs(mol_name, timeout=timeout)
+    if conformerID_list is None:
+        return None
+
     all_conformer_info = {}
     for key in conformerID_list:
-        all_conformer_info.update({key: get_conformer_data(key)})
+        all_conformer_info.update(
+            {key: get_conformer_data(key, timeout=timeout)})
     return all_conformer_info
 
 
@@ -2190,6 +2373,7 @@ Molecule.get_xyz_string = _Molecule_get_xyz_string
 Molecule.write_xyz_file = _Molecule_write_xyz_file
 Molecule.moments_of_inertia = _Molecule_moments_of_inertia
 Molecule.is_linear = _Molecule_is_linear
+Molecule._align_principal_axes = _Molecule_align_principal_axes
 Molecule.get_aufbau_alpha_occupation = _Molecule_get_aufbau_alpha_occupation
 Molecule.get_aufbau_beta_occupation = _Molecule_get_aufbau_beta_occupation
 Molecule.get_aufbau_occupation = _Molecule_get_aufbau_occupation
@@ -2200,6 +2384,7 @@ Molecule.number_of_beta_electrons = _Molecule_number_of_beta_electrons
 Molecule.number_of_alpha_occupied_orbitals = _Molecule_number_of_alpha_occupied_orbitals
 Molecule.number_of_beta_occupied_orbitals = _Molecule_number_of_beta_occupied_orbitals
 Molecule.partition_atoms = _Molecule_partition_atoms
+Molecule.partition_atoms_by_weight = _Molecule_partition_atoms_by_weight
 Molecule.is_water_molecule = _Molecule_is_water_molecule
 Molecule.contains_water_molecule = _Molecule_contains_water_molecule
 
