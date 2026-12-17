@@ -3,7 +3,7 @@
 A microscopic vacuum FEP on the 9-atom ethanol -> ethene + water reaction (few
 lambda windows, a handful of sampling steps) exercises the FEP driver and the
 reporters. Assertions are structural / sanity-band (files exist, expected row
-counts, finite energies) rather than golden values, because the Langevin
+counts, finite and bounded values) rather than golden values, because the Langevin
 integrator is not reproducible bit-for-bit across platforms.
 """
 
@@ -46,6 +46,13 @@ class TinyFepFixtures:
             "skip_initial_equil": True,
             "step_size": 0.001,
             "n_replicas": 1,
+            # The run starts at rest on the unrelaxed reactant geometry and
+            # jumps straight to lambda 0.5, where the stretched forming O-H
+            # bond drives the H atom into its carbon and the molecule flies
+            # apart (energies ~1e17 kJ/mol) on every platform; in single or
+            # mixed GPU precision this ends in NaN. Minimizing each window
+            # costs nothing for nine atoms and keeps the run physical.
+            "minimize_every_lambda": True,
         }
         config.update(overrides)
         return config
@@ -65,8 +72,13 @@ class TinyFepFixtures:
         return EVB, Path(EVB.system_confs[0]["data_folder"])
 
     @staticmethod
-    def _finite_energy_rows(csv_path):
-        """Return the number of data rows and assert every numeric cell is finite."""
+    def _finite_energy_rows(csv_path, bound=1e5):
+        """Return the number of data rows and assert every numeric cell is
+        finite and below bound in magnitude.
+
+        A sane run stays below ~1e4 (kJ/mol, K, steps); an exploded one
+        reaches 1e7 or more while staying finite.
+        """
         with open(csv_path, newline="") as handle:
             reader = csv.reader(handle)
             rows = [row for row in reader if row]
@@ -80,6 +92,7 @@ class TinyFepFixtures:
                 except ValueError:
                     continue
                 assert math.isfinite(val), f"non-finite value {cell} in {csv_path}"
+                assert abs(val) < bound, f"value {cell} in {csv_path} exceeds {bound:g}"
         return n_data
 
 class TestTinyFep:
