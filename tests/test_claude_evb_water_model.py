@@ -38,6 +38,8 @@ mm = pytest.importorskip("openmm")
 import openmm.app as mmapp  # noqa: E402
 import openmm.unit as mmunit  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = [0.0, 0.5, 1.0]
 WARNING = "parameterized with TIP3P"
 

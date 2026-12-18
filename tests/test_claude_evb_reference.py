@@ -35,6 +35,9 @@ from scipy import integrate, optimize, signal, special, stats
 
 from veloxchem.veloxchemlib import (boltzmann_in_hartreeperkelvin,
                                     hartree_in_kjpermol)
+import pytest
+
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
 
 # The EVB validation project (plans, reports, evb_wp_tools/) lives outside the
 # repository, in a different place on each machine. EVB_VALIDATION_DIR

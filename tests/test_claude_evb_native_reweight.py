@@ -25,6 +25,8 @@ from test_claude_evb_reference import (add_evb_tools_to_path,
                                        default_lambdas, make_mismatched,
                                        make_results)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = default_lambdas()
 H12 = {'T0': 30.0, 'T1': 30.0, 'T2': 15.0, 'T3': 15.0}
 

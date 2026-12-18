@@ -39,6 +39,8 @@ from veloxchem.reactionsystembuilder import ReactionSystemBuilder
 from test_evb_helper import EvbTestHelper
 from test_evb_multistep import MultiStepFixtures
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = [0.0, 0.4, 0.7, 1.0]
 PATH_LAMBDAS = [0.0, 0.5, 1.0]
 FRAMES_PER_WINDOW = 10

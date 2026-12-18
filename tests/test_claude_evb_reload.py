@@ -18,6 +18,8 @@ from veloxchem.outputstream import OutputStream
 
 from test_evb_helper import EvbTestHelper
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):

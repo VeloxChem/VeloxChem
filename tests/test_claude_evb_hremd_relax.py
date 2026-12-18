@@ -13,6 +13,8 @@ import pytest
 
 from test_claude_evb_reference import evb_validation_dir
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 
 def _module():
     folder = str(evb_validation_dir() / 'work' / 'WP-E6b' / 'analysis')

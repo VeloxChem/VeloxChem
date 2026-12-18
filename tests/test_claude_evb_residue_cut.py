@@ -25,6 +25,8 @@ mm = pytest.importorskip('openmm')
 import openmm.app as mmapp  # noqa: E402
 import openmm.unit as mmunit  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 DATA = EvbTestHelper.evb_data_dir()
 CIF = DATA / 'evb_petase_A60S.cif'
 ASP = ['CG', 'OD1', 'OD2']

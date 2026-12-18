@@ -22,6 +22,8 @@ from test_claude_evb_reference import (KB, T_DEFAULT, STANDARD_SETS, Model1,
                                        default_lambdas, make_model,
                                        make_results, write_energy_files)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 BETA = 1.0 / (KB * T_DEFAULT)
 
 

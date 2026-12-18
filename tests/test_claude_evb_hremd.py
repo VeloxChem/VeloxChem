@@ -31,6 +31,8 @@ from hremd import analysis as an  # noqa: E402
 from hremd import exchange as ex  # noqa: E402
 from hremd.scaling import ScaledGroupLadder, beta_of  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 
 def toy_module():
     folder = str(evb_validation_dir() / 'work' / 'WP-E6b')

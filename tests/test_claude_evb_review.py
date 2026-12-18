@@ -20,6 +20,8 @@ from veloxchem.errorhandler import VeloxChemError
 from test_claude_evb_reference import STANDARD_SETS, make_results
 from test_claude_evb_fit import LAMBDAS, _samples, _make_dp, _driver_on
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 EXO = (STANDARD_SETS['EXO']['barrier'], STANDARD_SETS['EXO']['dG0'])
 
 

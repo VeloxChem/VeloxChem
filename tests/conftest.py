@@ -23,3 +23,7 @@ def pytest_configure(config):
         "markers",
         "timeconsuming: tests taking >= 3 s with 16 threads; excluded from CI",
     )
+    config.addinivalue_line(
+        "markers",
+        "dev: development-only tests, not shipped; deselect with -m 'not dev'",
+    )

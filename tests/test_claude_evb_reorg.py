@@ -27,6 +27,8 @@ from test_claude_evb_reference import add_evb_tools_to_path  # noqa: E402
 add_evb_tools_to_path()
 import evb_reorg  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = default_lambdas()
 N_BOOT = 20
 EQUAL_CURVATURE = ['SYM', 'EXO', 'ENDO', 'INV', 'ENZ']

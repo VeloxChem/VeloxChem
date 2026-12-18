@@ -27,6 +27,8 @@ from test_claude_evb_reference import add_evb_tools_to_path  # noqa: E402
 add_evb_tools_to_path()
 import evb_reorg  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = default_lambdas()
 NEW_KEYS = ('lambda_r', 'lambda_r_unc', 'lambda_reactant',
             'lambda_reactant_unc', 'lambda_product', 'lambda_product_unc',

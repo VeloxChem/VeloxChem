@@ -49,6 +49,8 @@ from evb_hremd.evb_ladder import (EvbBuild, EvbLadder,  # noqa: E402
                                   check_systems)
 from evb_hremd.evb_output import demultiplex, load_u  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 PYTHON = sys.executable
 
 

@@ -30,6 +30,9 @@ from test_claude_evb_reference import add_evb_tools_to_path  # noqa: E402
 
 add_evb_tools_to_path()
 import evb_reweight  # noqa: E402
+import pytest
+
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
 
 LAMBDAS = default_lambdas()
 

@@ -19,6 +19,8 @@ from test_claude_evb_reference import (STANDARD_SETS, GenericModel1D,
                                        haw_barrier, make_model, make_results,
                                        marcus_barrier, write_energy_files)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 EQUAL_CURVATURE = [
     name for name, p in STANDARD_SETS.items() if p.get('k_ratio', 1.0) == 1.0
 ]

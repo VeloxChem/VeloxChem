@@ -26,6 +26,8 @@ from test_evb_helper import EvbTestHelper
 from test_claude_evb_reference import (FF_TERMS, FFEnergyReference,
                                       coulomb_pair, lj_pair)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 mm = pytest.importorskip('openmm')
 
 DATA = Path(__file__).parent / 'data'

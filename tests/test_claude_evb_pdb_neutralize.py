@@ -32,6 +32,8 @@ from test_evb_helper import EvbTestHelper
 mm = pytest.importorskip("openmm")
 import openmm.unit as mmunit  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 DATA = EvbTestHelper.evb_data_dir()
 LAMBDAS = [0.0, 0.5, 1.0]
 PADDING = 0.2

@@ -41,6 +41,8 @@ from veloxchem.outputstream import OutputStream
 
 from test_evb_helper import EvbTestHelper
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = [0.0, 0.5, 1.0]
 FG_MAP = {fg.name: fg.value for fg in EvbForceGroup}
 TERMS = {

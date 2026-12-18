@@ -18,6 +18,9 @@ from veloxchem.outputstream import OutputStream
 from test_claude_evb_reference import (STANDARD_SETS, T_DEFAULT,
                                        default_lambdas, make_model,
                                        make_results)
+import pytest
+
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
 
 PHASE_A_BAR = 0.209
 

@@ -31,6 +31,8 @@ from veloxchem.errorhandler import VeloxChemError
 from test_claude_evb_reference import (make_model, default_lambdas,
                                        make_results, write_energy_files)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 LAMBDAS = default_lambdas()
 # Phase-A bar: 0.05 kcal/mol (grand plan, phase A acceptance).
 PHASE_A_BAR = 0.209

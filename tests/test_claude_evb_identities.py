@@ -35,6 +35,8 @@ from test_claude_evb_energy_terms import (DATA, E_FIELD, FIXTURES,
 mm = pytest.importorskip('openmm')
 from scipy.spatial.transform import Rotation  # noqa: E402
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 # Symmetric about 0.5, so that the mirror (Q3) maps the set onto itself
 LAMBDAS = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
 DEFAULT_SWITCH = 0.25

@@ -30,6 +30,8 @@ from test_claude_evb_reference import (KB, T_DEFAULT, STANDARD_SETS,
                                        default_lambdas, make_model,
                                        make_results)
 
+pytestmark = pytest.mark.dev  # Claude test; deselect with -m "not dev"
+
 KT = KB * T_DEFAULT
 FINE_LADDER = np.round(np.linspace(0, 1, 1001), 6)
 
