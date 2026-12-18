@@ -42,6 +42,7 @@ from mpi4py import MPI
 from .outputstream import OutputStream
 from .errorhandler import assert_msg_critical
 from .reactionsystembuilder import EvbForceGroup
+from .reactionsystembuilder import fixed_lambda_system
 
 try:
     import openmm as mm
@@ -839,6 +840,10 @@ class _SystemEvaluator:
             f"The {hamiltonian} system has {system.getNumParticles()} "
             f"particles, the topology {analysis.n_atoms}")
 
+        # A lambda-parametric system at its lambda, without the NonbondedForce
+        # parameter offsets this class cannot read.
+        system = fixed_lambda_system(system)
+
         self._read_nonbonded(system)
         self._build_term_contexts(system)
         if analysis.residues and self._nb is not None:
@@ -860,9 +865,17 @@ class _SystemEvaluator:
             self._nb = None
             return
         nb = forces[0]
+        # fixed_lambda_system leaves the offsets in place with zero scales:
+        # a NonbondedForce offset cannot be removed
+        active_offsets = [
+            i for i in range(nb.getNumParticleParameterOffsets())
+            if any(nb.getParticleParameterOffset(i)[2:])
+        ] + [
+            i for i in range(nb.getNumExceptionParameterOffsets())
+            if any(nb.getExceptionParameterOffset(i)[2:])
+        ]
         assert_msg_critical(
-            nb.getNumParticleParameterOffsets() == 0
-            and nb.getNumExceptionParameterOffsets() == 0,
+            not active_offsets,
             "NonbondedForce parameter offsets are not supported")
         self._nb = nb
 

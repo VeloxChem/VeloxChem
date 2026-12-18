@@ -48,6 +48,7 @@ from .evbreporter import (EvbReporter, EvbReporterClient, EvbReporterServer,
 from .reactionsystembuilder import ReactionSystemBuilder
 from .errorhandler import assert_msg_critical, print_exception_if_debug
 from .reactionsystembuilder import EvbForceGroup
+from .reactionsystembuilder import parametric_harmonic_bonds
 
 try:
     import openmm as mm
@@ -2132,28 +2133,34 @@ class EvbFepDriver:
             system.removeConstraint(system.getNumConstraints() - 1)
 
     def _constrain_H_bonds(self, system):
-        harm_bond_forces = [
-            force for force in system.getForces()
-            if isinstance(force, mm.HarmonicBondForce)
-        ]
+        # The harmonic bonds of the system: HarmonicBondForce terms, and the
+        # bonds of a lambda-parametric system at its default lambda.
+        bonds = []
+        for force in system.getForces():
+            if isinstance(force, mm.HarmonicBondForce):
+                bonds.extend(
+                    force.getBondParameters(i)
+                    for i in range(force.getNumBonds()))
+            else:
+                parametric = parametric_harmonic_bonds(force)
+                if parametric is not None:
+                    bonds.extend(parametric)
         # Pairs constrained already (rigid water) are not constrained twice.
         constrained_H_bonds = {
             tuple(sorted(system.getConstraintParameters(i)[:2]))
             for i in range(system.getNumConstraints())
         }
         count = 0
-        for harmbond in harm_bond_forces:
-            for i in range(harmbond.getNumBonds()):
-                particle1, particle2, length, k = harmbond.getBondParameters(i)
-                if (system.getParticleMass(particle1).value_in_unit(
-                        mmunit.dalton) - 1.007947 < 0.01
-                        or system.getParticleMass(particle2).value_in_unit(
-                            mmunit.dalton) - 1.007947 < 0.01):
-                    H_bond = tuple(sorted((particle1, particle2)))
-                    if H_bond not in constrained_H_bonds:
-                        constrained_H_bonds.add(H_bond)
-                        system.addConstraint(particle1, particle2, length)
-                        count += 1
+        for particle1, particle2, length, k in bonds:
+            if (system.getParticleMass(particle1).value_in_unit(
+                    mmunit.dalton) - 1.007947 < 0.01
+                    or system.getParticleMass(particle2).value_in_unit(
+                        mmunit.dalton) - 1.007947 < 0.01):
+                H_bond = tuple(sorted((particle1, particle2)))
+                if H_bond not in constrained_H_bonds:
+                    constrained_H_bonds.add(H_bond)
+                    system.addConstraint(particle1, particle2, length)
+                    count += 1
         self.ostream.print_info(f"Constrained {count} bonds involving H atoms")
         return system
 

@@ -30,7 +30,8 @@ pytest.importorskip("MDAnalysis")
 
 from veloxchem.molecule import Molecule
 from veloxchem.mmforcefieldgenerator import MMForceFieldGenerator
-from veloxchem.reactionsystembuilder import ReactionSystemBuilder, EvbForceGroup
+from veloxchem.reactionsystembuilder import (ReactionSystemBuilder, EvbForceGroup,
+                                             fixed_lambda_system)
 from veloxchem.evbdriver import EvbDriver
 from veloxchem.evbfepdriver import EvbFepDriver
 from veloxchem.evbtrajectoryanalysis import (EvbTrajectoryAnalysis,
@@ -326,6 +327,45 @@ def test_filtered_forces_partition(dhla):
                 key, force.getName())
 
 
+def _parametric_bonded_kind(force):
+    """'bond', 'angle' or 'torsion' for a bonded force of a
+    lambda-parametric system, else None."""
+    if isinstance(force, mm.CustomBondForce):
+        n, kind = force.getNumPerBondParameters(), 'bond'
+        names = [force.getPerBondParameterName(i) for i in range(n)]
+        return kind if names == ['eqA', 'eqB', 'fcA', 'fcB'] else None
+    if isinstance(force, mm.CustomAngleForce):
+        n = force.getNumPerAngleParameters()
+        names = [force.getPerAngleParameterName(i) for i in range(n)]
+        return 'angle' if names == ['thA', 'thB', 'kA', 'kB'] else None
+    if isinstance(force, mm.CustomTorsionForce):
+        n = force.getNumPerTorsionParameters()
+        names = [force.getPerTorsionParameterName(i) for i in range(n)]
+        return 'torsion' if names == ['k', 'n', 'ph', 'm'] else None
+    return None
+
+
+def _zero_parametric(force, kind, inside):
+    group = {'bond': 1, 'angle': 2, 'torsion': 3}[kind]
+    force.setForceGroup(group)
+    if kind == 'bond':
+        for t in range(force.getNumBonds()):
+            i, j, (eqA, eqB, _, _) = force.getBondParameters(t)
+            if not {i, j} <= inside:
+                force.setBondParameters(t, i, j, [eqA, eqB, 0.0, 0.0])
+    elif kind == 'angle':
+        for t in range(force.getNumAngles()):
+            i, j, l, (thA, thB, _, _) = force.getAngleParameters(t)
+            if not {i, j, l} <= inside:
+                force.setAngleParameters(t, i, j, l, [thA, thB, 0.0, 0.0])
+    else:
+        for t in range(force.getNumTorsions()):
+            i, j, l, m, (_, n, ph, mode) = force.getTorsionParameters(t)
+            if not {i, j, l, m} <= inside:
+                force.setTorsionParameters(t, i, j, l, m,
+                                           [0.0, n, ph, mode])
+
+
 def _zeroed_bonded(system, inside):
     """Copy of the bonded forces with every term not entirely inside
     'inside' switched off; groups: 1 bonds, 2 angles, 3 torsions."""
@@ -338,6 +378,11 @@ def _zeroed_bonded(system, inside):
                                (mm.HarmonicBondForce, mm.HarmonicAngleForce,
                                 mm.PeriodicTorsionForce))
         morse = group == "REA_MORSE_BOND"
+        parametric = _parametric_bonded_kind(force)
+        if parametric and group != "CONSTRAINT":
+            # lambda-parametric reaction terms: zero both end states
+            _zero_parametric(force, parametric, inside)
+            continue
         if not (keep_type or morse) or group == "CONSTRAINT":
             out.removeForce(k)
             continue
@@ -451,6 +496,8 @@ def test_vacuum_pme_route_equals_pairwise(dhla):
 
 
 def _nonbonded_only(system):
+    # a lambda-parametric system at its lambda, 1-4 pairs back in the NB
+    system = fixed_lambda_system(system)
     out = mm.System()
     for i in range(system.getNumParticles()):
         out.addParticle(system.getParticleMass(i))

@@ -16,7 +16,8 @@ import pytest
 
 from veloxchem.molecule import Molecule
 from veloxchem.mmforcefieldgenerator import MMForceFieldGenerator
-from veloxchem.reactionsystembuilder import ReactionSystemBuilder
+from veloxchem.reactionsystembuilder import (ReactionSystemBuilder,
+                                             fixed_lambda_system)
 from veloxchem.outputstream import OutputStream
 
 from test_evb_helper import EvbTestHelper
@@ -143,8 +144,15 @@ def petase_build():
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
+_FIXED = {}
+
+
 def _nb(system):
-    return next(f for f in system.getForces()
+    """The NonbondedForce of the system at its lambda: a lambda-parametric
+    system is read through fixed_lambda_system (kept alive in _FIXED)."""
+    if id(system) not in _FIXED:
+        _FIXED[id(system)] = (system, fixed_lambda_system(system))
+    return next(f for f in _FIXED[id(system)][1].getForces()
                 if isinstance(f, mm.NonbondedForce))
 
 
@@ -425,7 +433,8 @@ def test_cut_bonded_terms(cut_build):
         assert inside > 0 and crossing > 0, name
     # no reaction term is built on a host (the cap is not a particle)
     for f in systems[0.4].getForces():
-        if f.getName().startswith('Reaction') and hasattr(f, 'getNumBonds'):
+        if (f.getName().startswith('Reaction') and hasattr(f, 'getNumBonds')
+                and f.getName() != 'Reaction 1-4 exceptions'):
             for i in range(f.getNumBonds()):
                 p = f.getBondParameters(i)
                 assert p[0] not in hosts and p[1] not in hosts

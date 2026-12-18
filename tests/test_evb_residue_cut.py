@@ -18,7 +18,8 @@ import pytest
 
 from veloxchem.molecule import Molecule
 from veloxchem.mmforcefieldgenerator import MMForceFieldGenerator
-from veloxchem.reactionsystembuilder import ReactionSystemBuilder
+from veloxchem.reactionsystembuilder import (ReactionSystemBuilder,
+                                             fixed_lambda_system)
 from veloxchem.outputstream import OutputStream
 
 from test_evb_helper import EvbTestHelper
@@ -107,7 +108,7 @@ def test_charges(dhla):
     rest = [a.index for a in asp.atoms() if a.name not in EVB_ATOMS + ("CB", )]
     (cap, host), = builder._cut_caps.items()
     for system, lam in systems_and_lambdas(systems):
-        q = charges(system)
+        q = charges(fixed_lambda_system(system))
         for i, atom in reactant.atoms.items():
             expected = ((1 - lam) * atom["charge"] +
                         lam * product.atoms[i]["charge"])
@@ -124,6 +125,8 @@ def test_fragment_protein_14_pair(dhla):
            and a.residue.chain.id == "A"}
     pair = {asp["OD2"], asp["CA"]}
     for system, _ in systems_and_lambdas(systems):
+        # a lambda-parametric system holds this pair in a separate force
+        system = fixed_lambda_system(system)
         nb = next(f for f in system.getForces()
                   if isinstance(f, mm.NonbondedForce))
         q = charges(system)

@@ -65,6 +65,168 @@ try:
 except ImportError:
     pass
 
+# Name of the global parameter that carries lambda in a lambda-parametric
+# integration system (keyword lambda_parametric).
+EVB_LAMBDA = 'evb_lambda'
+
+# OpenMM's Coulomb constant (kJ nm / (mol e^2)), as its NonbondedForce uses it
+ONE_4PI_EPS0 = 138.93545764438198
+
+# Torsion scaling modes of a lambda-parametric torsion term: linear in the
+# reactant (1 - lambda) or the product (lambda), or switched (see
+# ReactionSystemBuilder._get_lambda_scaling).
+_TORSION_LINEAR_REACTANT = 0
+_TORSION_LINEAR_PRODUCT = 1
+_TORSION_SWITCH_REACTANT = 2
+_TORSION_SWITCH_PRODUCT = 3
+
+
+def set_evb_lambda(context, lam):
+    """Move a Context of a lambda-parametric EVB system to lambda lam.
+
+    Context.setParameter alone is not enough: OpenMM computes the dispersion
+    correction of a NonbondedForce from the parameter defaults of the System,
+    not from the Context, so the energy would keep the correction of the old
+    lambda. The defaults of every force of the Context's System are therefore
+    moved to lam as well (they must agree, or no new Context can be made from
+    the System), and the NonbondedForce is updated in the Context.
+
+    Constraints are not updated: a constraint length taken from the system at
+    another lambda (EvbFepDriver.constrain_H) stays as it was.
+
+    :param context: the OpenMM Context.
+    :param lam: the new value of lambda.
+    """
+
+    context.setParameter(EVB_LAMBDA, lam)
+    system = context.getSystem()
+    for force in system.getForces():
+        if not hasattr(force, 'getNumGlobalParameters'):
+            continue
+        for index in range(force.getNumGlobalParameters()):
+            if force.getGlobalParameterName(index) == EVB_LAMBDA:
+                force.setGlobalParameterDefaultValue(index, lam)
+                if (isinstance(force, mm.NonbondedForce)
+                        and force.getUseDispersionCorrection()
+                        and force.getNumParticleParameterOffsets() > 0):
+                    force.updateParametersInContext(context)
+
+
+def fixed_lambda_system(system):
+    """A copy of a lambda-parametric EVB system without NonbondedForce
+    parameter offsets, for tools that read the NonbondedForce parameters
+    directly (EvbTrajectoryAnalysis).
+
+    At the lambda of the parameter defaults, the offsets are folded into the
+    particle parameters, and the 1-4 exceptions of the force "Reaction 1-4
+    exceptions" are put back into the NonbondedForce, with the values the
+    per-lambda build gives them. The custom reaction forces keep lambda as
+    their parameter default. A system without EVB_LAMBDA is returned as a
+    plain copy.
+
+    :param system: the OpenMM System.
+
+    :return:
+        The copy.
+    """
+
+    import copy
+
+    system = copy.deepcopy(system)
+    nb_forces = [
+        f for f in system.getForces() if isinstance(f, mm.NonbondedForce)
+    ]
+    if len(nb_forces) != 1:
+        return system
+    nb = nb_forces[0]
+    names = [
+        nb.getGlobalParameterName(i)
+        for i in range(nb.getNumGlobalParameters())
+    ]
+    if EVB_LAMBDA not in names:
+        return system
+    lam = nb.getGlobalParameterDefaultValue(names.index(EVB_LAMBDA))
+
+    for i in range(nb.getNumParticleParameterOffsets()):
+        name, index, dq, dsigma, depsilon = nb.getParticleParameterOffset(i)
+        assert_msg_critical(name == EVB_LAMBDA,
+                            f"Unexpected parameter offset of '{name}'")
+        q, sigma, epsilon = nb.getParticleParameters(index)
+        nb.setParticleParameters(
+            index,
+            q.value_in_unit(mmunit.elementary_charge) + lam * dq,
+            sigma.value_in_unit(mmunit.nanometer) + lam * dsigma,
+            epsilon.value_in_unit(mmunit.kilojoule_per_mole) + lam * depsilon)
+        nb.setParticleParameterOffset(i, name, index, 0.0, 0.0, 0.0)
+    assert_msg_critical(nb.getNumExceptionParameterOffsets() == 0,
+                        "Unexpected exception parameter offsets")
+
+    moved = [
+        i for i in range(system.getNumForces())
+        if system.getForce(i).getName() == "Reaction 1-4 exceptions"
+    ]
+    if moved:
+        exception_index = {}
+        for i in range(nb.getNumExceptions()):
+            p1, p2 = nb.getExceptionParameters(i)[:2]
+            exception_index[tuple(sorted((p1, p2)))] = i
+        force = system.getForce(moved[0])
+        for i in range(force.getNumBonds()):
+            p1, p2, (cq, ce, q1A, q1B, q2A, q2B, s1A, s1B, s2A, s2B, e1A, e1B,
+                     e2A, e2B) = force.getBondParameters(i)
+            q1, q2 = q1A + lam * (q1B - q1A), q2A + lam * (q2B - q2A)
+            s1, s2 = s1A + lam * (s1B - s1A), s2A + lam * (s2B - s2A)
+            e1, e2 = e1A + lam * (e1B - e1A), e2A + lam * (e2B - e2A)
+            index = exception_index[tuple(sorted((p1, p2)))]
+            nb.setExceptionParameters(index, p1, p2, cq * q1 * q2,
+                                      0.5 * (s1 + s2), ce * math.sqrt(e1 * e2))
+        system.removeForce(moved[0])
+    return system
+
+
+def parametric_harmonic_bonds(force):
+    """The harmonic bonds of a lambda-parametric bond force, evaluated at the
+    lambda of the force's parameter default.
+
+    :param force: an OpenMM Force.
+
+    :return:
+        A list of (particle1, particle2, length, force constant) for each bond
+        with a positive force constant, or None if force is not a harmonic bond
+        force of a lambda-parametric system.
+    """
+
+    if not isinstance(force, mm.CustomBondForce):
+        return None
+    names = [
+        force.getPerBondParameterName(i)
+        for i in range(force.getNumPerBondParameters())
+    ]
+    if names != ['eqA', 'eqB', 'fcA', 'fcB']:
+        return None
+    globals_ = {
+        force.getGlobalParameterName(i):
+        force.getGlobalParameterDefaultValue(i)
+        for i in range(force.getNumGlobalParameters())
+    }
+    lam = globals_[EVB_LAMBDA]
+    bonds = []
+    for i in range(force.getNumBonds()):
+        p1, p2, (eqA, eqB, fcA, fcB) = force.getBondParameters(i)
+        eq = eqA * (1 - lam) + eqB * lam
+        fc = fcA * (1 - lam) + fcB * lam
+        if 'evb_bond_tightening' in globals_:
+            p = globals_['evb_bond_tightening']
+            gamma = globals_['evb_bond_fc_factor']
+            min_eq = min(eqA, eqB)
+            dif_eq = abs(eqA - eqB)
+            if dif_eq > 0:
+                eq = ((max(0.0, eq - min_eq) / dif_eq)**p * dif_eq) + min_eq
+            fc = fc * (4 * (lam - 0.5)**2 * (1 - gamma) + gamma)
+        if fc > 0:
+            bonds.append((p1, p2, eq, fc))
+    return bonds
+
 
 class ReactionSystemBuilder():
 
@@ -265,6 +427,13 @@ class ReactionSystemBuilder():
         # parameters. EvbDriver chooses 'tip3p' for protein configurations.
         self.water_model: str | None = None
 
+        # Build each step's integration systems as one System in which lambda
+        # is the global parameter EVB_LAMBDA (see _parametric_system), instead
+        # of one System per lambda with the values built in. Not available
+        # with an implicit solvent model, which falls back to the per-lambda
+        # systems with a warning.
+        self.lambda_parametric: bool = True
+
         # Multi-step bookkeeping. reactive_bonds is the union, over every step
         # of the reaction path, of the bonds that form or break anywhere along
         # it; bond_registry carries one path-global reference force constant per
@@ -339,6 +508,7 @@ class ReactionSystemBuilder():
             "conformer_k": float,
             "frozen_atoms": list,
             "reconstruct_boundary_bonds": bool,
+            "lambda_parametric": bool,
         }
 
     def build_systems(
@@ -427,6 +597,12 @@ class ReactionSystemBuilder():
             'ReactionSystemBuilder: CNT and graphene environments are not '
             'supported for a reaction path of more than two states.')
 
+        if self.lambda_parametric and self.implicit_solvent_model is not None:
+            self.ostream.print_warning(
+                "lambda_parametric is not available with an implicit solvent "
+                "model: building one system per lambda instead")
+            self.ostream.flush()
+
         step_systems = []
         for step, (left, right) in enumerate(zip(states[:-1], states[1:])):
             self.ostream.print_info(
@@ -435,8 +611,12 @@ class ReactionSystemBuilder():
             self.ostream.flush()
             self.reactant = left
             self.product = right
+            if self.lambda_parametric and self.implicit_solvent_model is None:
+                interpolate = self._parametric_system
+            else:
+                interpolate = self._interpolate_system
             step_systems.append(
-                self._interpolate_system(
+                interpolate(
                     system,
                     lambda_vec,
                     nb_force,
@@ -3174,6 +3354,264 @@ class ReactionSystemBuilder():
         self.ostream.flush()
         return systems
 
+    def _parametric_system(self, system, lambda_vec, nb_force, E_field_force):
+        """Integration systems for one step of the path in which lambda is the
+        global parameter EVB_LAMBDA, the lambda-parametric counterpart of
+        _interpolate_system with the same energy at every lambda.
+
+        - Reacting atoms and cut hosts carry their reactant parameters in the
+          NonbondedForce, and parameter offsets to their product parameters.
+        - The 1-4 exceptions that involve such an atom are quadratic (charge
+          product) or not polynomial (epsilon mean) in lambda, so they are
+          zeroed in the NonbondedForce (keeping the exclusion) and computed
+          by a CustomBondForce from the per-atom parameters of both states.
+        - The reaction forces are custom forces holding both end states (see
+          _add_parametric_reaction_forces); terms that vanish at some lambda
+          are kept and evaluate to zero there.
+
+        Returns a dict with one copy of the System per lambda of lambda_vec,
+        whose parameter defaults are that lambda, so files and callers stay as
+        for _interpolate_system. Use set_evb_lambda to move a Context.
+        """
+
+        assert_msg_critical(
+            self.implicit_solvent_model is None,
+            'ReactionSystemBuilder: lambda_parametric is not available with an '
+            'implicit solvent model.')
+
+        no_reactant = self.no_reactant
+        ends = [{}, {}]
+        if not no_reactant:
+            for end, state in enumerate((self.reactant, self.product)):
+                offset = self._charge_offset_per_atom(
+                    state, ("the reactant", "the product")[end])
+                ends[end] = self._end_state_particle_params(
+                    state, offset, nb_force)
+            for index in ends[0]:
+                ends[0][index], ends[1][index] = self._end_state_sigmas(
+                    ends[0][index], ends[1][index])
+            for end, lam in ((0, 0), (1, 1)):
+                total_charge = sum(q for q, _, _ in ends[end].values())
+                if not round(total_charge, 5).is_integer():
+                    self.ostream.print_warning(
+                        f"Total charge for lambda {lam} is {total_charge} and "
+                        "is not a whole number")
+            if not math.isclose(sum(q for q, _, _ in ends[0].values()),
+                                sum(q for q, _, _ in ends[1].values()),
+                                abs_tol=1e-5):
+                self.ostream.print_warning(
+                    "The total charge differs between the reactant and the "
+                    "product, so it is not a whole number between them")
+
+            # The shared NonbondedForce at the reactant end, with the exception
+            # fixers run on it: they keep their exception indices for this
+            # force, which the copy below inherits.
+            for index, (q, sigma, epsilon) in ends[0].items():
+                nb_force.setParticleParameters(index, q, sigma, epsilon)
+            self._fix_boundary_nonbonded_exceptions(nb_force, 0)
+            self._fix_pdb_14_exceptions(nb_force)
+
+        new_system = copy.deepcopy(system)
+        nb_copies = [
+            f for f in new_system.getForces()
+            if isinstance(f, mm.NonbondedForce)
+        ]
+        assert_msg_critical(
+            len(nb_copies) == 1,
+            'ReactionSystemBuilder: lambda_parametric needs exactly one '
+            f'NonbondedForce, found {len(nb_copies)}')
+        nb_copy = nb_copies[0]
+        nb_copy.addGlobalParameter(EVB_LAMBDA, 0.0)
+
+        changed = set()
+        for index, params_a in ends[0].items():
+            params_b = ends[1][index]
+            if params_a != params_b:
+                changed.add(index)
+                nb_copy.addParticleParameterOffset(
+                    EVB_LAMBDA, index, *(b - a
+                                         for a, b in zip(params_a, params_b)))
+
+        if not no_reactant:
+            self._add_parametric_exceptions(new_system, nb_copy, ends, changed)
+
+        if E_field_force is not None:
+            self._make_E_field_parametric(new_system, nb_copy, ends)
+
+        if not no_reactant:
+            self._add_parametric_reaction_forces(new_system)
+        self._add_parametric_frozen(new_system)
+
+        systems = {}
+        for lam in lambda_vec:
+            lam_system = copy.deepcopy(new_system)
+            self._set_lambda_defaults(lam_system, lam)
+            systems[lam] = lam_system
+
+        try:
+            self.reaction_atom_indices = [
+                self.reaction_atoms[i].index
+                for i in range(len(self.reactant.atoms))
+            ]
+        except (KeyError, AttributeError):
+            self.reaction_atom_indices = []
+
+        self.ostream.flush()
+        return systems
+
+    def _end_state_particle_params(self, state, offset_per_atom, nb_force):
+        """NonbondedForce parameters (charge, sigma, epsilon) of the reacting
+        atoms and the cut hosts in one end state, by particle index, as
+        _interpolate_system sets them at lambda 0 or 1 (before the sigma
+        fallback, see _end_state_sigmas)."""
+
+        params = {}
+        for i, atom in enumerate(state.atoms.values()):
+            if atom.get('pdb') in ('unmapped', 'boundary'):
+                continue
+            params[self.reaction_atoms[i].index] = (
+                atom["charge"] + offset_per_atom,
+                atom["sigma"],
+                atom["epsilon"],
+            )
+        # A cut host keeps its own sigma and epsilon and takes the charge of
+        # its H cap (the last cap wins, as in _set_cut_host_charges).
+        for cap, host in self._cut_caps.items():
+            _, sigma, epsilon = nb_force.getParticleParameters(host.index)
+            params[host.index] = (
+                state.atoms[cap]['charge'],
+                sigma.value_in_unit(mmunit.nanometer),
+                epsilon.value_in_unit(mmunit.kilojoule_per_mole),
+            )
+        return params
+
+    @staticmethod
+    def _end_state_sigmas(params_a, params_b):
+        """The sigma fallback of _interpolate_system for the two end states.
+
+        A sigma of 0 with a nonzero epsilon is refused. Sigma 0 at both ends
+        (epsilon 0 at both) becomes 1, as at every lambda before. Sigma 0 at
+        one end only stays 0 there: epsilon is 0 at that end, so the energy is
+        the same, and between the ends sigma is interpolated as before.
+        """
+
+        for q, sigma, epsilon in (params_a, params_b):
+            if sigma == 0 and epsilon != 0:
+                raise ValueError(
+                    "Sigma is 0 while epsilon is not, which will cause division by 0"
+                )
+        if params_a[1] == 0 and params_b[1] == 0:
+            params_a = (params_a[0], 1, params_a[2])
+            params_b = (params_b[0], 1, params_b[2])
+        return params_a, params_b
+
+    def _add_parametric_exceptions(self, system, nb_force, ends, changed):
+        """Move the 1-4 exceptions of _fix_boundary_nonbonded_exceptions and
+        _fix_pdb_14_exceptions that involve an atom whose parameters change
+        with lambda into a CustomBondForce. The NonbondedForce keeps them as
+        exceptions with zero charge product and epsilon."""
+
+        def end_params(index):
+            if index in ends[0]:
+                return ends[0][index], ends[1][index]
+            q, sigma, epsilon = nb_force.getParticleParameters(index)
+            params = (
+                q.value_in_unit(mmunit.elementary_charge),
+                sigma.value_in_unit(mmunit.nanometer),
+                epsilon.value_in_unit(mmunit.kilojoule_per_mole),
+            )
+            return params, params
+
+        # (exception index, particle 1, particle 2, coulomb scale, LJ scale,
+        # fixed parameters of particle 2 or None)
+        pairs = []
+        for other_id, bnd_id in self._boundary_nb_exception_keys:
+            idx_other = self.reaction_atoms[other_id].index
+            idx_bnd = self.boundary_atoms[bnd_id].index
+            key = tuple(sorted((idx_other, idx_bnd)))
+            if key in self._pdb_14_pairs:
+                continue
+            pairs.append((self._boundary_exception_index[key], idx_other,
+                          idx_bnd, self.coul14_scale, self.lj14_scale,
+                          self._boundary_atom_nb_params[bnd_id]))
+        for index, p1, p2 in self._pdb_14_exceptions:
+            pairs.append(
+                (index, p1, p2, self._pdb_coul14, self._pdb_lj14, None))
+
+        L = EVB_LAMBDA
+        force = mm.CustomBondForce(
+            f"{ONE_4PI_EPS0!r}*cq*q1*q2/r"
+            " + 4*eps*((sig/r)^12 - (sig/r)^6);"
+            "eps = ce*sqrt(e1*e2);"
+            "sig = 0.5*(s1 + s2);"
+            f"q1 = q1A + {L}*(q1B - q1A); q2 = q2A + {L}*(q2B - q2A);"
+            f"s1 = s1A + {L}*(s1B - s1A); s2 = s2A + {L}*(s2B - s2A);"
+            f"e1 = e1A + {L}*(e1B - e1A); e2 = e2A + {L}*(e2B - e2A)")
+        force.setName("Reaction 1-4 exceptions")
+        force.addGlobalParameter(L, 0.0)
+        for name in ('cq', 'ce', 'q1A', 'q1B', 'q2A', 'q2B', 's1A', 's1B',
+                     's2A', 's2B', 'e1A', 'e1B', 'e2A', 'e2B'):
+            force.addPerBondParameter(name)
+        force.setUsesPeriodicBoundaryConditions(
+            nb_force.getExceptionsUsePeriodicBoundaryConditions())
+        force.setForceGroup(nb_force.getForceGroup())
+
+        for index, p1, p2, coul_scale, lj_scale, fixed in pairs:
+            if p1 not in changed and p2 not in changed:
+                continue
+            (q1A, s1A, e1A), (q1B, s1B, e1B) = end_params(p1)
+            if fixed is None:
+                (q2A, s2A, e2A), (q2B, s2B, e2B) = end_params(p2)
+            else:
+                (q2A, s2A, e2A), (q2B, s2B, e2B) = fixed, fixed
+            force.addBond(p1, p2, [
+                coul_scale, lj_scale, q1A, q1B, q2A, q2B, s1A, s1B, s2A, s2B,
+                e1A, e1B, e2A, e2B
+            ])
+            _, _, _, sigma, _ = nb_force.getExceptionParameters(index)
+            nb_force.setExceptionParameters(index, p1, p2, 0.0, sigma, 0.0)
+
+        if force.getNumBonds() > 0:
+            system.addForce(force)
+
+    @staticmethod
+    def _make_E_field_parametric(system, nb_force, ends):
+        """Give the electric field the charges of both end states: the
+        reactant charge and its change per unit of lambda."""
+
+        forces = [
+            f for f in system.getForces()
+            if isinstance(f, mm.CustomExternalForce)
+            and f.getName() == "Electric field"
+        ]
+        assert_msg_critical(
+            len(forces) == 1,
+            "ReactionSystemBuilder: electric field force not found")
+        force = forces[0]
+        force.setEnergyFunction(
+            f"-k*qq*(Ex*x+Ey*y+Ez*z); qq = q + {EVB_LAMBDA}*dq")
+        force.addPerParticleParameter("dq")
+        force.addGlobalParameter(EVB_LAMBDA, 0.0)
+        for i in range(force.getNumParticles()):
+            particle, _ = force.getParticleParameters(i)
+            q = nb_force.getParticleParameters(particle)[0].value_in_unit(
+                mmunit.elementary_charge)
+            dq = 0.0
+            if particle in ends[0]:
+                dq = ends[1][particle][0] - ends[0][particle][0]
+            force.setParticleParameters(i, particle, [q, dq])
+
+    @staticmethod
+    def _set_lambda_defaults(system, lam):
+        """Set the default of EVB_LAMBDA in every force of the system."""
+
+        for force in system.getForces():
+            if not hasattr(force, 'getNumGlobalParameters'):
+                continue
+            for index in range(force.getNumGlobalParameters()):
+                if force.getGlobalParameterName(index) == EVB_LAMBDA:
+                    force.setGlobalParameterDefaultValue(index, lam)
+
     def _build_state_pes_systems(self, system, states, nb_force,
                                  E_field_force):
         """One PES system per state, each a function of that state alone.
@@ -3375,6 +3813,531 @@ class ReactionSystemBuilder():
         system.addForce(torsion_constraint)
 
         return system
+
+    # --- lambda-parametric reaction forces ---------------------------------
+    # Each _parametric_* method below mirrors the per-lambda method named in its
+    # docstring term by term; keep the two in step. A term the per-lambda
+    # method skips because its force constant is 0 at that lambda is kept here,
+    # with energy 0 at that lambda.
+
+    def _add_parametric_reaction_forces(self, system):
+        """The integration branch (pes=False) of _add_reaction_forces with
+        lambda as the global parameter EVB_LAMBDA: the same forces, names,
+        force groups and order."""
+
+        assert_msg_critical('openmm' in sys.modules,
+                            'openmm is required for EvbSystemBuilder.')
+
+        static_bonded_harmonic = self._parametric_static_harmonic_bond_force()
+        dynamic_bonded_harmonic = self._parametric_dynamic_harmonic_bond_force()
+        angle = self._parametric_harmonic_angle_force()
+        torsion_forces = self._parametric_proper_torsion_forces()
+        improper = self._parametric_improper_torsion_force()
+        (boundary_bond, boundary_angle, boundary_torsion,
+         boundary_improper) = self._parametric_boundary_bonded_forces()
+
+        system.addForce(dynamic_bonded_harmonic)
+        syslj, syscoul = self._create_nonbonded_forces(
+            0.0,
+            lj_soft_core=self.soft_core_lj_int,
+            coul_soft_core=self.soft_core_coulomb_int,
+            broken_exceptions=True,
+            lambda_name=EVB_LAMBDA,
+        )
+        syslj.setForceGroup(EvbForceGroup.SYSLJ_STATIC.value)
+        syscoul.setForceGroup(EvbForceGroup.SYSCOUL_STATIC.value)
+        system.addForce(syslj)
+        system.addForce(syscoul)
+
+        (bond_constraint, constant_force, angle_constraint,
+         torsion_constraint) = self._parametric_constraint_forces()
+
+        system.addForce(static_bonded_harmonic)
+        system.addForce(angle)
+        for torsion_force in torsion_forces:
+            system.addForce(torsion_force)
+        system.addForce(improper)
+        system.addForce(boundary_bond)
+        system.addForce(boundary_angle)
+        system.addForce(boundary_torsion)
+        system.addForce(boundary_improper)
+        system.addForce(bond_constraint)
+        system.addForce(constant_force)
+        system.addForce(angle_constraint)
+        system.addForce(torsion_constraint)
+
+        return system
+
+    def _set_group(self, force, group):
+        if not self.no_force_groups:
+            force.setForceGroup(group.value)
+
+    def _parametric_bond_force(self, name, group, dynamic=False):
+        """A harmonic bond force with per-bond parameters eqA, eqB, fcA, fcB
+        (the read-back is parametric_harmonic_bonds). dynamic adds the bond
+        tightening and force-constant scaling of the dynamic reactive
+        bonds."""
+
+        L = EVB_LAMBDA
+        if dynamic:
+            expression = (
+                "0.5*fc*(r-eq)^2;"
+                f"fc = (fcA*(1-{L}) + fcB*{L})"
+                f"*(4*({L}-0.5)^2*(1-gam) + gam);"
+                "eq = select(dif, (max(0, eqlin-mn)/difdiv)^pw*dif + mn, eqlin);"
+                "difdiv = select(dif, dif, 1);"
+                f"eqlin = eqA*(1-{L}) + eqB*{L};"
+                "mn = min(eqA, eqB); dif = abs(eqA - eqB);"
+                "pw = evb_bond_tightening; gam = evb_bond_fc_factor")
+        else:
+            expression = ("0.5*fc*(r-eq)^2;"
+                          f"fc = fcA*(1-{L}) + fcB*{L};"
+                          f"eq = eqA*(1-{L}) + eqB*{L}")
+        force = mm.CustomBondForce(expression)
+        force.setName(name)
+        force.addGlobalParameter(L, 0.0)
+        if dynamic:
+            force.addGlobalParameter('evb_bond_tightening',
+                                     float(self.dynamic_bond_tightening))
+            force.addGlobalParameter('evb_bond_fc_factor',
+                                     float(self.dynamic_bond_fc_factor))
+        for parameter in ('eqA', 'eqB', 'fcA', 'fcB'):
+            force.addPerBondParameter(parameter)
+        self._set_group(force, group)
+        return force
+
+    @staticmethod
+    def _add_parametric_bond(force, atom_ids, eqA, eqB, fcA, fcB):
+        if fcA > 0 or fcB > 0:
+            force.addBond(atom_ids[0], atom_ids[1], [eqA, eqB, fcA, fcB])
+
+    def _parametric_angle_force(self, name, group):
+        L = EVB_LAMBDA
+        force = mm.CustomAngleForce("0.5*k*(theta-th0)^2;"
+                                    f"k = kA*(1-{L}) + kB*{L};"
+                                    f"th0 = thA*(1-{L}) + thB*{L}")
+        force.setName(name)
+        force.addGlobalParameter(L, 0.0)
+        for parameter in ('thA', 'thB', 'kA', 'kB'):
+            force.addPerAngleParameter(parameter)
+        self._set_group(force, group)
+        return force
+
+    def _add_parametric_angle(self, force, atom_ids, eqA, eqB, fcA, fcB):
+        """eqA and eqB in degrees, as for _add_angle."""
+        if fcA > 0 or fcB > 0:
+            force.addAngle(atom_ids[0], atom_ids[1], atom_ids[2], [
+                eqA * self.deg_to_rad, eqB * self.deg_to_rad, fcA, fcB
+            ])
+
+    def _parametric_torsion_force(self, name, group):
+        sw = self.torsion_lambda_switch
+        assert_msg_critical(
+            0 <= sw < 1, f"torsion_lambda_switch must be in [0, 1), got {sw}")
+        L = EVB_LAMBDA
+        force = mm.CustomTorsionForce(
+            "s*k*(1+cos(n*theta-ph));"
+            f"s = delta(m)*(1-{L}) + delta(m-1)*{L}"
+            f" + delta(m-2)*max(0, 1-{L}/(1-sw))"
+            f" + delta(m-3)*max(0, ({L}-sw)/(1-sw));"
+            f"sw = {float(sw)!r}")
+        force.setName(name)
+        force.addGlobalParameter(L, 0.0)
+        for parameter in ('k', 'n', 'ph', 'm'):
+            force.addPerTorsionParameter(parameter)
+        self._set_group(force, group)
+        return force
+
+    def _add_parametric_torsion(self, force, torsion_dict, atom_id, mode):
+        """_add_torsion with the barrier scaling given as a mode
+        (_TORSION_*)."""
+        assert torsion_dict["type"] == "Fourier", "Unknown dihedral type"
+        if torsion_dict.get("multiple", False):
+            terms = [(abs(periodicity), phase, barrier)
+                     for periodicity, phase, barrier in zip(
+                         torsion_dict["periodicity"], torsion_dict["phase"],
+                         torsion_dict["barrier"])]
+        else:
+            terms = [(torsion_dict["periodicity"], torsion_dict["phase"],
+                      torsion_dict["barrier"])]
+        for periodicity, phase, barrier in terms:
+            if barrier > 0:
+                parameters = [
+                    barrier, periodicity, phase * self.deg_to_rad, mode
+                ]
+                force.addTorsion(atom_id[0], atom_id[1], atom_id[2],
+                                 atom_id[3], parameters)
+
+    @staticmethod
+    def _torsion_modes(dihedA, dihedB):
+        """Scaling modes of the reactant and product terms of a torsion
+        present in both states (see _create_proper_torsion_forces)."""
+        if dihedA['barrier'] == 0 or dihedB['barrier'] == 0:
+            return _TORSION_SWITCH_REACTANT, _TORSION_SWITCH_PRODUCT
+        return _TORSION_LINEAR_REACTANT, _TORSION_LINEAR_PRODUCT
+
+    def _parametric_static_harmonic_bond_force(self):
+        """Mirror of _create_static_harmonic_bond_forces."""
+
+        force = self._parametric_bond_force(
+            "Static reaction harmonic bond",
+            EvbForceGroup.REA_HARM_BOND_STATIC)
+        reactive_pairs = self._reactive_pairs()
+        bond_keys = list(set(self.reactant.bonds) | set(self.product.bonds))
+        for key in bond_keys:
+            atom_ids = self._key_to_id(key, self.reaction_atoms)
+            if atom_ids is None:
+                continue
+            if key in reactive_pairs:
+                continue
+            if key in self.reactant.bonds and key in self.product.bonds:
+                bondA = self.reactant.bonds[key]
+                bondB = self.product.bonds[key]
+                self._add_parametric_bond(force, atom_ids,
+                                          bondA['equilibrium'],
+                                          bondB['equilibrium'],
+                                          bondA['force_constant'],
+                                          bondB['force_constant'])
+        return force
+
+    def _parametric_dynamic_harmonic_bond_force(self):
+        """Mirror of _create_dynamic_harmonic_bond_forces."""
+
+        force = self._parametric_bond_force(
+            "Dynamic reaction harmonic bond",
+            EvbForceGroup.REA_HARM_BOND_DYNAMIC,
+            dynamic=True)
+        for key in self._sorted_reactive_pairs():
+            atom_ids = self._key_to_id(key, self.reaction_atoms)
+            if atom_ids is None:
+                continue
+            in_reactant = key in self.reactant.bonds
+            in_product = key in self.product.bonds
+            if in_reactant and in_product:
+                bondA = self.reactant.bonds[key]
+                bondB = self.product.bonds[key]
+                fcA = bondA['force_constant']
+                eqA = bondA['equilibrium']
+                fcB = bondB['force_constant']
+                eqB = bondB['equilibrium']
+            elif in_reactant and not in_product:
+                bondA = self.reactant.bonds[key]
+                fcA = bondA['force_constant']
+                eqA = bondA['equilibrium']
+                eqB = self._surrogate_bond_eq(key, self.product)
+                fcB = self._surrogate_bond_fc(key, fcA)
+            elif not in_reactant and in_product:
+                bondB = self.product.bonds[key]
+                fcB = bondB['force_constant']
+                eqB = bondB['equilibrium']
+                eqA = self._surrogate_bond_eq(key, self.reactant)
+                fcA = self._surrogate_bond_fc(key, fcB)
+            else:
+                eqA = self._surrogate_bond_eq(key, self.reactant)
+                eqB = self._surrogate_bond_eq(key, self.product)
+                fcA = self._surrogate_bond_fc(key, 0.0)
+                fcB = fcA
+            self._add_parametric_bond(force, atom_ids, eqA, eqB, fcA, fcB)
+        return force
+
+    def _parametric_harmonic_angle_force(self):
+        """Mirror of _create_harmonic_angle_forces with model_broken=False."""
+
+        force = self._parametric_angle_force("Reaction angle",
+                                             EvbForceGroup.REA_ANGLE)
+        angle_keys = list(set(self.reactant.angles) | set(self.product.angles))
+        for key in angle_keys:
+            atom_ids = self._key_to_id(key, self.reaction_atoms)
+            if atom_ids is None:
+                continue
+            if (key in self.reactant.angles.keys()
+                    and key in self.product.angles.keys()):
+                angleA = self.reactant.angles[key]
+                angleB = self.product.angles[key]
+                fcA = angleA['force_constant']
+                eqA = angleA['equilibrium']
+                fcB = angleB['force_constant']
+                eqB = angleB['equilibrium']
+            elif key in self.reactant.angles.keys():
+                angleA = self.reactant.angles[key]
+                fcA = angleA['force_constant']
+                eqA = angleA['equilibrium']
+                eqB = eqA
+                fcB = 0
+            else:
+                angleB = self.product.angles[key]
+                eqB = angleB['equilibrium']
+                fcB = angleB['force_constant']
+                eqA = eqB
+                fcA = 0
+            self._add_parametric_angle(force, atom_ids, eqA, eqB, fcA, fcB)
+        return force
+
+    def _parametric_proper_torsion_forces(self):
+        """Mirror of _create_proper_torsion_forces with pes=False."""
+
+        force = self._parametric_torsion_force(
+            "Reaction proper fourier torsion", EvbForceGroup.REA_TORSION)
+
+        active_torsion = self.conformer_active_torsion
+        if active_torsion is not None:
+            active_torsion_central = tuple(
+                sorted([active_torsion[1], active_torsion[2]]))
+        else:
+            active_torsion_central = None
+
+        dihedral_keys = list(
+            set(self.reactant.dihedrals) | set(self.product.dihedrals))
+        for key in dihedral_keys:
+            if (active_torsion_central is not None and tuple(
+                    sorted([key[1], key[2]])) == active_torsion_central):
+                continue
+            atom_ids = self._key_to_id(key, self.reaction_atoms)
+            if atom_ids is None:
+                continue
+            self._add_parametric_torsion_pair(force, key, atom_ids,
+                                              self.reactant.dihedrals,
+                                              self.product.dihedrals)
+
+        forces = [force]
+
+        if active_torsion is not None:
+            phi_rea_rad = self.conformer_phi_reactant * self.deg_to_rad
+            phi_pro_rad = self.conformer_phi_product * self.deg_to_rad
+            delta_phi_rad = phi_pro_rad - phi_rea_rad
+            if delta_phi_rad > math.pi:
+                delta_phi_rad -= 2 * math.pi
+            elif delta_phi_rad <= -math.pi:
+                delta_phi_rad += 2 * math.pi
+
+            restraint_force = mm.CustomTorsionForce(
+                "k_dih * (1 - cos(theta - theta0));"
+                f"theta0 = thA + {EVB_LAMBDA}*dth")
+            restraint_force.setName("Conformer dihedral restraint")
+            restraint_force.addGlobalParameter("k_dih", self.conformer_k)
+            restraint_force.addGlobalParameter(EVB_LAMBDA, 0.0)
+            restraint_force.addPerTorsionParameter("thA")
+            restraint_force.addPerTorsionParameter("dth")
+            self._set_group(restraint_force, EvbForceGroup.REA_TORSION)
+
+            active_atom_ids = self._key_to_id(active_torsion,
+                                              self.reaction_atoms)
+            if active_atom_ids is not None:
+                restraint_force.addTorsion(
+                    active_atom_ids[0],
+                    active_atom_ids[1],
+                    active_atom_ids[2],
+                    active_atom_ids[3],
+                    [phi_rea_rad, delta_phi_rad],
+                )
+            forces.append(restraint_force)
+
+        return forces
+
+    def _add_parametric_torsion_pair(self, force, key, atom_ids, terms_a,
+                                     terms_b):
+        """The reactant and product terms of one torsion (proper or
+        improper), as _create_proper_torsion_forces adds them."""
+
+        if key in terms_a and key in terms_b:
+            dihedA = terms_a[key]
+            dihedB = terms_b[key]
+            mode_a, mode_b = self._torsion_modes(dihedA, dihedB)
+            self._add_parametric_torsion(force, dihedA, atom_ids, mode_a)
+            self._add_parametric_torsion(force, dihedB, atom_ids, mode_b)
+        elif key in terms_a:
+            self._add_parametric_torsion(force, terms_a[key], atom_ids,
+                                         _TORSION_SWITCH_REACTANT)
+        else:
+            self._add_parametric_torsion(force, terms_b[key], atom_ids,
+                                         _TORSION_SWITCH_PRODUCT)
+
+    def _parametric_improper_torsion_force(self):
+        """Mirror of _create_improper_torsion_forces."""
+
+        force = self._parametric_torsion_force(
+            "Reaction improper fourier torsion", EvbForceGroup.REA_IMP)
+        dihedral_keys = list(
+            set(self.reactant.impropers) | set(self.product.impropers))
+        for key in dihedral_keys:
+            atom_ids = self._improper_key_to_id(key, self.reaction_atoms)
+            if atom_ids is None:
+                continue
+            self._add_parametric_torsion_pair(force, key, atom_ids,
+                                              self.reactant.impropers,
+                                              self.product.impropers)
+        return force
+
+    def _parametric_boundary_bonded_forces(self):
+        """Mirror of _create_boundary_bonded_forces."""
+
+        bond_force = self._parametric_bond_force(
+            "Boundary reaction harmonic bond", EvbForceGroup.REA_BOUNDARY_BOND)
+        angle_force = self._parametric_angle_force(
+            "Boundary reaction angle", EvbForceGroup.REA_BOUNDARY_ANGLE)
+        torsion_force = self._parametric_torsion_force(
+            "Boundary reaction proper fourier torsion",
+            EvbForceGroup.REA_BOUNDARY_TORSION)
+        improper_force = self._parametric_torsion_force(
+            "Boundary reaction improper fourier torsion",
+            EvbForceGroup.REA_BOUNDARY_IMP)
+
+        if not self.reconstruct_boundary_bonds or not self.boundary_atoms:
+            return bond_force, angle_force, torsion_force, improper_force
+
+        merged = {**self.reaction_atoms, **self.boundary_atoms}
+
+        for key in self._boundary_bond_keys:
+            atom_ids = self._key_to_id(key, merged)
+            if atom_ids is None:
+                continue
+            a = self.reactant.bonds[key]
+            b = self.product.bonds[key]
+            self._add_parametric_bond(bond_force, atom_ids, a['equilibrium'],
+                                      b['equilibrium'], a['force_constant'],
+                                      b['force_constant'])
+
+        for key in self._boundary_angle_keys:
+            atom_ids = self._key_to_id(key, merged)
+            if atom_ids is None:
+                continue
+            a = self.reactant.angles[key]
+            b = self.product.angles[key]
+            self._add_parametric_angle(angle_force, atom_ids,
+                                       a['equilibrium'], b['equilibrium'],
+                                       a['force_constant'],
+                                       b['force_constant'])
+
+        for key in self._boundary_torsion_keys:
+            atom_ids = self._key_to_id(key, merged)
+            if atom_ids is None:
+                continue
+            dihedA = self.reactant.dihedrals[key]
+            dihedB = self.product.dihedrals[key]
+            mode_a, mode_b = self._torsion_modes(dihedA, dihedB)
+            self._add_parametric_torsion(torsion_force, dihedA, atom_ids,
+                                         mode_a)
+            self._add_parametric_torsion(torsion_force, dihedB, atom_ids,
+                                         mode_b)
+
+        for key in self._boundary_improper_keys:
+            atom_ids = self._improper_key_to_id(key, merged)
+            if atom_ids is None:
+                continue
+            dihedA = self.reactant.impropers[key]
+            dihedB = self.product.impropers[key]
+            mode_a, mode_b = self._torsion_modes(dihedA, dihedB)
+            self._add_parametric_torsion(improper_force, dihedA, atom_ids,
+                                         mode_a)
+            self._add_parametric_torsion(improper_force, dihedB, atom_ids,
+                                         mode_b)
+
+        return bond_force, angle_force, torsion_force, improper_force
+
+    def _parametric_constraint_forces(self):
+        """Mirror of _create_constraint_forces. A lambda_couple of 1 or -1
+        scales the force constant by lambda or 1 - lambda: the term holds the
+        force constants of both ends."""
+
+        L = EVB_LAMBDA
+        group = EvbForceGroup.CONSTRAINT
+        bond_constraint = self._parametric_bond_force("Bond constraint", group)
+
+        constant_force = mm.CustomBondForce(f"-k*r; k = kA*(1-{L}) + kB*{L}")
+        constant_force.setName("Constant bond force constraint")
+        constant_force.addGlobalParameter(L, 0.0)
+        constant_force.addPerBondParameter("kA")
+        constant_force.addPerBondParameter("kB")
+        self._set_group(constant_force, group)
+
+        angle_constraint = self._parametric_angle_force("Angle constraint",
+                                                        group)
+
+        torsion_constraint = mm.CustomTorsionForce(
+            f"0.5*k*(theta-theta0)^2; k = kA*(1-{L}) + kB*{L}")
+        torsion_constraint.setName("Harmonic torsion constraint")
+        torsion_constraint.addGlobalParameter(L, 0.0)
+        torsion_constraint.addPerTorsionParameter("theta0")
+        torsion_constraint.addPerTorsionParameter("kA")
+        torsion_constraint.addPerTorsionParameter("kB")
+        self._set_group(torsion_constraint, group)
+
+        if len(self.constraints) > 0:
+            if self.verbose:
+                self.ostream.print_info(
+                    f"Adding constraints: {self.constraints}")
+
+        for constraint in self.constraints:
+            key = list(constraint.keys())[0]
+            couple = constraint[key].get("lambda_couple")
+            if couple == 1:
+                scale_a, scale_b = 0, 1
+            elif couple == -1:
+                scale_a, scale_b = 1, 0
+            else:
+                scale_a, scale_b = 1, 1
+
+            atomids = self._key_to_id(key, self.reaction_atoms)
+            fc = constraint[key]["force_constant"]
+            if len(key) == 2:
+                if constraint[key]['type'] == 'harmonic':
+                    eq = constraint[key]["equilibrium"]
+                    self._add_parametric_bond(bond_constraint, atomids, eq, eq,
+                                              fc * scale_a, fc * scale_b)
+                elif constraint[key]['type'] == 'linear':
+                    constant_force.addBond(atomids[0], atomids[1],
+                                           [fc * scale_a, fc * scale_b])
+                else:
+                    raise ValueError(
+                        f"Unknown constraint bond type {constraint[key]['type']}"
+                    )
+            if len(key) == 3:
+                eq = constraint[key]["equilibrium"]
+                self._add_parametric_angle(angle_constraint, atomids, eq, eq,
+                                           fc * scale_a, fc * scale_b)
+
+            if len(key) == 4:
+                torsion_constraint.addTorsion(
+                    atomids[0],
+                    atomids[1],
+                    atomids[2],
+                    atomids[3],
+                    [
+                        constraint[key]["equilibrium"] * self.deg_to_rad,
+                        fc * scale_a,
+                        fc * scale_b,
+                    ],
+                )
+        return (bond_constraint, constant_force, angle_constraint,
+                torsion_constraint)
+
+    def _add_parametric_frozen(self, system):
+        """Mirror of _add_frozen: the restraint centre moves linearly from the
+        reactant to the product position."""
+
+        if not self.frozen_atoms:
+            return
+
+        L = EVB_LAMBDA
+        rea_pos = self.reactant.molecule.get_coordinates_in_angstrom()
+        pro_pos = self.product.molecule.get_coordinates_in_angstrom()
+        frozen_force = mm.CustomExternalForce(
+            "frozen_k*periodicdistance(x, y, z, x0, y0, z0)^2;"
+            f"x0 = xA*(1-{L}) + xB*{L};"
+            f"y0 = yA*(1-{L}) + yB*{L};"
+            f"z0 = zA*(1-{L}) + zB*{L}")
+        frozen_force.setName("frozen")
+        frozen_force.addGlobalParameter('frozen_k', self.frozen_k)
+        frozen_force.addGlobalParameter(L, 0.0)
+        for parameter in ('xA', 'yA', 'zA', 'xB', 'yB', 'zB'):
+            frozen_force.addPerParticleParameter(parameter)
+        for atom_id in self.frozen_atoms:
+            particle_index = self.reaction_atoms[atom_id].index
+            frozen_force.addParticle(
+                particle_index,
+                list(rea_pos[atom_id] * 0.1) + list(pro_pos[atom_id] * 0.1))
+        frozen_force.setForceGroup(EvbForceGroup.FROZEN.value)
+        system.addForce(frozen_force)
 
     # Removes all forces from the system that are not related to the reaction, and sets the remaining force constants to 0
     # The evbreporter can then be used to report the energy of each contributing force separately
@@ -4200,13 +5163,21 @@ class ReactionSystemBuilder():
         coul_soft_core=False,
         only_changing_bonds=False,
         exclude_changing_bonds=False,
+        lambda_name=None,
     ):
+        # lambda_name: the global parameter that carries lambda in a
+        # lambda-parametric system; None keeps the global parameter 'l'.
 
         assert_msg_critical('openmm' in sys.modules,
                             'openmm is required for EvbSystemBuilder.')
 
+        def with_lambda(expression):
+            if lambda_name is None:
+                return expression
+            return expression + f"l = {lambda_name};"
+
         coulomb_force = mm.CustomBondForce(
-            self._get_couloumb_expression(coul_soft_core))
+            with_lambda(self._get_couloumb_expression(coul_soft_core)))
         name = "Reaction internal coulomb"
         if coul_soft_core:
             name += " soft-core"
@@ -4214,9 +5185,10 @@ class ReactionSystemBuilder():
         coulomb_force.setName(name)
         coulomb_force.addPerBondParameter("qqA")
         coulomb_force.addPerBondParameter("qqB")
-        coulomb_force.addGlobalParameter("l", lam)
+        coulomb_force.addGlobalParameter(lambda_name or "l", lam)
 
-        lj_force = mm.CustomBondForce(self._get_lj_expression(lj_soft_core))
+        lj_force = mm.CustomBondForce(
+            with_lambda(self._get_lj_expression(lj_soft_core)))
         name = "Reaction internal lennard-jones"
         if lj_soft_core:
             name += " soft-core"
@@ -4225,7 +5197,7 @@ class ReactionSystemBuilder():
         lj_force.addPerBondParameter("sigmaB")
         lj_force.addPerBondParameter("epsilonA")
         lj_force.addPerBondParameter("epsilonB")
-        lj_force.addGlobalParameter("l", lam)
+        lj_force.addGlobalParameter(lambda_name or "l", lam)
 
         # The bonded parameter forces the same exceptions across the entire reaction
         if merge_exceptions:
