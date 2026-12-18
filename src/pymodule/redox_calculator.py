@@ -364,6 +364,7 @@ class RedoxProfile:
     M_ox         : one-electron oxidised  (M+)
     M_ox2        : two-electron oxidised (M++), optional
     M_red        : one-electron reduced   (M-)
+    M_red2       : two-electron reduced   (M--), optional
     MH_plus      : protonated, charge +1  (MH+)
     MH_rad       : protonated neutral radical (MH-)
     M_deprot     : deprotonated anion     (M_dep-)
@@ -374,6 +375,7 @@ class RedoxProfile:
     E_ox         : M -> M+       oxidation potential (V vs SHE)
     E_ox2        : M+ -> M++     sequential second oxidation potential (V vs SHE)
     E_red        : M -> M-       reduction potential (V vs SHE)
+    E_red2       : M- -> M--     sequential second reduction potential (V vs SHE)
     E_pcet_red   : M -> MH-      PCET reduction      (V vs SHE)
     E_pcet_ox    : M -> M_dep-   PCET oxidation      (V vs SHE)
     pKa_MH_plus  : MH+ -> M  + H+
@@ -403,6 +405,8 @@ class RedoxProfile:
     pKa_M_plus:  Optional[float] = None
     M_ox2:       Optional[GibbsResult] = None
     E_ox2:       Optional[float] = None
+    M_red2:      Optional[GibbsResult] = None
+    E_red2:      Optional[float] = None
 
     def apply_solvation(
         self,
@@ -457,7 +461,7 @@ class RedoxProfile:
 
         # Update g_total for every state that has the named solvation entry
         state_attrs = (
-            "M", "M_ox", "M_ox2", "M_red", "MH_plus", "MH_rad",
+            "M", "M_ox", "M_ox2", "M_red", "M_red2", "MH_plus", "MH_rad",
             "M_deprot", "M_deprot_rad",
         )
         for attr in state_attrs:
@@ -482,6 +486,15 @@ class RedoxProfile:
                 if a.mm_corr_available: ga -= a.g_corr
                 else: gb -= b.g_corr
             new.E_ox2 = calc.reduction_potential(g_ox=ga, g_red=gb)
+
+        new.E_red2 = None
+        if new.M_red and new.M_red2:
+            a, b = new.M_red, new.M_red2
+            ga, gb = a.g_total, b.g_total
+            if a.mm_corr_available != b.mm_corr_available:
+                if a.mm_corr_available: ga -= a.g_corr
+                else: gb -= b.g_corr
+            new.E_red2 = calc.reduction_potential(g_ox=ga, g_red=gb)
 
         new.E_ox = new.E_red = new.E_pcet_red = new.E_pcet_ox = None
         new.pKa_MH_plus = new.pKa_MH_rad = new.pKa_M = new.pKa_M_plus = None
@@ -707,7 +720,7 @@ def register_profile_records(profile: RedoxProfile, records: list[dict]) -> None
     can be skipped correctly.
     """
     for attr in (
-        "M", "M_ox", "M_ox2", "M_red",
+        "M", "M_ox", "M_ox2", "M_red", "M_red2",
         "MH_plus", "MH_rad",
         "M_deprot", "M_deprot_rad",
     ):
@@ -1648,6 +1661,12 @@ class RedoxCalculator:
         Use RI-JK density fitting for single-points. Default: ``True``.
     sp_dispersion : bool
         Apply D3BJ dispersion to single-points. Default: ``True``.
+    second_oxidation : bool
+        Also compute M++ and the second oxidation potential E_ox2 (M+ -> M++).
+        Default: ``False``.
+    second_reduction : bool
+        Also compute M-- and the second reduction potential E_red2 (M- -> M--).
+        Default: ``False``.
     from_neutral_geometry : bool
         Build M+ / M- and the protonated / deprotonated states from the
         optimised neutral geometry and optimise them directly, instead of
@@ -1691,6 +1710,7 @@ class RedoxCalculator:
         conformer_explicit_timestep_fs: float = 0.5,
         from_neutral_geometry: bool = False,
         second_oxidation: bool = False,
+        second_reduction: bool = False,
 
     ) -> None:
         self.output_folder = output_folder
@@ -1722,6 +1742,7 @@ class RedoxCalculator:
         self.rerun_spin_density = rerun_spin_density
         self.from_neutral_geometry = bool(from_neutral_geometry)
         self.second_oxidation = bool(second_oxidation)
+        self.second_reduction = bool(second_reduction)
 
         # OpenMM conformer-dynamics solvent model.  The large-conformer branch
         # defaults to explicit CSPC/E water.  Set conformer_dynamics_solvent=
@@ -1967,7 +1988,7 @@ class RedoxCalculator:
         # available, replace such a result with the vertical fallback.
         if (
             existing is not None
-            and label in ("M+", "M-", "M++")
+            and label in ("M+", "M-", "M++", "M--")
             and existing.is_fragmented
             and not existing.used_vertical_fallback
             and vertical_fallback_xyz
@@ -2027,7 +2048,7 @@ class RedoxCalculator:
         seed_xyz = starting_xyz or vertical_fallback_xyz
         if (
             self.from_neutral_geometry
-            and label in ("M+", "M-", "M++")
+            and label in ("M+", "M-", "M++", "M--")
             and seed_xyz
         ):
             _status("%s: skipping conformer search, optimising from neutral geometry", label)
@@ -3467,7 +3488,7 @@ class RedoxCalculator:
                     label, reason, n_comp_in, n_comp_opt,
                 )
 
-                if label in ("M+", "M-", "M++") and vertical_fallback_xyz:
+                if label in ("M+", "M-", "M++", "M--") and vertical_fallback_xyz:
                     vertical_fallback_reason = reason
                     used_vertical_fallback = True
                     final_xyz = vertical_fallback_xyz
@@ -3848,6 +3869,7 @@ class RedoxCalculator:
         file_tag: str = "",
         row_index: Optional[int] = None,
         second_oxidation: Optional[bool] = None,
+        second_reduction: Optional[bool] = None,
     ) -> RedoxProfile:
         """
         Compute the complete redox / pKa profile for a molecule.
@@ -3869,6 +3891,7 @@ class RedoxCalculator:
             )
 
         do_second = self.second_oxidation if second_oxidation is None else second_oxidation
+        do_second_red = self.second_reduction if second_reduction is None else second_reduction
         init_charge = int(mol_obj.get_charge())
         init_xyz = _xyz_block(mol_obj)
         profile = RedoxProfile()
@@ -3895,16 +3918,28 @@ class RedoxCalculator:
         ]
         if do_second:
             et_states.insert(2, ("M_ox2", "M++", 2))
+        if do_second_red:
+            et_states.append(("M_red2", "M--", -2))
         for attr, lbl, dq in et_states:
             if attr == "M_ox2" and profile.M_ox is None:
                 log.warning("Skipping second oxidation: first oxidation failed.")
+                continue
+            if attr == "M_red2" and profile.M_red is None:
+                log.warning("Skipping second reduction: first reduction failed.")
                 continue
             _status("\n========== START ET state %s (%s) ==========" , lbl, attr)
             m_tmp = vlx.Molecule.read_xyz_string(init_xyz)
             m_tmp.set_charge(init_charge + dq)
             m_tmp.set_multiplicity(_valid_multiplicity(m_tmp, init_charge + dq))
 
-            neutral_res = profile.M_ox if attr == "M_ox2" else (profile.M if attr in ("M_ox", "M_red") else None)
+            if attr == "M_ox2":
+                neutral_res = profile.M_ox
+            elif attr == "M_red2":
+                neutral_res = profile.M_red
+            elif attr in ("M_ox", "M_red"):
+                neutral_res = profile.M
+            else:
+                neutral_res = None
             res = self._get_or_compute_et_state(
                 m_tmp,
                 lbl,
@@ -3995,6 +4030,10 @@ class RedoxCalculator:
             g_ox2, g_ox = _normalise_pair(profile.M_ox2, profile.M_ox)
             if g_ox2 is not None:
                 profile.E_ox2 = self.reduction_potential(g_ox=g_ox2, g_red=g_ox)
+        if profile.M_red and profile.M_red2:
+            g_red, g_red2 = _normalise_pair(profile.M_red, profile.M_red2)
+            if g_red is not None:
+                profile.E_red2 = self.reduction_potential(g_ox=g_red, g_red=g_red2)
         if profile.M:
             if profile.M_ox:
                 g_ox, g_M = _normalise_pair(profile.M_ox, profile.M)
@@ -4117,6 +4156,7 @@ class RedoxCalculator:
             ("E_ox2",      "M+ -> M++        (second ET oxidation)", ("M_ox2", "M_ox")),
             ("E_ox",       "M  ->  M+         (ET oxidation)",   ("M_ox",        "M")),
             ("E_red",      "M  ->  M-         (ET reduction)",   ("M",           "M_red")),
+            ("E_red2",     "M- -> M--        (second ET reduction)", ("M_red", "M_red2")),
             ("E_pcet_red", "M  ->  MH         (PCET reduction)", ("M",           "MH_rad")),
             ("E_pcet_ox",  "M  ->  M_dep      (PCET oxidation)", ("M_deprot_rad","M")),
         ]
@@ -4133,7 +4173,7 @@ class RedoxCalculator:
         # ---- per-state warnings ----------------------------------------
         _print0("")
         for attr in (
-            "M", "M_ox", "M_ox2", "M_red", "MH_plus", "MH_rad",
+            "M", "M_ox", "M_ox2", "M_red", "M_red2", "MH_plus", "MH_rad",
             "M_deprot", "M_deprot_rad",
         ):
             res: Optional[GibbsResult] = getattr(profile, attr)
@@ -4405,9 +4445,10 @@ def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
         import copy
         row_calc = copy.copy(calc)
         row_calc.second_oxidation = _csv_bool(row.get("second_oxidation"), calc.second_oxidation)
+        row_calc.second_reduction = _csv_bool(row.get("second_reduction"), calc.second_reduction)
         row_calc.from_neutral_geometry = _csv_bool(row.get("from_neutral_geometry"), calc.from_neutral_geometry)
-        if isinstance(calc, pKaCalculator) and row_calc.second_oxidation:
-            raise ValueError("second_oxidation requires RedoxCalculator, not pKaCalculator")
+        if isinstance(calc, pKaCalculator) and (row_calc.second_oxidation or row_calc.second_reduction):
+            raise ValueError("second_oxidation/second_reduction require RedoxCalculator, not pKaCalculator")
         reason = "[FORCE]" if force_run else "[NEW]"
 
         try:
@@ -4421,10 +4462,14 @@ def process_csv(df: pd.DataFrame, calc: RedoxCalculator) -> None:
         # already_done = molecule_already_done(mol, records, ("M",))
         #
         # 2) Skip only if M, M+, and M- all exist:
-        required = ("M", "M+", "M-", "M++") if row_calc.second_oxidation else ("M", "M+", "M-")
+        required = ("M", "M+", "M-")
+        if row_calc.second_oxidation:
+            required += ("M++",)
+        if row_calc.second_reduction:
+            required += ("M--",)
         # Match charge as well as connectivity; different initial charges can share a graph.
         state_map = existing_states_for_molecule(mol, records)
-        offsets = {"M": 0, "M+": 1, "M-": -1, "M++": 2}
+        offsets = {"M": 0, "M+": 1, "M-": -1, "M++": 2, "M--": -2}
         already_done = all(any(r["charge"] == charge + offsets[lbl]
                                for r in state_map.get(lbl, [])) for lbl in required)
 
@@ -4470,8 +4515,8 @@ def monitor_csv(
     max_iterations   : int or None -- stop after N polls (None = run forever).
 
     CSV format: must have a ``smiles`` column; optional ``charge`` (int,
-    default 0), ``force_run``, ``second_oxidation`` and
-    ``from_neutral_geometry`` columns. Blank optional flags inherit calculator defaults.
+    default 0), ``force_run``, ``second_oxidation``, ``second_reduction``
+    and ``from_neutral_geometry`` columns. Blank optional flags inherit calculator defaults.
     """
     last_hash: Optional[str] = None
     iteration = 0

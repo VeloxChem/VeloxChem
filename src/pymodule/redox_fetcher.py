@@ -37,7 +37,7 @@ except ImportError:
         )
     except ImportError:
         G_PROTON_AQ = -0.43073
-        G_ELECTRON = -0.0015
+        G_ELECTRON = -0.0000
         CONV_EV = 27.2114
         AU_TO_KCAL = 627.509
         E_REF_SHE = 4.28
@@ -66,6 +66,18 @@ class _H5Entry:
     mm_corr_available: bool = True
     solvation_data: dict = field(default_factory=dict)
 
+    def fep_energy(self) -> Optional[float]:
+        """Vacuum SCF + corrected FEP solvation free energy (Hartree).
+
+        Return None if either input is missing/nonfinite. Never substitute
+        an implicit-solvent energy for a missing FEP value.
+        """
+        dg = self.solvation_data.get("fep")
+        if dg is None or not math.isfinite(dg) or not math.isfinite(self.scf_vacuum):
+            return None
+        value = self.scf_vacuum + dg
+        return value if math.isfinite(value) else None
+
     def elec_energy(self, solvation_name: Optional[str] = None) -> float:
         """
         Electronic energy in solvent, without the Gibbs correction.
@@ -74,6 +86,9 @@ class _H5Entry:
         (as in GibbsResult.g_total_with(), minus g_corr). Falls back to
         g_total - g_corr for files that do not store scf_solvent.
         """
+        if solvation_name == "fep":
+            value = self.fep_energy()
+            return value if value is not None else float("nan")
         if (
             solvation_name
             and solvation_name in self.solvation_data
@@ -94,7 +109,8 @@ class _H5Entry:
         the lowest electronic energy in solvent (scf_solvent) wins,
         regardless of whether the Gibbs correction succeeded.
         """
-        return (self.elec_energy(solvation_name),)
+        value = self.elec_energy(solvation_name)
+        return (value if math.isfinite(value) else float("inf"),)
 
     @property
     def full_formula(self) -> str:
@@ -217,6 +233,7 @@ def _describe_h_diff(g_ref: nx.Graph, diff: Optional[list[tuple]]) -> str:
 _STATE_KEYS = (
     "M",
     "M_ox",
+    "M_ox2",
     "M_red",
     "MH_plus",
     "MH_rad",
@@ -391,6 +408,7 @@ def _pka(g_acid: float, g_base: float) -> float:
 #   pKa:        (acid, base)
 _PAIR_FILE_SUFFIXES = {
     "E_ox": ("ox", "red"),
+    "E_ox2": ("ox", "red"),
     "E_red": ("ox", "red"),
     "E_pcet_red": ("ox", "red"),
     "E_pcet_ox": ("ox", "red"),
@@ -405,6 +423,53 @@ def _pair_file_keys() -> list[str]:
         for prop, sfxs in _PAIR_FILE_SUFFIXES.items()
         for sfx in sfxs
     ]
+# Parallel FEP results use the same selected state files as the primary
+# results. All FEP energies are in Hartree; potentials are in V vs SHE.
+_FEP_PROPERTIES = tuple(_PAIR_FILE_SUFFIXES)
+
+
+def _fep_columns() -> dict:
+    """Stable flat schema for fetch() and CSV exports (including no matches)."""
+    columns = {}
+    for prop in _FEP_PROPERTIES:
+        columns[f"{prop}_fep"] = None
+        columns[f"{prop}_fep_status"] = "missing_state"
+        columns[f"{prop}_fep_sp_only"] = None
+        for suffix in _PAIR_FILE_SUFFIXES[prop]:
+            columns[f"{prop}_fep_file_{suffix}"] = None
+    for state in _STATE_KEYS:
+        columns[f"solvation_data_fep_{state}_au"] = None
+        columns[f"energy_fep_{state}_au"] = None
+        columns[f"g_total_fep_{state}_au"] = None
+    return columns
+
+
+def order_fep_csv_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Place FEP results beside their default counterparts without dropping columns.
+
+    Supports both batch_summary() names (E_ox_V) and raw fetch() names (E_ox).
+    """
+    after = {}
+    for prop in _FEP_PROPERTIES:
+        default = f"{prop}_V" if f"{prop}_V" in df.columns else prop
+        after[default] = [f"{prop}_fep", f"{prop}_fep_status",
+                          f"{prop}_fep_sp_only"]
+        for suffix in _PAIR_FILE_SUFFIXES[prop]:
+            after[f"{prop}_file_{suffix}"] = [f"{prop}_fep_file_{suffix}"]
+    for state in _STATE_KEYS:
+        after[f"g_total_{state}_au"] = [f"g_total_fep_{state}_au"]
+        after[f"scf_solvent_{state}_au"] = [f"energy_fep_{state}_au",
+                                             f"solvation_data_fep_{state}_au"]
+    moved = {col for base, extras in after.items() if base in df.columns
+             for col in extras if col in df.columns}
+    ordered = []
+    for col in df.columns:
+        if col not in moved:
+            ordered.append(col)
+            ordered.extend(extra for extra in after.get(col, []) if extra in moved)
+    return df.loc[:, ordered]
+
+
 # ---------------------------------------------------------------------------
 # Main fetcher class
 # ---------------------------------------------------------------------------
@@ -601,6 +666,11 @@ class RedoxFetcher:
         fetch() returns None if the exact structure was never computed.
         With exact_h=False the closest tautomer is used and flagged in the
         '<state>_h_ok' / '<state>_h_diff' result keys.
+
+        Parallel *_fep results are always returned for the selected files.
+        Missing FEP data gives None, never a mixed-solvation potential.
+        With solvation_name="fep", the primary columns also use strict FEP
+        energies and candidate selection ranks available FEP energies first.
         """
         self._ensure_index()
         query_mol = Chem.MolFromSmiles(query_smiles)
@@ -690,6 +760,8 @@ class RedoxFetcher:
             key: Optional[str] = None
             if dh == 0 and dq == +1:
                 key = "M_ox"
+            elif dh == 0 and dq == +2:
+                key = "M_ox2"
             elif dh == 0 and dq == -1:
                 key = "M_red"
             elif dh == +1 and dq == +1:
@@ -725,6 +797,8 @@ class RedoxFetcher:
             e = states.get(state_key)
             if e is None:
                 return None
+            if solvation_name == "fep":
+                return e.fep_energy()
             if solvation_name:
                 if solvation_name not in e.solvation_data:
                     log.warning(
@@ -744,7 +818,7 @@ class RedoxFetcher:
                         solvation_name,
                     )
             return e.elec_energy(solvation_name)
-        def _normalise_pair(key_a: str, key_b: str) -> tuple:
+        def _normalise_pair(key_a: str, key_b: str, fep: bool = False) -> tuple:
             """
             Return (g_a, g_b, no_corr_states) on a common level.
             If both states have a Gibbs correction, g = E_solv + g_corr for
@@ -755,11 +829,16 @@ class RedoxFetcher:
             e_b = states.get(key_b)
             if e_a is None or e_b is None:
                 return None, None, []
-            g_a = _g(key_a)
-            g_b = _g(key_b)
-            if e_a.mm_corr_available and e_b.mm_corr_available:
+            g_a = e_a.fep_energy() if fep else _g(key_a)
+            g_b = e_b.fep_energy() if fep else _g(key_b)
+            if g_a is None or g_b is None or not all(map(math.isfinite, (g_a, g_b))):
+                return None, None, []
+            no_corr = [
+                k for k, e in ((key_a, e_a), (key_b, e_b))
+                if not e.mm_corr_available or not math.isfinite(e.g_corr)
+            ]
+            if not no_corr:
                 return g_a + e_a.g_corr, g_b + e_b.g_corr, []
-            no_corr = [k for k, e in ((key_a, e_a), (key_b, e_b)) if not e.mm_corr_available]
             return g_a, g_b, no_corr
         result: dict = {
             "anchor_file": anchor.filename,
@@ -769,6 +848,7 @@ class RedoxFetcher:
             "skeleton": anchor.skeleton,
             "states": states,
             "E_ox": None,
+            "E_ox2": None,
             "E_red": None,
             "E_pcet_red": None,
             "E_pcet_ox": None,
@@ -776,44 +856,60 @@ class RedoxFetcher:
             "pKa_M": None,
             "sp_only": {},
             **{k: None for k in _pair_file_keys()},
+            **_fep_columns(),
         }
-        if _g("M") is None:
-            return result
+        for state, entry in states.items():
+            dg = entry.solvation_data.get("fep")
+            if dg is not None and math.isfinite(dg):
+                result[f"solvation_data_fep_{state}_au"] = dg
+            energy = entry.fep_energy()
+            result[f"energy_fep_{state}_au"] = energy
+            if energy is not None and entry.mm_corr_available and math.isfinite(entry.g_corr):
+                result[f"g_total_fep_{state}_au"] = energy + entry.g_corr
         pairs = [
             ("E_ox", "M_ox", "M", False),
+            ("E_ox2", "M_ox2", "M_ox", False),
             ("E_red", "M", "M_red", False),
             ("E_pcet_red", "M", "MH_rad", True),
             ("E_pcet_ox", "M_deprot_rad", "M", True),
             ("pKa_MH_plus", "MH_plus", "M", None),
             ("pKa_M", "M", "M_deprot", None),
         ]
-        for prop, key_a, key_b, _is_pcet in pairs:
-            g_a, g_b, stripped = _normalise_pair(key_a, key_b)
-            if g_a is None:
+        def _property_value(g_a, g_b, is_pcet):
+            if is_pcet is None:
+                return _pka(g_acid=g_a, g_base=g_b)
+            return _reduction_potential(g_a, g_b, m=int(is_pcet), pH=self.pH)
+
+        for prop, key_a, key_b, is_pcet in pairs:
+            if key_a not in states or key_b not in states:
                 continue
             sfx_a, sfx_b = _PAIR_FILE_SUFFIXES[prop]
-            result[f"{prop}_file_{sfx_a}"] = states[key_a].filename
-            result[f"{prop}_file_{sfx_b}"] = states[key_b].filename
-            if stripped:
-                result["sp_only"][prop] = stripped
-                log.warning(
-                    "%s computed without g_corr (electronic energies only): "
-                    "Hessian failed for %s.",
-                    prop,
-                    stripped,
-                )
-            if prop == "E_ox":
-                result[prop] = _reduction_potential(g_a, g_b, pH=self.pH)
-            elif prop == "E_red":
-                result[prop] = _reduction_potential(g_a, g_b, pH=self.pH)
-            elif prop == "E_pcet_red":
-                result[prop] = _reduction_potential(g_a, g_b, m=1, pH=self.pH)
-            elif prop == "E_pcet_ox":
-                result[prop] = _reduction_potential(g_a, g_b, m=1, pH=self.pH)
-            elif prop == "pKa_MH_plus":
-                result[prop] = _pka(g_acid=g_a, g_base=g_b)
-            elif prop == "pKa_M":
-                result[prop] = _pka(g_acid=g_a, g_base=g_b)
+            g_a, g_b, stripped = _normalise_pair(key_a, key_b)
+            if g_a is not None:
+                result[f"{prop}_file_{sfx_a}"] = states[key_a].filename
+                result[f"{prop}_file_{sfx_b}"] = states[key_b].filename
+                if stripped:
+                    result["sp_only"][prop] = stripped
+                    log.warning(
+                        "%s computed without g_corr: missing Gibbs correction for %s.",
+                        prop, stripped,
+                    )
+                result[prop] = _property_value(g_a, g_b, is_pcet)
+
+            # Compare the same physical pair, using FEP for BOTH states.
+            result[f"{prop}_fep_file_{sfx_a}"] = states[key_a].filename
+            result[f"{prop}_fep_file_{sfx_b}"] = states[key_b].filename
+            missing = [k for k in (key_a, key_b) if states[k].fep_energy() is None]
+            if missing:
+                result[f"{prop}_fep_status"] = "missing_fep:" + ",".join(missing)
+                continue
+            f_a, f_b, f_stripped = _normalise_pair(key_a, key_b, fep=True)
+            if f_a is None:
+                result[f"{prop}_fep_status"] = "invalid_fep_energy"
+                continue
+            result[f"{prop}_fep"] = _property_value(f_a, f_b, is_pcet)
+            result[f"{prop}_fep_status"] = "sp_only" if f_stripped else "ok"
+            result[f"{prop}_fep_sp_only"] = ",".join(f_stripped)
         return result
 
     # ------------------------------------------------------------------
@@ -858,6 +954,7 @@ class RedoxFetcher:
                         "anchor_file": None,
                         "skeleton_smiles": None,
                         "E_ox_V": None,
+                        "E_ox2_V": None,
                         "E_red_V": None,
                         "E_pcet_red_V": None,
                         "E_pcet_ox_V": None,
@@ -867,77 +964,30 @@ class RedoxFetcher:
                         "anchor_exact_match": None,
                         **{k: None for k in _h_check_keys()},
                         **{k: None for k in _pair_file_keys()},
+                        **_fep_columns(),
                         **{
                             f"g_total_{k}_au": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                         **{
                             f"g_corr_{k}_au": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                         **{
                             f"scf_solvent_{k}_au": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                         **{
                             f"scf_vacuum_{k}_au": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                         **{
                             f"mm_ok_{k}": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                         **{
                             f"file_{k}": None
-                            for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                            for k in _STATE_KEYS
                         },
                     }
                 )
@@ -961,6 +1011,7 @@ class RedoxFetcher:
                     "anchor_file": res["anchor_file"],
                     "skeleton_smiles": res["skeleton"],
                     "E_ox_V": _round(res["E_ox"]),
+                    "E_ox2_V": _round(res["E_ox2"]),
                     "E_red_V": _round(res["E_red"]),
                     "E_pcet_red_V": _round(res["E_pcet_red"]),
                     "E_pcet_ox_V": _round(res["E_pcet_ox"]),
@@ -970,81 +1021,34 @@ class RedoxFetcher:
                     "anchor_exact_match": res["anchor_exact_match"],
                     **{k: res[k] for k in _h_check_keys()},
                     **{k: res[k] for k in _pair_file_keys()},
+                    **{k: res[k] for k in _fep_columns()},
                     **{
                         f"g_total_{k}_au": (states[k].g_total if k in states else None)
-                        for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                        for k in _STATE_KEYS
                     },
                     **{
                         f"g_corr_{k}_au": (states[k].g_corr if k in states else None)
-                        for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                        for k in _STATE_KEYS
                     },
                     **{
                         f"scf_solvent_{k}_au": (states[k].scf_solvent if k in states else None)
-                        for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                        for k in _STATE_KEYS
                     },
                     **{
                         f"scf_vacuum_{k}_au": (states[k].scf_vacuum if k in states else None)
-                        for k in (
-                                "M",
-                                "M_ox",
-                                "M_red",
-                                "MH_plus",
-                                "MH_rad",
-                                "M_deprot",
-                                "M_deprot_rad",
-                            )
+                        for k in _STATE_KEYS
                     },
                     **{
                         f"mm_ok_{k}": (states[k].mm_corr_available if k in states else None)
-                        for k in (
-                            "M",
-                            "M_ox",
-                            "M_red",
-                            "MH_plus",
-                            "MH_rad",
-                            "M_deprot",
-                            "M_deprot_rad",
-                        )
+                        for k in _STATE_KEYS
                     },
                     **{
                         f"file_{k}": states[k].filename if k in states else None
-                        for k in (
-                            "M",
-                            "M_ox",
-                            "M_red",
-                            "MH_plus",
-                            "MH_rad",
-                            "M_deprot",
-                            "M_deprot_rad",
-                        )
+                        for k in _STATE_KEYS
                     },
                 }
             )
-        out_df = pd.DataFrame(rows)
+        out_df = order_fep_csv_columns(pd.DataFrame(rows))
         out_df.to_csv(output_csv, index=False)
         print(
             f"Done — {n_found} matched, {n_missing} not found. "
@@ -1076,6 +1080,7 @@ class RedoxFetcher:
             return f"  [!] SP-ONLY: Hessian failed for {states}"
         pot_map = [
             ("E_ox", "Oxidation   M -> M+    "),
+            ("E_ox2", "Oxidation 2 M+ -> M++  "),
             ("E_red", "Reduction   M -> M-    "),
             ("E_pcet_red", "PCET Red    M -> MH    "),
             ("E_pcet_ox", "PCET Ox     M -> M_dep "),
@@ -1104,6 +1109,12 @@ class RedoxFetcher:
                 print(f"    {lbl}  {val:7.2f}{_flag(key)}")
                 print(f"        acid: {result.get(key + '_file_acid')}")
                 print(f"        base: {result.get(key + '_file_base')}")
+        print("\n  FEP-based properties (potentials in V vs SHE):")
+        for prop in _FEP_PROPERTIES:
+            val = result.get(f"{prop}_fep")
+            status = result.get(f"{prop}_fep_status", "unavailable")
+            value = f"{val:+.3f}" if val is not None else "unavailable"
+            print(f"    {prop + '_fep':20s} {value:>12s}  [{status}]")
         print("\n  State energies (Hartree):")
         for state, entry in result["states"].items():
             note = ""
@@ -1116,6 +1127,11 @@ class RedoxFetcher:
             print(f"        g_corr       = {entry.g_corr:.12f}")
             print(f"        scf_solvent  = {entry.scf_solvent:.12f}")
             print(f"        scf_vacuum   = {entry.scf_vacuum:.12f}")
+            if entry.fep_energy() is not None:
+                print(f"        solvation_fep = {entry.solvation_data['fep']:.12f}")
+                print(f"        energy_fep    = {entry.fep_energy():.12f}")
+                if entry.mm_corr_available and math.isfinite(entry.g_corr):
+                    print(f"        G_total_fep   = {entry.fep_energy() + entry.g_corr:.12f}")
         print(sep + "\n")
 # ---------------------------------------------------------------------------
 # Helpers
